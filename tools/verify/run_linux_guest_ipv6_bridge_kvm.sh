@@ -149,7 +149,7 @@ ck "$CON" "ip -6 addr show dev eth0" \
 ck "$CON" "inet6" \
    "G4: kernel exposes IPv6 addresses on eth0"
 if grep -aqF 'inet6 fec0' "$CON"; then
-    echo "PASS: G5: guest acquired a fec0::/64 global address via SLAAC"
+    echo "PASS: G5: guest acquired a fec0::/64 address via SLAAC (scope site, dynamic)"
     echo "      guest: $(grep -aF 'inet6 fec0' "$CON" | head -1)"
 else
     echo "FAIL: G5: no fec0::/64 SLAAC address in guest (RA did not reach guest IPv6 stack)"
@@ -229,8 +229,8 @@ echo "=== diagnosis: multicast RA vs bridge rx ==="
 echo "RA frames on the wire (pcap): $(grep -acF 'router advertisement' "$PCAP_DUMP" 2>/dev/null || true)"
 echo "RS frames on the wire (pcap): $(grep -acF 'router solicitation' "$PCAP_DUMP" 2>/dev/null || true)"
 grep -aE '\[BRIDGE\] stats' "$SER" | tail -1 || true
-echo "QEMU NE2000 RCR is set by net.cpp to 0x04|0x08|0x01; QEMU's promiscuous bit is 0x10"
-echo "and the multicast hash table (EN1_MULT=0x18) is never written by that driver."
+echo "net.cpp:250 bridge RCR = 0x04|0x08|0x10 (QEMU promiscuous bit 0x10 set)"
+echo "page1 I/O 0x08..0x0f maps to EN1_MULT=0x18..0x1f (QEMU matches offset | page<<4)."
 echo
 echo "=== artifacts ==="
 echo "cmd: $CMD ($CBYTES bytes) ; guest disk: $GDISK"
