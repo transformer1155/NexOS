@@ -43,14 +43,39 @@ namespace NexOS.Forms
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern void TextCenter(int x, int y, int w, string s, uint fg);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern void FillCircle(int cx, int cy, int r, uint c);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern void DrawCircle(int cx, int cy, int r, uint c);
+        // Coverage-AA annular arc with feathered caps: angles 0=E 90=S (deg).
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void RingAA(int cx, int cy, int r, int a0, int a1, int w, uint c);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern void Icon(int x, int y, int sz, uint bg, int letter, uint lc);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern void Progress(int x, int y, int w, int h, int pct, uint c);
         // Frosted-glass rounded panel (Win11 Mica/Acrylic): blurs the
         // backdrop behind it.  tint = base colour, alpha = 0..255 opacity,
         // blur = blur radius in px.
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern void Glass(int x, int y, int w, int h, int r, uint tint, int alpha, int blur);
+
+        // ---- extended UI primitives (registered in mforms.cpp::g_regs) --
+        // Alpha-composite over the existing backbuffer.  alpha is 0..255;
+        // these are the building blocks for shadows, scrims and hover fades.
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void BlendRect(int x, int y, int w, int h, uint c, int alpha);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void BlendRound(int x, int y, int w, int h, int r, uint c, int alpha);
+        // Soft radial bloom (cx,cy) with radii rx,ry and strength alpha.
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void Glow(int cx, int cy, int rx, int ry, uint c, int alpha);
+        // Direct pixel read/write in client coordinates, bounds-checked by
+        // the host.  ReadPixel returns packed 0x00RRGGBB (0 when clipped).
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void Pixel(int x, int y, uint c);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  ReadPixel(int x, int y);
+        // Styled UTF-8 text: faux-bold, or text with a soft offset shadow.
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void TextBold(int x, int y, string s, uint fg);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void TextShadow(int x, int y, string s, uint fg, uint sh, int so);
+
         // UTF-8 text at an explicit glyph height (default Gfx.Text is 16px).
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern void TextPx(int x, int y, string s, uint fg, int px);
+        // Weighted text at explicit size: weight 0=normal 1=bold 2=bold+tracking.
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void TextW(int x, int y, string s, uint fg, int px, int weight);
+        // Hardened TTF engine (ttf_render.c): validated sfnt, clamped bbox and
+        // a fixed-capacity LRU glyph cache.  Independent of TextW/TextPx.
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void TextTtf(int x, int y, string s, uint fg, int px);
+        // 0=hits 1=misses 2=evictions 3=rejected glyphs 4=cached 5=cache bytes.
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  TtfStats(int sel);
         // Pixel width of a UTF-8 string at glyph height px (for centring).
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  MeasurePx(string s, int px);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  HasImage(int id);
@@ -196,6 +221,51 @@ namespace NexOS.Forms
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern void Reboot();
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern void Log(string s);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern string CharStr(int ch);
+
+        // ---- independent-application dispatch + shared look ------------
+        // Load a standalone .mex into CLR slot `slot` (1..N) and call its
+        // App.Main::Init(appId).  The desktop (slot 0) uses this at boot.
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  LoadApp(int slot, string name, int appId);
+        // Call a method of the app resident in `slot` (each app is its own
+        // .mex with its own window, so no id is needed):
+        //   kind 0=WndPaint(x,y,w,h) 1=WndClick(x,y) 2=WndKey(ch)
+        //        3=WndDrag(x,y,phase) 4=Init(appId) 5=WndTitle()
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  AppCall(int slot, int kind, int a, int b, int c, int d);
+        // Shared look, written by the desktop so every app renders with the
+        // same theme / glass / edge-FX / wallpaper.
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void SetTheme(int id);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  GetTheme();
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void SetGlass(int on);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  GetGlass();
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void SetEdgeFx(int on);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  GetEdgeFx();
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void SetWall(int idx);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  GetWall();
+        // Reconfigurable architecture: apply a named profile with NO reboot.
+        // ApplyArch(idx) returns the new swap generation, or <0 on bad idx.
+        // ArchInfo(sel): 0=current idx 1=generation 2=pending 3=count
+        //               4=rollbacks 5+off=name char (0 terminates).
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  ApplyArch(int idx);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  ArchInfo(int sel);
+        // CPU-bound compute quantum of the ACTIVE architecture.  A running
+        // compute loop calls it every tick, so a live arch swap instantly
+        // changes iterations-per-frame with no restart or state loss.
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  GetComputeSlice();
+        // Real compositor frame rate (the desktop updates it each second).
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  Fps();
+        // Shared power-save mode: the desktop owns it, an independent Settings
+        // app flips it; every slot reads it to decide continuous animation.
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void SetPerf(int on);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  GetPerf();
+        // ---- shared APP-OWNED DESKTOP claim (native globals, cross-slot) --
+        // The claimant and the shell live in DIFFERENT CLR slots, so this
+        // state must live in native globals, never in managed statics.
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void DeskClaim(int slot, int bg, int mode, int accent);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void DeskRelease(int slot);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  DeskHost();
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  DeskBg();
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  DeskMode();
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int  DeskAccent();
 
         // ---- OS API layer 0: error channel / ABI / handles --------------
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern void SetLastError(int code);
@@ -358,15 +428,18 @@ namespace NexOS.Forms
     // -----------------------------------------------------------------
     //  A left click (routed by the host / kernel bridge through
     //  PressScreen with SCREEN coordinates) arms a timed press.  Each
-    //  button control asks ScaleAt() whether the last press landed on it
-    //  and, if so, gets a scale% that shrinks it to half in 100 ms, holds
-    //  it there for 500 ms and springs it back in 150 ms.  All phases are
+    //  button control asks ScaleAt() whether the last press landed on it.
+    //  Shrinking is OPT-IN: Btn.SetPressScale(pct) sets the smallest scale
+    //  (50..99), and the default of 100 means a click does not shrink the
+    //  button at all.  When enabled, the press eases 100 -> pct in 100 ms,
+    //  holds 500 ms and springs back in 150 ms.  All phases are
     //  millisecond-driven (Host.TickMs), so the animation is identical on
     //  the VM and the WinForms host regardless of frame rate.
     // =================================================================
     public static class Btn
     {
         static int pressX, pressY, pressMs;   // last left click, screen space
+        static int minScale;                  // 0 = unset -> 100 (no shrink)
 
         public static void PressScreen(int sx, int sy)
         { pressX = sx; pressY = sy; pressMs = Host.TickMs(); }
@@ -377,17 +450,42 @@ namespace NexOS.Forms
             return pressMs > 0 && e >= 0 && e < 750;
         }
 
+        // -------------------------------------------------------------
+        //  PRESS SHRINK IS AN APPLICATION-CONTROLLED API.
+        //  Default is 100% => clicking a button does NOT shrink it at all.
+        //  An app that wants the old shrink-and-spring effect opts in:
+        //      Btn.SetPressScale(92);     // 50..99 enables, 100/0 disables
+        //      int cur = Btn.PressScale(); // read back for a settings UI
+        //  MiniCLR does not run static initialisers, so minScale starts at
+        //  0; PressScale() maps that to 100.  This is what makes "no
+        //  shrink" the out-of-the-box behaviour with no Init() required.
+        // -------------------------------------------------------------
+        public static void SetPressScale(int pct)
+        {
+            if (pct <= 0 || pct >= 100) { minScale = 100; return; }
+            if (pct < 50) pct = 50;
+            minScale = pct;
+        }
+
+        public static int PressScale()
+        {
+            return (minScale <= 0 || minScale >= 100) ? 100 : minScale;
+        }
+
         // sx,sy = button origin in SCREEN space; w,h = button size.
-        // Returns the scale% to draw at (100 = full, 50 = half).
+        // Returns the scale% to draw at (100 = full size).
         public static int ScaleAt(int sx, int sy, int w, int h)
         {
+            int lo = PressScale();
+            if (lo >= 100) return 100;          // default: no press shrink
             int e = Host.TickMs() - pressMs;
             if (pressMs <= 0 || e < 0 || e >= 750) return 100;
             if (sx > pressX || pressX >= sx + w || sy > pressY || pressY >= sy + h)
                 return 100;
-            if (e < 100) return 100 - 50 * e / 100;   // press: -> 50
-            if (e < 600) return 50;                   // hold 500 ms
-            return 50 + 50 * (e - 600) / 150;         // restore: -> 100
+            int drop = 100 - lo;
+            if (e < 100) return 100 - drop * e / 100;   // press: 100 -> lo
+            if (e < 600) return lo;                     // hold 500 ms
+            return lo + drop * (e - 600) / 150;         // restore: lo -> 100
         }
     }
 
@@ -654,6 +752,159 @@ namespace NexOS.Forms
     }
 
     // -----------------------------------------------------------------
+    //  T  --  the control THEME system (runtime-switchable palette).
+    // -----------------------------------------------------------------
+    //  C (above) is the compile-time WinUI-3 palette and stays untouched, so
+    //  shell / desktop code that still uses C.* is unaffected.  W.* reads T.*
+    //  instead: an app calls T.Apply(id) or T.Next() and EVERY widget
+    //  recolours on the next frame -- surfaces, ink, borders, tracks,
+    //  accents, glass tint and edge glow all come from the same theme.
+    //
+    //  MiniCLR does NOT run static field initialisers, so all tokens start
+    //  at 0.  Ensure() establishes the default (T.Light == the old C palette)
+    //  lazily on the first getter call.  No app needs to call Init(): an
+    //  untouched standalone .mex renders exactly as before.
+    //
+    //  Tokens are plain scalars only -- no arrays, no allocation -- because
+    //  Paint() runs under a bump heap that is rewound every frame.
+    // -----------------------------------------------------------------
+    public static class T
+    {
+        public const int Light = 0;
+        public const int Dark  = 1;
+        public const int Ocean = 2;
+        public const int Rose  = 3;
+        public const int Count = 4;
+
+        static int inited, cur, glassOn, edgeFxOn, glassAlpha, glassBlur;
+        static uint winBg, card, cardAlt, border, borderMid, borderStrong,
+                    accent, accentHi, accentLo, text, textSub, white,
+                    hover, sel, track, edgeHi, glassTint, glow;
+
+        static void Ensure() { if (inited == 0) Apply(Light); }
+
+        // Install a theme.  Only eight base colours are authored per theme;
+        // the rest are derived with integer lerps so borders always sit
+        // between the card and the ink in BOTH light and dark themes.
+        public static void Apply(int id)
+        {
+            inited = 1;
+            if (id < 0 || id >= Count) id = Light;
+            cur = id;
+            Derive(id);
+            // Publish the chosen theme to the native global so every other
+            // resident image (the desktop and the independent apps) renders
+            // with the same palette via T.Sync().
+            Host.SetTheme(cur);
+        }
+
+        // Rebuild the palette for `id` (pulled out of Apply so the desktop's
+        // theme and an app's Sync() share one derivation).
+        static void Derive(int id)
+        {
+            uint wb, cd, ac, tx, ts, bd, tr, gt;
+            if (id == Dark) {
+                wb = 0x161A22; cd = 0x242A38; ac = 0x5B9CFF;
+                tx = 0xF2F5FA; ts = 0x9AA6BC; bd = 0x3C465E;
+                tr = 0x333C50; gt = 0x9FC0FF;
+            } else if (id == Ocean) {
+                wb = 0x0C2734; cd = 0x123A4B; ac = 0x22C7B0;
+                tx = 0xEAFBF7; ts = 0x8FC5C0; bd = 0x2C6475;
+                tr = 0x1D5262; gt = 0x8FF2DE;
+            } else if (id == Rose) {
+                wb = 0x2A1822; cd = 0x3D2331; ac = 0xF0709B;
+                tx = 0xFFF0F5; ts = 0xC79AAB; bd = 0x6B3B50;
+                tr = 0x5A3043; gt = 0xFFB6CF;
+            } else {
+                wb = 0xF3F3F3; cd = 0xFFFFFF; ac = 0x0067C0;
+                tx = 0x171717; ts = 0x5E5E5E; bd = 0xCFCFCF;
+                tr = 0xDDDDDD; gt = 0xBFD9FF;
+            }
+            winBg     = wb;
+            card      = cd;
+            accent    = ac;
+            text      = tx;
+            textSub   = ts;
+            border    = bd;
+            track     = tr;
+            glassTint = gt;
+            cardAlt      = U.LerpColor(cd, wb, 350);
+            borderMid    = U.LerpColor(bd, cd, 350);
+            // Ink-direction lerp gives a HIGH-CONTRAST outline on light and
+            // dark themes alike (dark ink on white, light ink on charcoal).
+            // This is what fixes the "blurry edges" on non-button widgets.
+            borderStrong = U.LerpColor(bd, tx, 380);
+            accentHi     = U.Shade(ac, 22);
+            accentLo     = U.Shade(ac, -30);
+            white        = 0xFFFFFF;
+            hover        = U.LerpColor(cd, ac, 90);
+            sel          = U.LerpColor(cd, ac, 170);
+            edgeHi       = U.LerpColor(borderStrong, cd, 620);
+            glow         = U.LerpColor(bd, ac, 520);
+            glassAlpha   = 96;
+            glassBlur    = 6;
+        }
+
+        // Pull the desktop's shared look (theme / glass / edge-FX) from the
+        // native globals so an independent app renders identically to the
+        // desktop without the desktop having to push updates every frame.
+        public static void Sync()
+        {
+            if (inited == 0) { Apply(Light); return; }
+            int id = Host.GetTheme();
+            if (id < 0 || id >= Count) id = Light;
+            if (id != cur) { cur = id; Derive(id); }
+            int g = Host.GetGlass();
+            if (g != glassOn) glassOn = (g != 0) ? 1 : 0;
+            int e = Host.GetEdgeFx();
+            if (e != edgeFxOn) edgeFxOn = (e != 0) ? 1 : 0;
+        }
+
+        public static int  Current() { Ensure(); return cur; }
+        public static void Next()    { Ensure(); Apply((cur + 1) % Count); }
+        public static string Name()
+        {
+            Ensure();
+            if (cur == Dark)  return "Dark / 暗色";
+            if (cur == Ocean) return "Ocean / 海洋";
+            if (cur == Rose)  return "Rose / 玫瑰";
+            return "Light / 浅色";
+        }
+
+        // Frosted-glass cards.  Off by default so existing apps keep their
+        // flat, fast surfaces; W.Card() switches to Gfx.Glass when enabled.
+        public static void SetGlass(int on) { Ensure(); glassOn = (on != 0) ? 1 : 0; Host.SetGlass(glassOn); }
+        public static int  GlassOn()       { Ensure(); return glassOn; }
+
+        // Animated outlines: breathing colour + travelling edge highlight.
+        // Off by default.  W.EnableEdgeFx() also keeps the host repainting.
+        public static void SetEdgeFx(int on) { Ensure(); edgeFxOn = (on != 0) ? 1 : 0; Host.SetEdgeFx(edgeFxOn); }
+        public static int  EdgeFxOn()       { Ensure(); return edgeFxOn; }
+
+        public static int  GlassAlpha() { Ensure(); return glassAlpha; }
+        public static int  GlassBlur()  { Ensure(); return glassBlur; }
+        public static uint GlassTint()  { Ensure(); return glassTint; }
+
+        public static uint WinBg()        { Ensure(); return winBg; }
+        public static uint Card()         { Ensure(); return card; }
+        public static uint CardAlt()      { Ensure(); return cardAlt; }
+        public static uint Border()       { Ensure(); return border; }
+        public static uint BorderMid()    { Ensure(); return borderMid; }
+        public static uint BorderStrong() { Ensure(); return borderStrong; }
+        public static uint Accent()       { Ensure(); return accent; }
+        public static uint AccentHi()     { Ensure(); return accentHi; }
+        public static uint AccentLo()     { Ensure(); return accentLo; }
+        public static uint Text()         { Ensure(); return text; }
+        public static uint TextSub()      { Ensure(); return textSub; }
+        public static uint White()        { Ensure(); return white; }
+        public static uint Hover()        { Ensure(); return hover; }
+        public static uint Sel()          { Ensure(); return sel; }
+        public static uint Track()        { Ensure(); return track; }
+        public static uint EdgeHi()       { Ensure(); return edgeHi; }
+        public static uint Glow()         { Ensure(); return glow; }
+    }
+
+    // -----------------------------------------------------------------
     //  Theme  -  live, mutable design tokens.  Stored in plain static
     //  fields (assigned explicitly, no .cctor required) so the same
     //  sources run under MiniCLR and on the WinForms host.  The shell's
@@ -689,7 +940,7 @@ namespace NexOS.Forms
         public static int    PixelScale = 1;
         public static int    PixelScan  = 0;
         // P2: glyph anti-aliasing gamma for the 64-bit rasteriser.
-        //   0 = off, 1 = 1.15, 2 = 1.30 (default), 3 = 1.45.
+        //   0 = off, 1 = 1.15 (default), 2 = 1.30, 3 = 1.45.
         // Only meaningful where Host.SetTextGamma exists (64-bit); the 32-bit
         // image has no such icall and simply ignores this value.
         // NOTE: the "= GammaDefault" below is DOCUMENTATION ONLY under MiniCLR --
@@ -697,7 +948,7 @@ namespace NexOS.Forms
         // so the value really has to be established by Theme.Load(), which primes it
         // before parsing nexos.cfg.  0 is a *legal* selector ("off"), so an unprimed
         // 0 would silently ship the feature disabled AND persist that wrong value.
-        public const  int    GammaDefault = 2;
+        public const  int    GammaDefault = 1;
         public static int    TextGamma  = GammaDefault;
 
         // Clamp a gamma selector coming from the cfg file (or anywhere else).
@@ -1092,43 +1343,128 @@ namespace NexOS.Forms
     {
         public const int RowH = 34;
 
-        // Flat window backdrop.
-        public static void Clear() {
-        // VIEWPORT-LOCKED backdrop.
-        //
-        // The host implements window scrolling by shifting every primitive by
-        // (-panX,-panY), so a fill at (0,0) scrolls away with the content and leaves
-        // the strip it vacated unpainted -- the window's translucent glass then shows
-        // through ("the background disappears / turns transparent when scrolled").
-        // Filling at (panX,panY) cancels the shift and always lands exactly on the
-        // visible client area.
-        int px = Host.PanX(), py = Host.PanY();
-        if (Gfx.HasImage(Tex.WinBg) != 0) Gfx.Image(Tex.WinBg, px, py, Gfx.Width(), Gfx.Height());
-        else Gfx.FillRect(px, py, Gfx.Width(), Gfx.Height(), C.WinBg);
+        // -------------------------------------------------------------
+        //  OUTLINE ENGINE  --  "every widget gets a crisp edge"
+        // -------------------------------------------------------------
+        //  Historically only Card/Button/Key called Gfx.DrawRound; every
+        //  other widget relied on fill-vs-background contrast.  A white
+        //  card on #F3F3F3 differs by 12/255, so those edges looked blurry
+        //  while the dark accent buttons looked sharp.  Now EVERY widget
+        //  gets a real 1px AA outline + a 1px inner bevel, both themed,
+        //  and optionally animated.  The native draw_rounded_rect AA bug is
+        //  fixed too (see gfx_draw.inc), so the outline really blends.
+        // -------------------------------------------------------------
+        static int Pulse(int seed)
+        {
+            int t = Host.TickMs() / 16 + seed * 173;
+            t = t % 1000;
+            if (t < 0) t += 1000;          // TickMs can wrap / go negative
+            return t < 500 ? t * 2 : (1000 - t) * 2;   // triangle 0..1000..0
         }
 
-        // A rounded card with a hairline border.
+        // A light band travelling along the top / bottom edges.  Two
+        // DrawLine calls (O(w)) rather than another full-rect DrawRound
+        // pass, so the effect stays cheap on a full-screen gallery.
+        static void EdgeSweep(int x, int y, int w, int h, int phase)
+        {
+            int span = w / 3;
+            if (span < 14) span = 14;
+            int travel = w + span;
+            int p = (phase * travel) / 1000;
+            uint hi = U.LerpColor(T.Card(), T.AccentHi(), 720);
+
+            int sx = x + p - span, ex = sx + span;
+            if (sx < x) sx = x;
+            if (ex > x + w) ex = x + w;
+            if (ex > sx) Gfx.DrawLine(sx, y + 1, ex, y + 1, hi);
+
+            int bx = x + w - p, bex = bx + span;
+            if (bx < x) bx = x;
+            if (bex > x + w) bex = x + w;
+            if (bex > bx) Gfx.DrawLine(bx, y + h - 2, bex, y + h - 2, hi);
+        }
+
+        // baseC is supplied by the caller: BorderStrong for surfaces,
+        // AccentLo for accent-filled buttons, BorderMid for thin tracks.
+        // seed staggers the breathing phase between neighbouring controls.
+        // Public so the Wx.* controls in UiApi.cs can share the SAME outline
+        // engine (crisp AA border + inner bevel + optional breathing sweep)
+        // instead of growing a second, subtly different implementation.
+        public static void Edge(int x, int y, int w, int h, int r, int seed, uint baseC)
+        {
+            if (w < 4 || h < 4) return;
+            int pulse = (T.EdgeFxOn() != 0) ? Pulse(seed) : 0;
+            // Breathing outline: drifts toward the theme accent over time.
+            uint line = U.LerpColor(baseC, T.Accent(), (pulse * 620) / 1000);
+            Gfx.DrawRound(x, y, w, h, r, line);
+            // Inner 1px bevel -> two-tone crisp edge instead of one soft line.
+            if (w >= 20 && h >= 20) {
+                int r2 = (r > 1) ? r - 1 : 1;
+                Gfx.DrawRound(x + 1, y + 1, w - 2, h - 2, r2, T.EdgeHi());
+            }
+            if (T.EdgeFxOn() != 0 && w >= 48 && h >= 16)
+                EdgeSweep(x, y, w, h, pulse);
+        }
+
+        // Public switches.  EdgeFx needs the host to keep repainting every
+        // frame, so Host.SetAnim() is folded into the enable call.
+        public static void EnableGlass(int on)  { T.SetGlass(on); }
+        public static void EnableEdgeFx(int on) { T.SetEdgeFx(on); Host.SetAnim(on); }
+        public static int  GlassOn()  { return T.GlassOn(); }
+        public static int  EdgeFxOn() { return T.EdgeFxOn(); }
+
+        // Flat window backdrop (viewport-locked: filling at panX/panY
+        // cancels the host's scroll shift).
+        public static void Clear() {
+        int px = Host.PanX(), py = Host.PanY();
+        if (Gfx.HasImage(Tex.WinBg) != 0) Gfx.Image(Tex.WinBg, px, py, Gfx.Width(), Gfx.Height());
+        else Gfx.FillRect(px, py, Gfx.Width(), Gfx.Height(), T.WinBg());
+        }
+
+        // Rounded card: flat fill by default, frosted glass when the theme
+        // opt-in is on.  A specular top highlight sells the glass look.
         public static void Card(int x, int y, int w, int h)
         {
-            Gfx.FillRound(x, y, w, h, 8, C.Card);
-            Gfx.DrawRound(x, y, w, h, 8, C.Border);
+            if (T.GlassOn() != 0) {
+                Gfx.Glass(x, y, w, h, 8, T.GlassTint(), T.GlassAlpha(), T.GlassBlur());
+                if (w > 28)
+                    Gfx.DrawLine(x + 12, y + 2, x + w - 12, y + 2,
+                                 U.LerpColor(T.GlassTint(), T.White(), 600));
+            } else {
+                Gfx.FillRound(x, y, w, h, 8, T.Card());
+            }
+            Edge(x, y, w, h, 8, 1, T.BorderStrong());
+        }
+
+        // Always-glass card, independent of the global switch.
+        public static void GlassCard(int x, int y, int w, int h)
+        {
+            Gfx.Glass(x, y, w, h, 10, T.GlassTint(), T.GlassAlpha(), T.GlassBlur());
+            if (w > 32)
+                Gfx.DrawLine(x + 14, y + 2, x + w - 14, y + 2,
+                             U.LerpColor(T.GlassTint(), T.White(), 600));
+            Edge(x, y, w, h, 10, 2, T.BorderStrong());
         }
 
         public static void Panel(int x, int y, int w, int h, uint bg)
-        { Gfx.FillRound(x, y, w, h, 8, bg); }
+        {
+            Gfx.FillRound(x, y, w, h, 8, bg);
+            Edge(x, y, w, h, 8, 3, T.BorderStrong());
+        }
 
-        public static void Label(int x, int y, string s) { Gfx.Text(x, y, s, C.Text); }
-        public static void Sub(int x, int y, string s)   { Gfx.Text(x, y, s, C.TextSub); }
+        public static void Label(int x, int y, string s) { Gfx.Text(x, y, s, T.Text()); }
+        public static void Sub(int x, int y, string s)   { Gfx.Text(x, y, s, T.TextSub()); }
 
         // Section heading with an accent tick to its left.
         public static void Header(int x, int y, string s)
         {
-            Gfx.FillRound(x, y + 1, 4, 16, 2, C.Accent);
-            Gfx.Text(x + 12, y, s, C.Text);
+            Gfx.FillRound(x, y + 1, 4, 16, 2, T.Accent());
+            Gfx.DrawRound(x, y + 1, 4, 16, 2, T.AccentLo());
+            Gfx.Text(x + 12, y, s, T.Text());
         }
 
-        // Primary (filled) button.  hover/press recolour the fill; a press
-        // plays the Btn shrink-to-half-and-restore animation.
+        // Primary (filled) button.  Press shrink is now opt-in per app via
+        // Btn.SetPressScale(); the default is 100% (no shrink at all).
         public static void Primary(int x, int y, int w, int h, string label)
         {
             int sx = x, sy = y, sw = w, sh = h;
@@ -1138,9 +1474,10 @@ namespace NexOS.Forms
                 sw = w * sc / 100; sh = h * sc / 100;
                 sx = x + (w - sw) / 2; sy = y + (h - sh) / 2;
             }
-            uint fill = U.LerpColor(C.Accent, C.AccentHi, Hover(x, y, w, h));
+            uint fill = U.LerpColor(T.Accent(), T.AccentHi(), Hover(x, y, w, h));
             Gfx.FillRound(sx, sy, sw, sh, 6, fill);
-            Gfx.TextCenter(sx, sy + (sh - 16) / 2, sw, label, C.White);
+            Edge(sx, sy, sw, sh, 6, 4, T.AccentLo());
+            Gfx.TextCenter(sx, sy + (sh - 16) / 2, sw, label, T.White());
             if (App.Current != null) App.Current.RegisterHit(0, x, y, w, h);
         }
 
@@ -1154,10 +1491,10 @@ namespace NexOS.Forms
                 sw = w * sc / 100; sh = h * sc / 100;
                 sx = x + (w - sw) / 2; sy = y + (h - sh) / 2;
             }
-            uint fill = U.LerpColor(C.Card, C.Hover, Hover(x, y, w, h));
+            uint fill = U.LerpColor(T.Card(), T.Hover(), Hover(x, y, w, h));
             Gfx.FillRound(sx, sy, sw, sh, 6, fill);
-            Gfx.DrawRound(sx, sy, sw, sh, 6, C.BorderMid);
-            Gfx.TextCenter(sx, sy + (sh - 16) / 2, sw, label, C.Text);
+            Edge(sx, sy, sw, sh, 6, 5, T.BorderStrong());
+            Gfx.TextCenter(sx, sy + (sh - 16) / 2, sw, label, T.Text());
             if (App.Current != null) App.Current.RegisterHit(0, x, y, w, h);
         }
 
@@ -1165,9 +1502,9 @@ namespace NexOS.Forms
         public static void Key(int x, int y, int w, int h, string label, bool accent)
         {
             uint fill;
-            if (accent) fill = U.LerpColor(C.Accent, C.AccentHi, Hover(x, y, w, h));
-            else        fill = U.LerpColor(C.Card, C.Hover, Hover(x, y, w, h));
-            uint fg = accent ? C.White : C.Text;
+            if (accent) fill = U.LerpColor(T.Accent(), T.AccentHi(), Hover(x, y, w, h));
+            else        fill = U.LerpColor(T.Card(), T.Hover(), Hover(x, y, w, h));
+            uint fg = accent ? T.White() : T.Text();
             int sx = x, sy = y, sw = w, sh = h;
             int sc = Btn.ScaleAt(x + Gfx.OriginX(), y + Gfx.OriginY(), w, h);
             if (sc != 100)
@@ -1176,7 +1513,7 @@ namespace NexOS.Forms
                 sx = x + (w - sw) / 2; sy = y + (h - sh) / 2;
             }
             Gfx.FillRound(sx, sy, sw, sh, 6, fill);
-            if (!accent) Gfx.DrawRound(sx, sy, sw, sh, 6, C.Border);
+            Edge(sx, sy, sw, sh, 6, 6, accent ? T.AccentLo() : T.BorderStrong());
             Gfx.TextCenter(sx, sy + (sh - 16) / 2, sw, label, fg);
             if (App.Current != null) App.Current.RegisterHit(0, x, y, w, h);
         }
@@ -1184,26 +1521,30 @@ namespace NexOS.Forms
         // A single list row; selected rows get an accent bar + tint.
         public static void Row(int x, int y, int w, string text, bool selected)
         {
+            int rh = RowH - 2;
             if (selected)
             {
-                Gfx.FillRound(x, y, w, RowH - 2, 6, C.Sel);
-                Gfx.FillRound(x + 3, y + 6, 3, RowH - 14, 2, C.Accent);
+                Gfx.FillRound(x, y, w, rh, 6, T.Sel());
+                Gfx.FillRound(x + 3, y + 6, 3, RowH - 14, 2, T.Accent());
             }
             else
             {
-                uint fc = U.LerpColor(C.Card, C.Hover, Hover(x, y, w, RowH - 2));
-                Gfx.FillRound(x, y, w, RowH - 2, 6, fc);
+                uint fc = U.LerpColor(T.Card(), T.Hover(), Hover(x, y, w, rh));
+                Gfx.FillRound(x, y, w, rh, 6, fc);
             }
-            Gfx.Text(x + 14, y + (RowH - 2 - 16) / 2, text, C.Text);
-            if (App.Current != null) App.Current.RegisterHit(0, x, y, w, RowH - 2);
+            Edge(x, y, w, rh, 6, 7, T.BorderStrong());
+            Gfx.Text(x + 14, y + (rh - 16) / 2, text, T.Text());
+            if (App.Current != null) App.Current.RegisterHit(0, x, y, w, rh);
         }
 
-        // Labelled progress meter (memory, disk, etc.).
+        // Labelled progress meter (memory, disk, etc.).  The native
+        // draw_progress() has no outline of its own, so add a themed one.
         public static void Meter(int x, int y, int w, string label, int pct, uint fill)
         {
-            Gfx.Text(x, y, label, C.TextSub);
-            Gfx.Text(x + w - 40, y, U.Cat(U.I(pct), "%"), C.Text);
+            Gfx.Text(x, y, label, T.TextSub());
+            Gfx.Text(x + w - 40, y, U.Cat(U.I(pct), "%"), T.Text());
             Gfx.Progress(x, y + 20, w, 10, pct, fill);
+            Edge(x, y + 20, w, 10, 5, 8, T.BorderMid());
         }
 
         // True when the pointer is inside the rect this frame.
@@ -1260,12 +1601,14 @@ namespace NexOS.Forms
             Anim.Set(id, tgt, 200, 1);                 // 1 = Back easing
             int t = Anim.Get(id);
             if (t < 0) t = 0; if (t > 1000) t = 1000;
-            uint track = U.LerpColor(C.BorderMid, C.Accent, t);
+            uint track = U.LerpColor(T.Track(), T.Accent(), t);
             int r = h / 2;
             Gfx.FillRound(x, y, w, h, r, track);
+            Edge(x, y, w, h, r, 9, T.BorderStrong());
             int kx = x + r + ((w - h) * t) / 1000;     // knob centre x
             int ky = y + r;
-            Gfx.FillCircle(kx, ky, r - 2, C.White);
+            Gfx.FillCircle(kx, ky, r - 2, T.White());
+            Gfx.DrawCircle(kx, ky, r - 2, T.BorderStrong());
             return Hot(x, y, w, h) ? 1 : 0;
         }
 
@@ -1277,9 +1620,10 @@ namespace NexOS.Forms
             Anim.Set(id, tgt, 120, 1);
             int t = Anim.Get(id);
             if (t < 0) t = 0; if (t > 1000) t = 1000;
-            uint box = U.LerpColor(C.BorderMid, C.Accent, t);
+            uint box = U.LerpColor(T.Track(), T.Accent(), t);
             int r = s / 2;
             Gfx.FillRound(x, y, s, s, 4, box);
+            Edge(x, y, s, s, 4, 10, T.BorderStrong());
             // check mark: two segments meeting at the centre, scaled by t
             int cx = x + r, cy = y + r;
             int len = (s * t) / 1000;
@@ -1288,13 +1632,14 @@ namespace NexOS.Forms
                 int x1 = cx - s / 4, y1 = cy + s / 8;
                 int x2 = cx - s / 10, y2 = cy + s / 4;
                 int x3 = cx + s / 3, y3 = cy - s / 6;
-                Gfx.DrawLine(x1, y1, x2, y2, C.White);
-                Gfx.DrawLine(x2, y2, x3, y3, C.White);
+                Gfx.DrawLine(x1, y1, x2, y2, T.White());
+                Gfx.DrawLine(x2, y2, x3, y3, T.White());
             }
             return Hot(x, y, s, s) ? 1 : 0;
         }
 
-        // RadioButton.  Outer ring; filled centre dot scales in when selected.
+        // RadioButton.  Two concentric AA rings give the outline real
+        // contrast; the filled centre dot scales in when selected.
         public static int Radio(int x, int y, int s, int on, int id)
         {
             int tgt = (on != 0) ? 1000 : 0;
@@ -1302,29 +1647,31 @@ namespace NexOS.Forms
             int t = Anim.Get(id);
             if (t < 0) t = 0; if (t > 1000) t = 1000;
             int r = s / 2;
-            Gfx.DrawCircle(x + r, y + r, r - 1, C.BorderMid);
+            Gfx.DrawCircle(x + r, y + r, r - 1, T.BorderMid());
+            Gfx.DrawCircle(x + r, y + r, r,     T.BorderStrong());
             if (t > 0)
             {
                 int dr = (r * t) / 1000;
-                Gfx.FillCircle(x + r, y + r, dr, C.Accent);
+                Gfx.FillCircle(x + r, y + r, dr, T.Accent());
             }
             return Hot(x, y, s, s) ? 1 : 0;
         }
 
-        // Slider.  Track + thumb; thumb grows on hover (1.0->1.15).  The value
-        // (`pct` 0..100) is supplied by the caller and tracked live (no easing,
-        // so dragging stays glued to the pointer).
+        // Slider.  Track + themed outline + filled portion outline + thumb.
         public static int Slider(int x, int y, int w, int h, int pct, int id)
         {
             int r = h / 2;
-            Gfx.FillRound(x, y, w, h, r, C.BorderMid);
+            Gfx.FillRound(x, y, w, h, r, T.Track());
             int filled = (w * pct) / 100;
-            Gfx.FillRound(x, y, filled < r ? r : filled, h, r, C.Accent);
+            int fw = (filled < r) ? r : filled;
+            Gfx.FillRound(x, y, fw, h, r, T.Accent());
+            if (fw >= 8) Edge(x, y, fw, h, r, 12, T.AccentLo());
+            Edge(x, y, w, h, r, 11, T.BorderStrong());
             int hv = Hover(x, y, w, h);
             int tr = r - 2 + (r * 15 * hv) / 10000;   // up to +15% on hover
             int tx = x + (w * pct) / 100;
-            Gfx.FillCircle(tx, y + r, tr, C.White);
-            Gfx.DrawCircle(tx, y + r, tr, C.BorderMid);
+            Gfx.FillCircle(tx, y + r, tr, T.White());
+            Gfx.DrawCircle(tx, y + r, tr, T.BorderStrong());
             return Hot(x, y, w, h) ? 1 : 0;
         }
 
@@ -1337,6 +1684,7 @@ namespace NexOS.Forms
             int disp = Anim.Get(id) / 10;
             if (disp < 0) disp = 0; if (disp > 100) disp = 100;
             Gfx.Progress(x, y, w, h, disp, c);
+            Edge(x, y, w, h, h / 2, 13, T.BorderMid());
             return disp;
         }
     }
@@ -1408,6 +1756,18 @@ namespace NexOS.Forms
         // reliably implement isinst.)
         public virtual int AcceptDrop(int srcFs, string srcPath, string name) { return -1; }
         public virtual string GetTitle() { return "App"; }
+
+        // ---- windowed (independent-app) contract ---------------------
+        // When an app is its own .mex resident in its own CLR slot, the
+        // desktop shell hosts its window and forwards paint / input here.
+        // Coordinates are ABSOLUTE screen pixels; the window geometry is
+        // passed to WndPaint so the app can translate for clicks.
+        public virtual void OnWndPaint(int id, int x, int y, int w, int h) { }
+        public virtual void OnWndClick(int id, int x, int y) { }
+        public virtual void OnWndKey(int id, int ch) { }
+        // Returns 1 when the press armed a drag (desktop starts tracking),
+        // 0 otherwise.  px,py are absolute; phase 1=move, 2=release.
+        public virtual int  OnWndDrag(int id, int px, int py, int phase) { return 0; }
 
         // Context-menu hooks: the selected file in a file-browser window.
         public virtual string SelectedFile() { return ""; }

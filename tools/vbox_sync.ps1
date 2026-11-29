@@ -54,6 +54,50 @@ $vdi = Join-Path $RepoRoot 'build\os_v2_vbox.vdi'
 if (-not (Test-Path $raw)) { throw "missing $raw -- run 'make' first" }
 if (-not (Test-Path $vdi)) { throw "missing $vdi -- create the VM disk once, then re-run" }
 
+# --- refuse to convert while a detached build is running --------------------
+# tools/async_build.sh creates build/.building for the whole lifetime of its
+# background make.  Check BEFORE detaching anything: converting a partially
+# written os_v2.img is exactly how a stale/half image once reached the VM.
+# (The copy step below also compares Length + LastWriteTimeUtc as a second
+# line of defence for foreground builds that do not use async_build.sh.)
+$buildingFlag = Join-Path $RepoRoot 'build\.building'
+if (Test-Path $buildingFlag) {
+    $statusFile = Join-Path $RepoRoot 'build\async_build.status'
+    $heartbeat  = Join-Path $RepoRoot 'build\async_build.heartbeat'
+
+    # A VM crash kills the worker without running its EXIT trap, leaving
+    # .building behind forever.  Detect it, but KEEP the marker: it is the
+    # only thing stopping a half-written os_v2.img from being converted.
+    # `async_build.ps1 start` clears it after verifying the old pid is gone.
+    # The heartbeat file is rewritten every 5 s, so an empty/partial read
+    # must never be parsed as timestamp 0 (that once produced a false
+    # "worker dead" while the build was mid-write).
+    $staleAge = $null
+    if (Test-Path $heartbeat) {
+        $rawHb = Get-Content $heartbeat -Raw -ErrorAction SilentlyContinue
+        $ts = [long]0
+        if ($rawHb -and [long]::TryParse($rawHb.Trim(), [ref]$ts) -and $ts -gt 1700000000) {
+            $ageHb = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $ts
+            if ($ageHb -gt 90) { $staleAge = $ageHb }
+        }
+    }
+    if ($null -ne $staleAge) {
+        $deadMsg = "the previous background build appears dead (heartbeat ${staleAge}s old); os_v2.img may be incomplete. Re-run: pwsh -File tools\async_build.ps1 start ; then wait ; then sync again. (build/.building kept for safety)"
+        if ($WhatIf) { Write-Host "[vbox] -WhatIf: $deadMsg" } else { throw $deadMsg }
+    }
+
+    $state = if (Test-Path $statusFile) { (Get-Content $statusFile -TotalCount 1) }
+             else { 'RUNNING (no status file)' }
+    $lines = @(
+        "a background build is still running: $state",
+        'build/.building is present -- os_v2.img may be half-written.',
+        '  wait : pwsh -File tools\async_build.ps1 wait',
+        '  check: pwsh -File tools\async_build.ps1 status'
+    )
+    $msg = $lines -join [Environment]::NewLine
+    if ($WhatIf) { Write-Host "[vbox] -WhatIf: $msg" } else { throw $msg }
+}
+
 $VBoxManage = Find-VBoxManage
 Write-Host "[vbox] VBoxManage: $VBoxManage"
 Write-Host ("[vbox] raw : {0}  {1:N0} bytes  {2}" -f $raw, (Get-Item $raw).Length, (Get-Item $raw).LastWriteTime)
@@ -102,37 +146,83 @@ if ($attached) {
 # and left the VM with a disk it would not open.  Read the old UUID first and
 # pass it back in, so the converted container keeps its identity and the
 # registry entry stays valid.
-$oldUuid = $null
-foreach ($line in (& $VBoxManage showmediuminfo disk $vdi 2>$null)) {
-    if ($line -match '^UUID:\s+([0-9a-fA-F-]+)') { $oldUuid = $Matches[1]; break }
+#
+# Everything below is wrapped in try/finally: the disk was just detached, so
+# ANY failure must still leave a bootable medium on IDE-0-0.  The old version
+# threw straight out of step 2 and left "IDE-0-0"="none"; the VM then refused
+# to start with no obvious cause.
+$swapped = $false
+$backup  = "$vdi.prev"
+try {
+    $oldUuid = $null
+    foreach ($line in (& $VBoxManage showmediuminfo disk $vdi 2>$null)) {
+        if ($line -match '^UUID:\s+([0-9a-fA-F-]+)') { $oldUuid = $Matches[1]; break }
+    }
+    if (-not $oldUuid) { throw "could not read the UUID of $vdi (needed to keep the VM attachment valid)" }
+    Write-Host "[vbox] keeping medium UUID: $oldUuid"
+
+    # VBoxManage opens the source EXCLUSIVELY.  build/os_v2.img sits in the
+    # shared folder, and VBoxSVC keeps a host-side handle on it while the
+    # Linux build VM is running -- even after make has already exited.
+    # Converting it directly fails with VERR_SHARING_VIOLATION.  Copy-Item
+    # uses a shared read and succeeds, so convert from a copy OUTSIDE the
+    # shared folder instead.
+    $rawItem     = Get-Item -LiteralPath $raw
+    $stampBefore = "$($rawItem.Length)/$($rawItem.LastWriteTimeUtc.Ticks)"
+    $srcCopy     = Join-Path ([System.IO.Path]::GetTempPath()) 'nexos_os_v2_sync.img'
+    $tmp         = "$vdi.new.vdi"
+    if (Test-Path $tmp) { Remove-Item $tmp -Force }
+
+    try {
+        Copy-Item -LiteralPath $raw -Destination $srcCopy -Force -ErrorAction Stop
+        $rawItem2   = Get-Item -LiteralPath $raw
+        $stampAfter = "$($rawItem2.Length)/$($rawItem2.LastWriteTimeUtc.Ticks)"
+        if ($stampBefore -ne $stampAfter) {
+            throw "os_v2.img changed while being copied -- the build is still running; wait for make to finish, then re-run"
+        }
+
+        # Keep VBoxManage's stderr: the old script piped it to Out-Null, which
+        # turned a clear VERR_SHARING_VIOLATION into a bare "rc=1".
+        $convOut = & $VBoxManage convertfromraw $srcCopy $tmp --format VDI 2>&1
+        $convRc  = $LASTEXITCODE
+        if ($convRc -ne 0) {
+            Write-Host '[vbox] VBoxManage said:'
+            $convOut | ForEach-Object { Write-Host "  $_" }
+            throw "convertfromraw failed rc=$convRc"
+        }
+    } finally {
+        Remove-Item -LiteralPath $srcCopy -Force -ErrorAction SilentlyContinue
+    }
+    if (-not (Test-Path $tmp)) { throw 'convertfromraw produced no file' }
+
+    $uuidOut = & $VBoxManage internalcommands sethduuid $tmp $oldUuid 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        $uuidOut | ForEach-Object { Write-Host "[vbox]   $_" }
+        throw "sethduuid failed rc=$LASTEXITCODE (the VM would report the disk inaccessible)"
+    }
+
+    # --- 3) swap in the new container ------------------------------------
+    if (Test-Path $backup) { Remove-Item $backup -Force }
+    Move-Item -Path $vdi -Destination $backup -Force
+    Move-Item -Path $tmp -Destination $vdi -Force
+    $swapped = $true
+    Write-Host ("[vbox] vdi rebuilt: {0:N0} bytes (previous kept as {1})" -f (Get-Item $vdi).Length, $backup)
 }
-if (-not $oldUuid) { throw "could not read the UUID of $vdi (needed to keep the VM attachment valid)" }
-Write-Host "[vbox] keeping medium UUID: $oldUuid"
-
-$tmp = "$vdi.new.vdi"
-if (Test-Path $tmp) { Remove-Item $tmp -Force }
-& $VBoxManage convertfromraw $raw $tmp --format VDI 2>&1 | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "convertfromraw failed rc=$LASTEXITCODE" }
-if (-not (Test-Path $tmp)) { throw 'convertfromraw produced no file' }
-& $VBoxManage internalcommands sethduuid $tmp $oldUuid 2>&1 | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "sethduuid failed rc=$LASTEXITCODE (the VM would report the disk inaccessible)" }
-
-# --- 3) swap in the new container and ALWAYS re-attach -------------------
-# Do not gate this on the probe above: a replaced file can make VirtualBox
-# report the medium as detached, and leaving the VM diskless is worse than
-# re-attaching a disk that was already attached.
-$backup = "$vdi.prev"
-if (Test-Path $backup) { Remove-Item $backup -Force }
-Move-Item -Path $vdi -Destination $backup -Force
-Move-Item -Path $tmp -Destination $vdi -Force
-Write-Host ("[vbox] vdi rebuilt: {0:N0} bytes (previous kept as {1})" -f (Get-Item $vdi).Length, $backup)
-
-& $VBoxManage storageattach $VmName --storagectl IDE --port 0 --device 0 --type hdd --medium $vdi
-if ($LASTEXITCODE -ne 0) {
-    # never leave the VM diskless: put the old container back
-    Move-Item -Path $vdi -Destination "$vdi.failed" -Force
-    Move-Item -Path $backup -Destination $vdi -Force
-    & $VBoxManage storageattach $VmName --storagectl IDE --port 0 --device 0 --type hdd --medium $vdi
-    throw "storageattach (re-attach) failed rc=$LASTEXITCODE -- restored the previous container"
+finally {
+    # ALWAYS re-attach.  On an early failure $vdi is still the old, valid
+    # container; on success it is the freshly converted one.
+    & $VBoxManage storageattach $VmName --storagectl IDE --port 0 --device 0 --type hdd --medium $vdi 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        if ($swapped -and (Test-Path $backup)) {
+            # never leave the VM diskless: put the old container back
+            Move-Item -Path $vdi -Destination "$vdi.failed" -Force
+            Move-Item -Path $backup -Destination $vdi -Force
+            & $VBoxManage storageattach $VmName --storagectl IDE --port 0 --device 0 --type hdd --medium $vdi 2>&1 | Out-Null
+        }
+        Write-Warning "[vbox] re-attach FAILED (rc=$LASTEXITCODE). Restore manually with:"
+        Write-Warning "  VBoxManage storageattach $VmName --storagectl IDE --port 0 --device 0 --type hdd --medium `"$vdi`""
+    } else {
+        Write-Host "[vbox] disk attached: $vdi"
+    }
 }
 Write-Host '[vbox] done: VM disk now contains the current build'

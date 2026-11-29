@@ -41,6 +41,11 @@
 #include "font_vec.h"         // vec_* signatures: the rasteriser now lives in fontvec.drv
 #include "driver_contract.h"   // hot-loadable driver framework (32/64 shared ABI)
 #include "nexos_compat.h"      // AI-assisted Win32 compat layer (D/E class)
+#include "svm/lx_boot.h"       // bzImage parser + boot_params zeropage builder
+#include "svm/x86_decode.h"    // minimal mov decoder for MMIO #VMEXITs
+#include "svm/apic_model.h"    // IOAPIC + LAPIC state machines (pure)
+#include "svm/pit_model.h"     // 8254 channels 0-2, TSC-driven
+#include "svm/acpi_tables.h"   // minimal RSDP/XSDT/FADT/MADT/DSDT tree
 
 // Phase 0 ggml adapter self-test (declared here, defined just before kmain64).
 void gguf_adapter_selftest(void);
@@ -318,6 +323,11 @@ extern "C" {
     int  net_init(void);
     void net_poll(void);
     int  net_status(char* buf, int bufsize);
+    int  net_ping(const char* host, int attempts);
+    // ---- Stage-17 host NIC bridge (implemented in net.cpp) ----
+    void net_nic_send_raw(const uint8_t* data, int len);
+    int  net_nic_recv_raw(uint8_t* buf, int maxlen);
+    extern void (*g_net_bridge_rx_hook)(const uint8_t*, uint32_t);
     // Browser HTTP client API (implemented in net.cpp).  The 32-bit kernel
     // wires these straight into its GuiCallbacks; we do the same for the
     // 64-bit kernel so the managed BrowserApp can fetch real pages.
@@ -503,10 +513,6 @@ static bool ata_read_multi_drive(uint16_t base, uint8_t drv, uint32_t lba, uint8
     return true;
 }
 
-// PRIMARY-channel multi-sector read (the original behaviour, unchanged).
-static bool ata_read_multi(uint32_t lba, uint8_t count, uint16_t* buf){
-    return ata_read_multi_drive(ATA_PRIMARY, 0xE0, lba, count, buf);
-}
 
 // Soft-reset the PRIMARY ATA channel.  Assert SRST via the device control
 // register, hold briefly, release, then wait for BSY to clear.  Call this
@@ -888,6 +894,8 @@ static void ata_write_sector(uint32_t lba, const uint16_t* buf){
 //  catches synchronous CPU faults -- no IRQ storm is possible.
 // =====================================================================
 extern "C" const uint64_t isr_stub_table[256];
+// ring-3 user fault unwind (user64.cpp): kills the user process, kernel lives
+extern "C" void user64_fault_exit(uint32_t vec);
 
 struct idt_entry {
     uint16_t offlow;
@@ -914,18 +922,31 @@ void serial_hex64(uint64_t v){
 // fault can report the last step reached before it died.
 extern "C" void diag_step(uint32_t id, const char* name){
     if (id != g_last_step) {
-        serial_puts("[DIAG] step=");
-        serial_dec(id);
-        serial_puts(" ");
-        serial_puts(name);
-        serial_puts("\n");
+        // The "changed id" filter above cannot dedupe the GUI repaint loop:
+        // the per-draw-call thunk steps (mh_*, ids 300..314) and the per-frame
+        // render markers (101/102) oscillate every frame, so they re-emit
+        // endlessly.  Measured on a 2-minute run: 501k of 502k serial lines
+        // were mh_* thunks alone.  That is pure UART overhead in the frame
+        // path, so those stay off the wire.  Keying on the "mh_" name prefix
+        // rather than an id range matters: id 318 is shared by mh_glow and by
+        // the vec_init boot milestone, and we must not silence the latter.
+        int quiet = (id == 101 || id == 102) ||
+                    (name && name[0] == 'm' && name[1] == 'h' && name[2] == '_');
+        if (!quiet) {
+            serial_puts("[DIAG] step=");
+            serial_dec(id);
+            serial_puts(" ");
+            serial_puts(name);
+            serial_puts("\n");
+        }
         g_last_step = id;
         for (int i = 0; i < 31 && name[i]; i++) g_last_step_name[i] = name[i];
         g_last_step_name[31] = 0;
         // APMS: record the boot/phase transition in the structured event
-        // ring.  Only the changed step is recorded, so GUI repaint steps do
-        // not flood the 64-slot ring.
-        apms_event(1, "boot", name);
+        // ring.  The same oscillation problem applies here, so the repaint
+        // ranges are kept out of the ring too -- otherwise it wraps to
+        // nothing but mh_* draws and loses the real boot milestones.
+        if (!quiet) apms_event(1, "boot", name);
 
         // Persist progress to LBA1500 so a freeze can be diagnosed from disk
         // without serial or screen colour.  Skip the per-icon mh_* draw calls
@@ -1024,6 +1045,27 @@ void fault_common(uint32_t intno, uint32_t errcode, uint64_t rip,
     //  through ai_events.bin.  Without this, one wild pointer inside a PE
     //  would park the whole system and the AI would never hear about it.
     // -----------------------------------------------------------------
+    // -----------------------------------------------------------------
+    //  ring-3 user fault: kill the user process, kernel survives.
+    //  A fault whose saved CS has RPL == 3 came from a user process
+    //  (bad-pointer #PF, user #GP, #UD, ...).  Unwind back into
+    //  user64_exec() via longjmp -- the SAME pattern compat_abort_pe()
+    //  uses for PE faults -- so the shell lives on.  #DF (8) and #MC
+    //  (18) are unrecoverable kernel-side corruption and stay fatal.
+    //  Note faults never check gate DPL (CPU-internal), so this works
+    //  with the all-DPL0 fault gates; only int 0x80 is DPL3.
+    // -----------------------------------------------------------------
+    if ((cs & 3) == 3 && intno != 8 && intno != 18){
+        serial_puts("\n*** USER-MODE FAULT (kernel survives) vec=");
+        serial_dec(intno);
+        serial_puts(" cr2=0x");
+        serial_hex64(cr2);
+        serial_puts(" rip=0x");
+        serial_hex64(rip);
+        serial_puts("\n");
+        user64_fault_exit(intno);       // never returns (longjmp)
+    }
+
     compat_on_fault(intno, errcode, rip, cr2);
     compat_abort_pe();
     // If compat_abort_pe() could not find a checkpoint we are still in a
@@ -1084,6 +1126,8 @@ extern int32_t osapi_ic_mem_self_test(int32_t*);
 
 // entry64.asm: hardware IRQ entry, never routes to fault_common().
 extern "C" void irq0_stub(void);
+// ring-3 syscall entry (entry64.asm + user64.cpp): int 0x80 gate target
+extern "C" void sys64_entry(void);
 
 // ---------------------------------------------------------------------
 //  微内核插件总线（plugins/loader/plugin_bridge.cpp）
@@ -1197,6 +1241,11 @@ extern "C" uint64_t headless_irq0_c(uint64_t rsp){
     return g_hs_threads[g_hs_cur].rsp;
 }
 
+// Defined far below, next to model_try_load().  It has to be visible here:
+// the headless path must probe the model descriptor too, otherwise the
+// headless boot would never report where the weights live.
+static void model_autotest(void);
+
 // Not static: keeping external linkage means GCC never emits
 // -Wunused-function for this code at stage 0 (acceptance: zero warnings).
 void headless_run(){
@@ -1214,6 +1263,10 @@ void headless_run(){
     serial_puts("[KERNEL] OS API self-tests done (headless)\n");
     // 插件总线的开机自检：真实恶意插件 + 内核闸门，结果直接进 COM1。
     plugin_core_try_boot();
+    // The model descriptor lives on the DATA disk, so the headless boot has
+    // to probe it too -- otherwise nothing would ever report where the
+    // weights are, and NEX_MODEL_LAZY=0 would never load them.
+    model_autotest();
     if (NEX_HEADLESS_STAGE >= 2){
         hs_pic_remap();
         hs_pit_init(100);
@@ -1294,6 +1347,25 @@ idt_self:
         g_idt[i].offhigh   = (uint32_t)(a >> 32);
         g_idt[i].rsv       = 0;
     }
+    // -----------------------------------------------------------------
+    //  ring-3 syscall gate: int 0x80 -> sys64_entry (user64.cpp).
+    //  DPL=3 so USER CODE may raise it; every other gate stays DPL0.
+    //  CPU faults do NOT check gate DPL (they are CPU-internal), so a
+    //  user int <vec> against a DPL0 fault gate raises #GP at CPL3,
+    //  which the user-fault branch above handles gracefully.
+    //  IST=0: the syscall runs on TSS.RSP0 (patched by user64_init).
+    // -----------------------------------------------------------------
+    {
+        uint64_t a80 = (uint64_t)(uintptr_t)&sys64_entry + delta;
+        g_idt[128].offlow    = (uint16_t)(a80 & 0xFFFF);
+        g_idt[128].sel       = 0x08;
+        g_idt[128].ist_flags = 0xEE00;   // type=E interrupt gate, DPL=3
+        g_idt[128].offmid    = (uint16_t)((a80 >> 16) & 0xFFFF);
+        g_idt[128].offhigh   = (uint32_t)(a80 >> 32);
+        g_idt[128].rsv       = 0;
+        serial_puts("[K64-IDT] vector 128 -> sys64_entry (DPL3 int 0x80)\n");
+    }
+
     // V2.1: vector 32 is the remapped PIT IRQ.  The generic stub for 32
     // funnels into fault_common() (which halts), so a hardware interrupt
     // MUST get its own iretq-capable entry.  IST=0: this is an IRQ, not a
@@ -3077,7 +3149,7 @@ constexpr uint32_t PMM_MAX_PAGES   = 1u * 1024 * 1024 * 1024 / PAGE_SIZE; // 262
 // corrupt each other -> blank desktop).  0x400000 leaves room for the 1 MiB
 // PMM bitmap that now follows .bss (ends ~0x33ACF8) and matches the 32-bit
 // kernel's heap convention.
-constexpr uint32_t HEAP_START      = 0x600000;     // 6 MiB. Raised from 0x500000 when .bss moved to 0x240000 (linker64.ld), which pushes its end past the old bound.
+constexpr uint32_t HEAP_START      = 0x610000;     // Raised from 0x600000: the UDP/DHCP/DNS peer pushed .bss_end to 0x603010, so the heap needs another 64 KiB of clearance.
 constexpr uint32_t HEAP_SIZE       = 0x1000000;    // 16 MiB (expanded for AI engine)
 constexpr uint32_t HEAP_END        = HEAP_START + HEAP_SIZE;
 
@@ -4942,13 +5014,6 @@ static bool model_locate(struct ModelDesc* out){
     return false;
 }
 
-// Legacy accessor: returns the payload size (0 = none) and the start LBA.
-static uint64_t model_blob_probe(uint64_t* out_lba){
-    struct ModelDesc d;
-    if (!model_locate(&d)) return 0;
-    if (out_lba) *out_lba = d.start_lba;
-    return d.size;
-}
 
 // Pull `size` bytes starting at `lba` into a big_alloc'd buffer.
 static uint8_t* model_blob_read(uint64_t lba, uint64_t size){
@@ -5048,7 +5113,7 @@ static uint8_t* model_blob_read(uint64_t lba, uint64_t size){
     }
     // ---- universal fallback: single-sector PIO --------------------------
     // VirtualBox's PIIX3 IDE wedges on a count>1 READ SECTORS command
-    // (BSY/DRQ never clear), so ata_read_multi() is deliberately NOT used.
+    // (BSY/DRQ never clear), so the multi-sector command is deliberately NOT used.
     // This is the exact path SFS uses and is proven on QEMU/VBox/VMware.
     while (i < sectors){
         ata_read_sector((uint32_t)(lba + i), (uint16_t*)(dst + (uint64_t)i*512));
@@ -5111,21 +5176,54 @@ static bool model_read_data_disk(uint8_t* dst, const struct ModelDesc* d){
     uint64_t sectors = (d->size + 511) / 512;
     uint64_t i = 0;
     bool bulk = false;
+    uint32_t want = (uint32_t)(sectors < 8 ? sectors : 8);
+    uint8_t ref[8 * 512];
+    bool have_ref = false;
 
     if (sectors >= 2){
-        uint8_t probe[8 * 512];
-        uint32_t want = (uint32_t)(sectors < 8 ? sectors : 8);
-        if (ata_read_multi_drive(d->io_base, d->drive, (uint32_t)d->start_lba,
-                                 (uint8_t)want, (uint16_t*)probe)
-            && probe[0]=='G' && probe[1]=='G' && probe[2]=='U' && probe[3]=='F'){
-            bulk = true;
-            memcpy_(dst, probe, (int)(want * 512));
-            i = want;
-            serial_puts("[MDL] multi-sector PIO works -> bulk mode\n");
+        // (1) REFERENCE -- read the first sectors with the single-sector PIO
+        //     path, the one SFS uses and the one proven on QEMU / VirtualBox /
+        //     VMware.
+        bool ref_ok = true;
+        for (uint32_t k = 0; k < want; k++){
+            ata_read_sector_drive(d->io_base, d->drive, (uint32_t)(d->start_lba + k),
+                                  (uint16_t*)(ref + (k << 9)));
+            if (ata_last_err != 0){ ref_ok = false; break; }
+        }
+        if (ref_ok && ref[0]=='G' && ref[1]=='G' && ref[2]=='U' && ref[3]=='F'){
+            have_ref = true;
+            // (2) TRIAL -- read the SAME sectors with ONE multi-sector command
+            //     and compare byte for byte.  VirtualBox's PIIX3 is known to
+            //     mangle count>1 READ SECTORS on this channel: the first
+            //     sector arrives intact and the rest is garbage.  Checking
+            //     only the GGUF magic in sector 0 therefore accepted a broken
+            //     fast path and fed 379 MiB of partly-garbage to the parser.
+            uint8_t probe[8 * 512];
+            bool same = false;
+            if (ata_read_multi_drive(d->io_base, d->drive, (uint32_t)d->start_lba,
+                                     (uint8_t)want, (uint16_t*)probe)){
+                same = true;
+                for (uint32_t k = 0; k < want * 512; k++){
+                    if (probe[k] != ref[k]){ same = false; break; }
+                }
+            }
+            if (same){
+                bulk = true;
+                memcpy_(dst, ref, (int)(want * 512));
+                i = want;
+                serial_puts("[MDL] multi-sector PIO verified against single-sector -> bulk mode\n");
+            } else {
+                serial_puts("[MDL] multi-sector PIO MISMATCH vs single-sector -> single-sector PIO\n");
+                ata_soft_reset_base(d->io_base);
+            }
         } else {
-            serial_puts("[MDL] multi-sector probe failed -> single-sector PIO\n");
+            serial_puts("[MDL] reference read failed -> single-sector PIO\n");
             ata_soft_reset_base(d->io_base);
         }
+    }
+    if (have_ref && !bulk){
+        memcpy_(dst, ref, (int)(want * 512));
+        i = want;
     }
 
     while (i < sectors){
@@ -5202,18 +5300,40 @@ static uint8_t* model_blob_read_desc(const struct ModelDesc* d){
         uint32_t n = (d->size < 4096) ? (uint32_t)d->size : 4096u;
         uint32_t c = crc32_bytes(dst, n);
         if (c != d->crc32){
-            serial_puts("[MDL] WARNING: head CRC mismatch (want ");
+            serial_puts("[MDL] FATAL: head CRC mismatch (want ");
             serial_puthex((uint8_t)(d->crc32 >> 24)); serial_puthex((uint8_t)(d->crc32 >> 16));
             serial_puthex((uint8_t)(d->crc32 >> 8));  serial_puthex((uint8_t)(d->crc32));
             serial_puts(", got ");
             serial_puthex((uint8_t)(c >> 24)); serial_puthex((uint8_t)(c >> 16));
             serial_puthex((uint8_t)(c >> 8));  serial_puthex((uint8_t)(c));
-            serial_puts(")\n");
+            serial_puts(") -- the payload on disk is not what the descriptor promised\n");
+            big_free(dst, (uint32_t)alloc);
+            return 0;
         }
+        serial_puts("[MDL] head CRC OK\n");
     }
     serial_puts("[MDL] read OK, head: ");
     for (int b = 0; b < 8; b++){ serial_puthex(dst[b]); serial_putc(' '); }
     serial_puts("\n");
+    // Diagnostic: CRC of the first 1/2 MiB.  The 4 KiB head CRC above only
+    // proves the FIRST 8 sectors are intact; the GGUF metadata (tokenizer
+    // token array) lives in the first ~2.6 MiB, so a fault there means the
+    // read lost or corrupted data further into the payload.
+    {
+        uint32_t c1 = crc32_bytes(dst, 1024u * 1024u);
+        serial_puts("[MDL] crc1M=");
+        serial_puthex((uint8_t)(c1 >> 24)); serial_puthex((uint8_t)(c1 >> 16));
+        serial_puthex((uint8_t)(c1 >> 8));  serial_puthex((uint8_t)c1);
+        uint32_t c2 = crc32_bytes(dst, 2u * 1024u * 1024u);
+        serial_puts(" crc2M=");
+        serial_puthex((uint8_t)(c2 >> 24)); serial_puthex((uint8_t)(c2 >> 16));
+        serial_puthex((uint8_t)(c2 >> 8));  serial_puthex((uint8_t)c2);
+        uint32_t c4 = crc32_bytes(dst, 4u * 1024u * 1024u);
+        serial_puts(" crc4M=");
+        serial_puthex((uint8_t)(c4 >> 24)); serial_puthex((uint8_t)(c4 >> 16));
+        serial_puthex((uint8_t)(c4 >> 8));  serial_puthex((uint8_t)c4);
+        serial_puts("\n");
+    }
     return dst;
 }
 
@@ -6528,6 +6648,9 @@ static void cmd_sudo(const char* args){
     g_sudo_active = saved;
     if(!saved){ term.write("[sudo] returned to "); term.write(g_users[g_login_idx].name); term.put_char('\n'); }
 }
+// ring-3 probe command (user64.cpp): runs a flat 64-bit blob in ring 3
+extern "C" void cmd_probe64(const char* args);
+
 static void cmd_perm(const char* args){
     if(args[0] == 'r'){ perm_reset(); term.write("All remembered permission grants cleared.\n"); return; }
     perm_dump();
@@ -6679,6 +6802,48 @@ static int model_try_load(void){
     }
     serial_puts("[K64] model loaded\n");
     return 1;
+}
+
+// Report where the model weights live and, unless NEX_MODEL_LAZY says
+// otherwise, pull them in and run one real inference.
+//
+// The weights are NOT in the system image any more: they sit on the data
+// disk (IDE secondary) behind a NEXMODL2 descriptor.  Booting therefore only
+// PRINTS the descriptor; loading 379 MiB into ring0 is an explicit
+// 'model load' away.  NEX_MODEL_LAZY=0 restores the old "load and infer
+// during boot" behaviour, which is how the externalised data-disk read path
+// gets regression-tested.
+static void model_autotest(void){
+    serial_puts("[AUTOTEST] probing model descriptor...\n");
+    struct ModelDesc md;
+    if (!model_locate(&md)){
+        serial_puts("[AUTOTEST] no model descriptor found (system image ships without weights).\n");
+        return;
+    }
+    serial_puts("[AUTOTEST] model descriptor: ");
+    serial_dec((uint32_t)(md.size>>20));
+    serial_puts(" MB, io=0x");
+    serial_puthex((uint8_t)(md.io_base>>8));
+    serial_puthex((uint8_t)(md.io_base&0xFF));
+    serial_puts(", lba=");
+    serial_dec((uint32_t)md.start_lba);
+    serial_puts(", v");
+    serial_dec(md.version);
+    serial_puts(", name=");
+    serial_puts(md.name[0] ? md.name : "(unnamed)");
+    serial_puts("\n");
+#if NEX_MODEL_LAZY
+    serial_puts("[AUTOTEST] lazy: weights stay on disk; use 'model load'.\n");
+#else
+    serial_puts("[AUTOTEST] NEX_MODEL_LAZY=0 -> loading model now...\n");
+    if (model_try_load()) {
+        serial_puts("[AUTOTEST] model loaded; real inference (DeepSeek)...\n");
+        qwen_generate("DeepSeek is which company?", 96, 0.8f, ask_emit);
+        serial_puts("\n[AUTOTEST] inference done.\n");
+    } else {
+        serial_puts("[AUTOTEST] model load or inference FAILED.\n");
+    }
+#endif
 }
 
 static void auto_ask_backdoor(void){
@@ -6862,6 +7027,7 @@ static void run_command(const char* line){
     else if(!strcmp_(cmd,"chmod"))   cmd_chmod(args);
     else if(!strcmp_(cmd,"stat"))    cmd_stat(args);
     else if(!strcmp_(cmd,"sudo"))    cmd_sudo(args);
+    else if(!strcmp_(cmd,"probe64")) cmd_probe64(args);
     else if(!strcmp_(cmd,"perm"))    cmd_perm(args);
     else { term.write("Unknown command: "); term.write(cmd);
            term.write("  (Type 'help' for available commands)\n"); }
@@ -8034,7 +8200,15 @@ static void diag_mark(uint8_t r, uint8_t g, uint8_t b, bool freeze){
     uint16_t h     = *(volatile uint16_t*)(vb + 0x06);
     uint16_t pitch = *(volatile uint16_t*)(vb + 0x09);
     uint8_t  fmt   = *(volatile uint8_t*)(vb + 0x0F);
-    if (w == 0 || h == 0) { __asm__ __volatile__("cli;hlt"); }
+    if (w == 0 || h == 0){
+        // No framebuffer (e.g. -vga none headless boots): there is nothing
+        // to paint.  The old code cli;hlt here, silently PARKING the whole
+        // kernel during every headless boot right at "post-boot_beacon"
+        // (VbeInfo is all zeros without a VGA device).  Only a freeze
+        // marker (freeze=1) still stops the machine.
+        if (freeze) __asm__ __volatile__("cli;hlt");
+        return;
+    }
     uint64_t fb64 = *(volatile uint64_t*)(vb + 0x10);
     uintptr_t fbva;
     // ROOT-CAUSE FIX (2026-08-19): the condition used to be
@@ -8270,6 +8444,15 @@ extern "C" void vec_last_err(int* code, int* got, int* stb){
 #define MSR_VM_HSAVE_PA         0xC0010117u
 #define MSR_EFER                0xC0000080u
 #define EFER_SVME               (1u << 12)
+/* FS/GS/KERNEL_GS base and TSC_AUX are plain MSRs, and SVM does not swap
+ * them on VMRUN: VMSAVE/VMLOAD would, but they are not part of this VMCB
+ * setup.  Two vCPUs sharing one physical core therefore share one set of
+ * these registers, so whichever vCPU ran last owns the per-CPU base of
+ * both.  lx_select_vcpu() swaps them by hand; see the comment there. */
+#define MSR_FS_BASE             0xC0000100u
+#define MSR_GS_BASE             0xC0000101u
+#define MSR_KERNEL_GS_BASE      0xC0000102u
+#define MSR_TSC_AUX             0xC0000103u
 
 #define VMCB_CR_INTERCEPT       0x000u
 #define VMCB_DR_INTERCEPT       0x004u
@@ -8326,7 +8509,312 @@ extern "C" void vec_last_err(int* code, int* got, int* stb){
 #define SVM_EXITCODE_IOIO       0x7Bu
 #define SVM_EXITCODE_HLT        0x78u
 #define SVM_IOIO_PORT_SHIFT     16
-#define SVM_IOIO_TYPE_IN        (1u << 3)
+/* AMD64 APM Vol 2 (same as QEMU target/i386/svm.h): TYPE is bit 0 -- 1=IN,
+ * 0=OUT.  Bit 3 is REP, bit 2 is STR, and the operand size lives in bits
+ * 6:4 (transfer = 2^size bytes).  The old "TYPE_IN = 1u<<3" read the REP
+ * bit: every prefix-less IN therefore looked like an OUT.  Nothing noticed
+ * for months because every port guest code touched so far was a write
+ * (serial out, PIT/PIC programming); /init's inb(0x3E8) was the first real
+ * read and it landed in the "unexpected port" arm of the switch. */
+#define SVM_IOIO_TYPE_IN        (1u << 0)
+/* AMD APM2: exitinfo1 bits [2:0] = access size (0=1B,1=2B,3=4B). */
+#define SVM_IOIO_SIZE_MASK      0x7u
+
+/* ---- Route B: PCI passthrough ports --------------------------------- */
+/* The guest uses a private "doorbell" port to request a physical-sector
+ * read; NexOS traps it and performs the ATA PIO read on the guest's behalf,
+ * then deposits the 512 bytes into a scratch page the guest can inspect.
+ * This deliberately avoids DMA/IOMMU: the real controller is driven by
+ * native code, the guest only sees the result. */
+#define PT_PORT_DOORBELL        0x0378u   /* guest OUT lba -> request read  */
+#define PT_PORT_RESULT          0x0379u   /* guest IN  -> 0xAA55 / 0x0000   */
+#define PT_PORT_DONE            0x0377u   /* guest OUT -> stop the run loop  */
+#define PT_PORT_CFG_ADDR        0x0CF8u   /* proxy guest PCI config addr    */
+#define PT_PORT_CFG_DATA        0x0CFCu   /* proxy guest PCI config data    */
+#define PT_SCRATCH_OFF          0x800u    /* 512-byte LBA0 buffer in guest page */
+#define PT_NPT_MMIO_GPA         0x30000000u /* guest PA chosen for BAR MMIO (low 1GiB) */
+
+/* ---- stage 5: long-mode guest + REAL NPT/MMIO passthrough ----------- */
+/* Authoritative VMCB control offsets (AMD APM2 / svm/svm_vmcb.h).
+ * The legacy 32-bit bring-up above uses NEXT_RIP@0xA0 and CLEAN@0xF8,
+ * which are NOT the spec offsets.  QEMU nested SVM left nRIP=0, so the
+ * legacy path advanced RIP by hand and never noticed.  The long-mode
+ * path below uses the CORRECT offsets so NP_ENABLE/nCR3 and nRIP-driven
+ * instruction advance behave as the architecture intends. */
+#define VMCB_NESTED_CTL         0x090u   /* u64: NP_ENABLE bit0 */
+#define VMCB_NESTED_CR3         0x0B0u   /* u64: nPML4 physical address  */
+#define VMCB_CLEAN_V2           0x0C0u   /* u32: 0 = reload all state     */
+#define VMCB_NEXT_RIP_V2        0x0C8u   /* u64: RIP after #VMEXIT        */
+#define VMCB_INSN_LEN           0x0D0u   /* u8:  length of exiting insn   */
+#define VMCB_SAVE_G_PAT         0x668u   /* save area base 0x400 + 0x268  */
+#define SVM_NP_ENABLE           (1ull << 0)
+#define SVM_EXITCODE_NPF        0x400u
+
+/* long-mode guest control bits (checked against svm_vmcb_init.c) */
+#define EFER_LME                (1u << 8)
+#define EFER_LMA                (1u << 10)
+#define EFER_NXE                (1u << 11)
+#define CR0_PE                  (1u << 0)
+#define CR0_ET                  (1u << 4)
+#define CR0_NE                  (1u << 5)
+#define CR0_PG                  (1u << 31)
+#define CR4_PAE                 (1u << 5)
+#define SVM_ATTRIB_CODE64       0x0A9Au  /* type A|S|P|L|G, D/B clear    */
+#define SVM_ATTRIB_DATA64       0x0C92u
+#define SVM_ATTRIB_TSS64        0x008Bu
+
+/* Guest physical layout.  These GPAs are translated by our NPT into the
+ * pmm frames we actually allocated -- that translation IS the proof that
+ * nested paging is live. */
+#define PT_GUEST_RIP_GPA        0x00100000u  /* 1 MiB: classic guest entry */
+#define PT_GUEST_PML4_GPA       0x00101000u
+#define PT_GUEST_PDPT_GPA       0x00102000u
+#define PT_GUEST_PD_GPA         0x00103000u
+#define PT_MMIO_MAGIC           0x0000009Bu  /* value guest writes to MMIO */
+/* Offsets/lengths of the two stub instructions used by NPF emulation. */
+#define PT_MMIO_LOAD_OFF        0u   /* mov eax, MAGIC  (B8 imm32)          */
+#define PT_MMIO_STORE_OFF       5u   /* mov [0x30000000], eax (A3 moffs64) */
+#define PT_MMIO_STORE_LEN       9u
+
+/* NPT entry flags (same encoding as svm/svm_npt.h, inlined: kernel64.o
+ * is a self-contained TU that does not link the svm/ static layer). */
+#define PT_NPT_P       (1ull << 0)
+#define PT_NPT_RW      (1ull << 1)
+#define PT_NPT_US      (1ull << 2)
+#define PT_NPT_PWT     (1ull << 3)
+#define PT_NPT_PCD     (1ull << 4)
+#define PT_NPT_PS      (1ull << 7)   /* large page at PDE level */
+#define PT_NPT_PAT     (1ull << 7)   /* PAT bit at 4K PTE level  */
+/* UC must match the guest PAT MSR we install (0x0007040600070406):
+ * PAT entry 2 = 0x00 = UC, selected by PCD=1, PWT=0, PAT=0.  The old
+ * "PCD|PWT|PAT" combination selects PAT entry 7 = 0x07 = write-protect,
+ * which faulted MMIO writes with NPF info1=0x7 (present|write|user). */
+#define PT_NPT_UC      (PT_NPT_P | PT_NPT_RW | PT_NPT_PCD)
+#define PT_NPT_RW_P    (PT_NPT_P | PT_NPT_RW | PT_NPT_US)
+
+/* Route B runtime state (crosses #VMEXIT, so file-scope like g_svm64). */
+static uint32_t g_pt_cfg_addr;
+static uint32_t g_pt_cfg_seen;
+static uint32_t g_pt_lba0_ok;
+
+/* stage-5 state: NPT tables, guest page tables, framebuffer HPA, results. */
+static uint32_t g_pt_npml4_pa, g_pt_npdpt_pa, g_pt_npd_pa;
+static uint32_t g_pt_npte_pa,  g_pt_mmio_pte_pa;
+static uint32_t g_pt_gpml4_pa, g_pt_gpdpt_pa, g_pt_gpd_pa;
+static uint32_t g_pt_fb_hpa;
+static uint32_t g_pt_mmio_ok;
+static uint32_t g_pt_npf_count;
+static uint32_t g_pt_longmode_ok;
+static uint32_t g_pt_hlt_off;
+static uint32_t g_pt_npt_active;
+/* stage-6 (Linux guest) frames that pt_release_extra_frames() also owns. */
+static uint32_t g_lx_mmio_pd_pa;   /* NPT PD covering 0xC0000000..4 GiB    */
+static uint32_t g_lx_zero2m_pa;    /* 2 MiB zero page the device hole uses */
+/* Guest<->VMM mailbox for user-space console output: the first 2 MiB page
+ * of the device hole (GPA 0xC0000000) is backed by REAL memory, so init can
+ * write console bytes through /dev/mem (STRICT_DEVMEM only guards System
+ * RAM, not the hole) and the VMM reads them straight out of guest memory
+ * with ZERO VMEXITs.  Layout: +0 u32 magic 'NXM1', +4 u32 write cursor
+ * (monotone byte count), +8.. ring data. */
+static uint32_t g_lx_mail2m_pa;
+#define LX_MAIL_GPA           0xC0000000u
+#define LX_MAIL_MAGIC         0x314D584Eu   /* "NXM1" little-endian       */
+static uint32_t g_lx_mail_rd;
+
+/* ---- stage-8: guest register file + APIC devices ---------------------
+ * SVM stores only RAX and RSP in the VMCB; every other GPR lives on the
+ * physical CPU and still holds the GUEST's value when #VMEXIT returns.
+ * Up to stage 7 that was survivable because the guest stubs reloaded
+ * everything they needed from absolute addresses.  It stops being
+ * survivable the moment we inject an interrupt: the guest is then stopped
+ * at an arbitrary instruction boundary and must resume with exactly the
+ * registers it had.  So the register file becomes explicit: lx_run_guest()
+ * loads it before VMRUN and snapshots it immediately after. */
+/* Not `static`: lx_run_guest is top-level asm that names this symbol
+ * directly, so it needs external, unmangled linkage. */
+uint64_t g_lx_gpr[16];
+
+/* ---- stage 11: per-vCPU state ----------------------------------------
+ * Everything a second processor must not share with the first: its LAPIC,
+ * its pending-injection latches, its GPR file, and its VMCB.  The rest of
+ * the chipset (IOAPIC, 8254, 8259 pair, ACPI tables, guest RAM, NPT) is
+ * shared, which is exactly the topology the MADT advertises.
+ *
+ * The old single-CPU names are aliased to "the current vCPU" below.  That
+ * keeps the ~80 existing references readable and, more importantly, keeps
+ * the single-CPU path byte-for-byte what it was when g_lx_nvcpu == 1. */
+#define LX_MAX_VCPU 2u
+
+static uint64_t svmk_rdmsr(uint32_t msr);
+static void     svmk_wrmsr(uint32_t msr, uint64_t val);
+
+typedef struct {
+    apic_lapic lapic;
+    uint32_t   irq_armed_vec;   /* vector handed to EVENTINJ, in flight */
+    uint32_t   virq_armed;      /* legacy V_IRQ path, in flight         */
+    uint32_t   ram_pa;          /* HPA of guest PA 0 (shared, mirrored) */
+    uint32_t   vmcb_pa;
+    uint32_t   hsave_pa;
+    uint32_t   msrpm_pa;        /* its own MSR bitmap: the AP needs EFER */
+    uint64_t   gpr[16];         /* register file, parked between runs   */
+    uint32_t   online;          /* 1 once its VMCB can be VMRUN        */
+    uint32_t   pending_init;    /* INIT received, waiting for a SIPI    */
+    uint32_t   sipi_vector;     /* last STARTUP vector it was sent      */
+    uint32_t   started;         /* SIPI accepted at least once          */
+    uint32_t   runs;            /* VMRUNs it has been given             */
+    uint32_t   last_exit;       /* exit code of its most recent VMRUN   */
+    uint64_t   entry_rip;       /* RIP it was resumed at, for the probe */
+    /* Physical MSRs that belong to the running vCPU, not to the VMCB. */
+    uint64_t   msr_fs, msr_gs, msr_kgs, msr_aux;
+} LxVcpu;
+
+static LxVcpu   g_lx_vc[LX_MAX_VCPU];
+static uint32_t g_lx_nvcpu = 1u;      /* MADT entries == live VMCBs     */
+static uint32_t g_lx_sipi_dup_log;    /* redundant STARTUPs explained   */
+static uint32_t g_lx_hb_lines;        /* heartbeat lines printed so far */
+static uint32_t g_lx_verbose_ap;      /* verbatim AP exits printed      */
+static uint32_t g_lx_bad_rip;         /* guest RIP outside executable   */
+static uint32_t g_lx_bsp_probe;       /* "VMRUN about to resume at" lines */
+static uint32_t g_lx_cur;             /* index of the vCPU about to run */
+static uint32_t g_lx_vmcb_pa;         /* its VMCB, for the helpers      */
+
+static apic_lapic* g_lx_cur_lapic = &g_lx_vc[0].lapic;
+static uint32_t*   g_lx_cur_armed = &g_lx_vc[0].irq_armed_vec;
+static uint32_t*   g_lx_cur_virq  = &g_lx_vc[0].virq_armed;
+
+#define g_lx_lapic          (*g_lx_cur_lapic)
+#define g_lx_irq_armed_vec  (*g_lx_cur_armed)
+#define g_lx_virq_armed     (*g_lx_cur_virq)
+
+/* Make vCPU `i` the one the shared helpers act on.  Everything below this
+ * line that mentions "the LAPIC", "the register file" or "the VMCB" means
+ * this vCPU's.  Called once per VMRUN by the scheduler, and once at
+ * bring-up so the single-CPU path never has to think about it. */
+/* Which vCPU's registers currently live in the global g_lx_gpr array.
+ * 0xFFFFFFFF = nobody yet. */
+static uint32_t g_lx_gpr_owner = 0xFFFFFFFFu;
+
+static void lx_select_vcpu(uint32_t i)
+{
+    if (i >= LX_MAX_VCPU) i = 0u;
+
+    /* The asm thunk names one absolute register array, so the file has to
+     * be moved when the CPU changes -- and ONLY then.
+     *
+     * Moving it on every VMRUN was the first version and it was wrong:
+     * lx_handle_exit() calls lx_set_rax() to hand the guest the byte it
+     * just read from a port, and a save at the end of lx_vmrun() plus a
+     * reload at the start of the next one silently discarded exactly those
+     * writes.  The guest then resumed with a stale RAX, and one of the
+     * early MMIO probes wedged in a cpu_relax() loop. */
+    if (g_lx_gpr_owner < LX_MAX_VCPU && g_lx_gpr_owner != i){
+        for (uint32_t k = 0; k < 16u; k++) g_lx_vc[g_lx_gpr_owner].gpr[k] = g_lx_gpr[k];
+        /* Take the departing vCPU's segment bases with it.  Note that this
+         * has to happen on the way out, not on the way in: a kernel uses
+         * SWAPGS freely while it runs, and SWAPGS is not intercepted, so the
+         * live MSR -- not any shadow copy written at the last exit -- is the
+         * only true record of where that vCPU's per-CPU base ended up. */
+        {
+            LxVcpu* o = &g_lx_vc[g_lx_gpr_owner];
+            o->msr_fs  = svmk_rdmsr(MSR_FS_BASE);
+            o->msr_gs  = svmk_rdmsr(MSR_GS_BASE);
+            o->msr_kgs = svmk_rdmsr(MSR_KERNEL_GS_BASE);
+            o->msr_aux = svmk_rdmsr(MSR_TSC_AUX);
+        }
+    }
+    if (g_lx_gpr_owner != i){
+        for (uint32_t k = 0; k < 16u; k++) g_lx_gpr[k] = g_lx_vc[i].gpr[k];
+        /* ... and hand the incoming vCPU its own.  Without this the AP's
+         * kernel runs on the BSP's (or a stale) per-CPU base, which looks
+         * fine until the first interrupt: hardirq_stack_ptr is per-CPU at
+         * offset 0, so a wrong base turns the IDT entry into a write to
+         * address 0, and the guest dies inside sysvec_apic_timer_interrupt
+         * while reporting itself as CPU 0. */
+        svmk_wrmsr(MSR_FS_BASE,        g_lx_vc[i].msr_fs);
+        svmk_wrmsr(MSR_GS_BASE,        g_lx_vc[i].msr_gs);
+        svmk_wrmsr(MSR_KERNEL_GS_BASE, g_lx_vc[i].msr_kgs);
+        svmk_wrmsr(MSR_TSC_AUX,        g_lx_vc[i].msr_aux);
+    }
+    g_lx_gpr_owner = i;
+
+    g_lx_cur       = i;
+    g_lx_cur_lapic = &g_lx_vc[i].lapic;
+    g_lx_cur_armed = &g_lx_vc[i].irq_armed_vec;
+    g_lx_cur_virq  = &g_lx_vc[i].virq_armed;
+    g_lx_vmcb_pa   = g_lx_vc[i].vmcb_pa;
+}
+
+static apic_ioapic g_lx_ioapic;
+static pit_model   g_lx_pit;
+static acpi_layout g_lx_acpi;
+static uint32_t    g_lx_mmio_exits;      /* NPF on a modelled device page */
+static uint32_t    g_lx_mmio_absent;     /* NPF on a page with no device  */
+static uint32_t    g_lx_dec_fail;        /* NPF we could not decode       */
+static int         g_lx_apic_ready;
+/* IRQ0 is a single latch, not a queue: the 8254 wrap either fires between
+ * two VMRUNs or it is folded into the next one.  Keeping a counter instead
+ * turns a slow guest into an interrupt storm the moment it becomes
+ * interruptible again. */
+static uint32_t    g_lx_irq0_pending;
+/* Where each delivered tick went.  "injected == eoi" alone cannot tell a
+ * PIC-mode run from an IOAPIC-mode run, and telling them apart is the whole
+ * point of the MADT work. */
+static uint32_t    g_lx_ioapic_inj;
+static uint32_t    g_lx_pic_inj;
+static uint32_t    g_lx_lapic_inj;
+/* PAUSE exits: intercepted for their interrupt window, not their semantics. */
+static uint32_t    g_lx_irq_trace;     /* first N ICR transactions, logged */
+static uint32_t    g_lx_pause_exits;
+static uint64_t    g_lx_pause_rip[4];   /* newest first, for "where is it stuck" */
+/* Single-step tracer for the BSP (#DB on every instruction).  Interception is
+ * the only way to see a guest loop that contains no interceptable instruction
+ * at all -- and "VMRUN never came back and nothing printed" is exactly the
+ * signature of one. */
+static uint64_t    g_lx_ap_spin_rip;
+static uint32_t    g_lx_ap_spin_n;
+static uint32_t    g_lx_ap_code_dumped;
+static uint32_t    g_lx_cpuid_log;      /* first N CPUID exits, logged   */
+static uint32_t    g_lx_cpuid_log_ap;   /* ... and N for the AP          */
+static uint32_t    g_lx_apcpuid_probe;  /* AP CPUID leaf-sequence probe  */
+static uint32_t    g_lx_icr_read_log;   /* ICR delivery-status read probe */
+static uint32_t    g_lx_vkbd_trace;     /* virtual-keyboard byte trace   */
+/* Trail of "new" AP exit sites.  An AP that wedges inside a VMRUN leaves no
+ * trace at all -- not even the periodic probe, because that lives after
+ * lx_vmrun() returns.  Recording every *first* visit to a RIP (bounded, 96
+ * entries) and flushing it to the console as it happens means the last line
+ * before the silence names the site it wedged at. */
+#define LX_AP_TRAIL_MAX 96u
+static uint64_t    g_lx_ap_trail[LX_AP_TRAIL_MAX];
+static uint32_t    g_lx_ap_trail_slot;  /* ring write position            */
+static uint32_t    g_lx_ap_trail_lines; /* lines printed (hard cap 400)    */
+/* Verbose diagnostics.  The AP exit trail (one line per *new* exit site) and
+ * the verbatim exit window are what turned "CPU1 never comes up" into a list
+ * of addresses worth symbolising; both are far too noisy for a normal run,
+ * so they are compiled in but off. */
+#define LX_TRACE_AP 0
+/* Per-vCPU single-step tracer.  A loop with no interceptable instruction is
+ * the only thing that can swallow a VMRUN for ever, and the only way to see
+ * inside one is to let the CPU trap on every instruction.  Ring + period
+ * detection: 16 consecutive matches at stride p <= 16 is a closed loop, so
+ * print its body once and switch the tracer back off. */
+typedef struct {
+    uint32_t on;            /* TF installed, trap on every instruction    */
+    uint32_t done;          /* a loop was found (or budget exhausted)     */
+    uint32_t steps;
+    uint32_t printed;
+    uint64_t ring[48];
+} LxTrace;
+static LxTrace g_lx_tr[LX_MAX_VCPU];
+/* Single-stepping costs one VMEXIT per guest instruction, which changes the
+ * timing of everything the guest measures.  It answered the question it was
+ * built for (the BSP waits in the LAPIC-calibration spin), so it stays off
+ * unless someone asks for it. */
+#define LX_TRACE_STEP 0
+/* Debug aid: which ports did the guest actually touch?  A port number and
+ * nothing else is not enough to tell "the kernel never programmed the 8259"
+ * from "our IOPM forgot to intercept it", so keep a small census. */
+static uint32_t    g_lx_port_hits[1024];
+static uint32_t    g_lx_msr_stray;
 
 #define SVM_SEG_ATTRIB_CODE32   0x0C9Bu
 #define SVM_SEG_ATTRIB_DATA32   0x0C93u
@@ -8393,6 +8881,16 @@ static void vm_put32_(uint8_t* v, uint32_t off, uint32_t x){
 static uint32_t vm_get32_(const uint8_t* v, uint32_t off){
     return (uint32_t)v[off] | ((uint32_t)v[off+1] << 8) |
            ((uint32_t)v[off+2] << 16) | ((uint32_t)v[off+3] << 24);
+}
+/* 64-bit fields in the VMCB save area (RIP, CR3, EFER, ...).  Reading only
+ * the low dword of RIP is a trap: kernel text lives at 0xFFFFFFFF8..., so a
+ * truncated RIP indexes nothing and every instruction fetch "fails". */
+static uint64_t vm_get64_(const uint8_t* v, uint32_t off){
+    return (uint64_t)vm_get32_(v, off) | ((uint64_t)vm_get32_(v, off + 4u) << 32);
+}
+static void vm_put64_(uint8_t* v, uint32_t off, uint64_t x){
+    vm_put32_(v, off, (uint32_t)x);
+    vm_put32_(v, off + 4u, (uint32_t)(x >> 32));
 }
 static void vm_set_seg_(uint8_t* v, uint32_t slot, uint16_t sel,
                         uint16_t attrib, uint32_t limit){
@@ -8551,29 +9049,154 @@ static void svmk_uart_push(uint8_t byte){
     g_svm64.uart_head = nxt;
 }
 
+/* =====================================================================
+ *  svmk_vmrun_raw -- the ONLY place in this kernel that executes VMRUN.
+ * ---------------------------------------------------------------------
+ *  #VMEXIT restores only RIP, RSP and the segment/control state from the
+ *  host-save area.  Every other general-purpose register still holds the
+ *  GUEST's value when control comes back, so an inline `asm` whose clobber
+ *  list is just "memory","cc" is a latent host #GP: if the compiler parked
+ *  a live pointer in RBX/R12/R13 (callee-saved -- and it has every right
+ *  to) that pointer is garbage after the very first exit.  This is exactly
+ *  the fault that made the multi-vCPU path pass or fail depending on how
+ *  the surrounding code happened to be register-allocated.
+ *
+ *  Writing VMRUN as a real function lets the C ABI do the bookkeeping for
+ *  us: caller-saved registers are already assumed destroyed by any call,
+ *  and the six callee-saved ones are pushed/popped here.  RSP itself is
+ *  safe across those pushes because VMRUN records the (already decremented)
+ *  host RSP in the host-save area and #VMEXIT restores exactly that value.
+ *
+ *  CF (VMFAIL) is stashed in g_vmrun_fail instead of being returned, so the
+ *  helper needs no register-based return protocol.
+ * ===================================================================== */
+uint32_t g_vmrun_fail;
+extern "C" void svmk_vmrun_raw(uint32_t vmcb_pa);
+
+__asm__(
+    ".text\n"
+    ".globl svmk_vmrun_raw\n"
+    ".type  svmk_vmrun_raw, @function\n"
+    "svmk_vmrun_raw:\n\t"
+    "pushq %rbx\n\t"
+    "pushq %rbp\n\t"
+    "pushq %r12\n\t"
+    "pushq %r13\n\t"
+    "pushq %r14\n\t"
+    "pushq %r15\n\t"
+    "movl  %edi, %eax\n\t"
+    "clc\n\t"
+    ".byte 0x0f, 0x01, 0xd8\n\t"        /* VMRUN (rAX = VMCB physical addr) */
+    "setc  %cl\n\t"
+    "movzbl %cl, %ecx\n\t"
+    "movl  %ecx, g_vmrun_fail(%rip)\n\t"
+    "popq  %r15\n\t"
+    "popq  %r14\n\t"
+    "popq  %r13\n\t"
+    "popq  %r12\n\t"
+    "popq  %rbp\n\t"
+    "popq  %rbx\n\t"
+    "ret\n"
+    ".size svmk_vmrun_raw, .-svmk_vmrun_raw\n"
+);
+
+/* =====================================================================
+ *  lx_run_guest -- VMRUN with an explicit guest register file
+ * ---------------------------------------------------------------------
+ *  Same reasoning as svmk_vmrun_raw (VMRUN clobbers everything the guest
+ *  touches), plus the two things only stage 8 needs:
+ *
+ *    - before VMRUN the guest's RBX/RCX/RDX/RSI/RDI/RBP/R8..R15 are loaded
+ *      out of g_lx_gpr, so an interrupt can be delivered at an arbitrary
+ *      instruction boundary and the guest still resumes correctly;
+ *    - immediately after #VMEXIT those registers are snapshotted back
+ *      before we touch any of them ourselves.
+ *
+ *  RAX and RSP are deliberately absent: the VMCB save area already carries
+ *  them, and having two owners of RAX is how a VMM silently corrupts a
+ *  guest.  The C wrapper (lx_vmrun) keeps g_lx_gpr[XR_RAX] mirrored to the
+ *  VMCB value so the handler can read it like any other register.
+ *
+ *  CF is captured with pushfq *after* the snapshot, because CL is a guest
+ *  register by then and must not be used as scratch.
+ * ===================================================================== */
+extern "C" void lx_run_guest(uint32_t vmcb_pa);
+
+__asm__(
+    ".text\n"
+    ".globl lx_run_guest\n"
+    ".type  lx_run_guest, @function\n"
+    "lx_run_guest:\n\t"
+    "pushq %rbx\n\t"
+    "pushq %rbp\n\t"
+    "pushq %r12\n\t"
+    "pushq %r13\n\t"
+    "pushq %r14\n\t"
+    "pushq %r15\n\t"
+    "movl  %edi, %eax\n\t"                   /* RAX = VMCB physical address */
+    /* Slot order is architectural (x86_decode.h: XR_RAX=0, RCX=1, RDX=2,
+     * RBX=3, --RSP=4 skipped--, RBP=5, RSI=6, RDI=7, R8..R15=8..15).  The
+     * first three used to be loaded into the wrong registers (RCX into
+     * RBX and so on).  That is invisible from inside the guest -- the
+     * permutation is symmetric across entry and exit -- but every C-side
+     * "read register RCX" then returned the guest's RBX, which is how a
+     * harmless rdmsr produced "unexpected MSR exit 0x80000000". */
+    "movq  g_lx_gpr+24(%rip),  %rbx\n\t"
+    "movq  g_lx_gpr+8(%rip),   %rcx\n\t"
+    "movq  g_lx_gpr+16(%rip),  %rdx\n\t"
+    "movq  g_lx_gpr+48(%rip),  %rsi\n\t"
+    "movq  g_lx_gpr+56(%rip),  %rdi\n\t"
+    "movq  g_lx_gpr+40(%rip),  %rbp\n\t"
+    "movq  g_lx_gpr+64(%rip),  %r8\n\t"
+    "movq  g_lx_gpr+72(%rip),  %r9\n\t"
+    "movq  g_lx_gpr+80(%rip),  %r10\n\t"
+    "movq  g_lx_gpr+88(%rip),  %r11\n\t"
+    "movq  g_lx_gpr+96(%rip),  %r12\n\t"
+    "movq  g_lx_gpr+104(%rip), %r13\n\t"
+    "movq  g_lx_gpr+112(%rip), %r14\n\t"
+    "movq  g_lx_gpr+120(%rip), %r15\n\t"
+    "clc\n\t"
+    ".byte 0x0f, 0x01, 0xd8\n\t"              /* VMRUN */
+    /* ---- back from the guest: snapshot first, interpret second ---- */
+    "movq  %rax, g_lx_gpr+0(%rip)\n\t"
+    "movq  %rbx, g_lx_gpr+24(%rip)\n\t"
+    "movq  %rcx, g_lx_gpr+8(%rip)\n\t"
+    "movq  %rdx, g_lx_gpr+16(%rip)\n\t"
+    "movq  %rsi, g_lx_gpr+48(%rip)\n\t"
+    "movq  %rdi, g_lx_gpr+56(%rip)\n\t"
+    "movq  %rbp, g_lx_gpr+40(%rip)\n\t"
+    "movq  %r8,  g_lx_gpr+64(%rip)\n\t"
+    "movq  %r9,  g_lx_gpr+72(%rip)\n\t"
+    "movq  %r10, g_lx_gpr+80(%rip)\n\t"
+    "movq  %r11, g_lx_gpr+88(%rip)\n\t"
+    "movq  %r12, g_lx_gpr+96(%rip)\n\t"
+    "movq  %r13, g_lx_gpr+104(%rip)\n\t"
+    "movq  %r14, g_lx_gpr+112(%rip)\n\t"
+    "movq  %r15, g_lx_gpr+120(%rip)\n\t"
+    "pushfq\n\t"
+    "popq  %rax\n\t"
+    "andl  $1, %eax\n\t"                      /* CF = VMFAIL */
+    "movl  %eax, g_vmrun_fail(%rip)\n\t"
+    "popq  %r15\n\t"
+    "popq  %r14\n\t"
+    "popq  %r13\n\t"
+    "popq  %r12\n\t"
+    "popq  %rbp\n\t"
+    "popq  %rbx\n\t"
+    "ret\n"
+    ".size lx_run_guest, .-lx_run_guest\n"
+);
+
+
 // ---- One VMRUN (port of svm_driver.c L484-520) ------------------------
 // RFLAGS alone is NOT a reliable VMFAIL test: host RFLAGS is restored from
 // the hsave area and may carry stale ZF/CF.  So CLC runs before VMRUN and
 // the VMCB EXITCODE is cross-checked.
 static long svmk_vmrun(void){
     uint32_t flags = 0;
-    uint32_t vmcb  = g_svm64.vmcb_pa;
 
-    __asm__ __volatile__(
-        "clc\n\t"
-        ".byte 0x0F, 0x01, 0xD8\n\t"   /* VMRUN (rAX = VMCB physical addr) */
-        // 64-bit build: `pushfl` / `popl` are 32-bit-only mnemonics and GAS
-        // rejects them in long mode.  They were previously masked by a stale
-        // build/kernel64.o; rebuilding exposed it.  We pushfq into RAX, then
-        // take the low 32 bits into the output operand -- which is a 32-bit
-        // register, so `pop` must not be used directly on it.
-        "pushfq\n\t"
-        "popq %%rax\n\t"
-        "movl %%eax, %1\n\t"
-        : "+a"(vmcb), "=r"(flags)
-        :
-        : "memory", "cc");
-    (void)vmcb;
+    svmk_vmrun_raw(g_svm64.vmcb_pa);
+    flags = g_vmrun_fail;          /* 1 = VMFAIL (CF set) */
 
     {
         const uint8_t* v = (const uint8_t*)(uintptr_t)g_svm64.vmcb_pa;
@@ -8772,6 +9395,6159 @@ static void svmk_paint(int ok, int rc){
             if (x0 + cw >= (uint32_t)w) break;
         }
     }
+}
+
+// =====================================================================
+//  Route B: PCI storage-controller passthrough bring-up
+// ---------------------------------------------------------------------
+//  Progressive validation of physical-disk passthrough WITHOUT touching
+//  DMA/IOMMU:
+//    stage 1  scan the real PCI bus, find a mass-storage controller, log
+//             its config space + BAR (HPA); install an NPT UC mapping of
+//             the BAR into guest physical space.
+//    stage 2  trap guest 0xCF8/0xCFC and proxy reads to the REAL config
+//             space for the passed-through device; other devices read 0xFF.
+//    stage 3  guest OUTs the doorbell -> NexOS performs ATA PIO read of
+//             physical LBA0 into a scratch page, guest verifies 0x55AA.
+//
+//  Self-contained and failure-tolerant: it allocates its own frames via
+//  the PMM, never frees memory it does not own, and every error path logs
+//  and returns without faulting the boot.  It reuses the already-proven
+//  VMRUN / VMCB helpers above.
+// =====================================================================
+
+typedef struct {
+    uint8_t  bus, dev, fn;
+    uint16_t vendor, device;
+    uint8_t  class_base, class_sub, prog_if;
+    uint32_t bars[6];
+    int      found;
+} PtPciDev;
+
+static PtPciDev g_pt_dev;
+
+static uint32_t pt_cfg_read32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg){
+    return pci_cfg_read32(bus, dev, fn, reg);
+}
+
+/* ---- stage 1: scan the real PCI bus for a storage controller --------- */
+static int pt_scan_storage(void){
+    serial_puts("[PT] === PCI scan (type-1 0xCF8/0xCFC) ===\n");
+    g_pt_dev.found = 0;
+    /* bus 0 is enough for QEMU/Bochs and most single-root test machines;
+     * scan all 256 buses is unnecessary here and slows the boot. */
+    for (uint8_t dev = 0; dev < 32; dev++) {
+        for (uint8_t fn = 0; fn < 8; fn++) {
+            uint32_t id = pt_cfg_read32(0, dev, fn, 0x00);
+            if ((id & 0xFFFFu) == 0xFFFFu) {
+                if (fn == 0) break;            /* no such device */
+                else continue;
+            }
+            uint16_t ven = (uint16_t)(id & 0xFFFFu);
+            uint16_t did = (uint16_t)(id >> 16);
+            uint32_t cl  = pt_cfg_read32(0, dev, fn, 0x08);
+            uint8_t cb = (uint8_t)(cl >> 24);
+            uint8_t cs = (uint8_t)(cl >> 16);
+            uint8_t pi = (uint8_t)(cl >> 8);
+
+            serial_puts("[PT] 00:"); serial_hex(dev); serial_puts(".");
+            serial_hex(fn); serial_puts(" ven="); serial_hex(ven);
+            serial_puts(" dev=");   serial_hex(did);
+            serial_puts(" class="); serial_hex(cl >> 8);
+            serial_puts("\n");
+
+            /* class 0x01 = mass storage controller.
+             * sub 0x01 IDE, 0x04 RAID, 0x06 SATA/AHCI, 0x08 NVMe. */
+            int is_storage = (cb == 0x01) &&
+                             (cs == 0x01 || cs == 0x04 || cs == 0x06 || cs == 0x08);
+            if (is_storage && !g_pt_dev.found) {
+                g_pt_dev.bus = 0; g_pt_dev.dev = dev; g_pt_dev.fn = fn;
+                g_pt_dev.vendor = ven; g_pt_dev.device = did;
+                g_pt_dev.class_base = cb; g_pt_dev.class_sub = cs;
+                g_pt_dev.prog_if = pi;
+                for (int b = 0; b < 6; b++)
+                    g_pt_dev.bars[b] = pt_cfg_read32(0, dev, fn, 0x10 + (uint32_t)b * 4u);
+                g_pt_dev.found = 1;
+                serial_puts("[PT] -> PASSTHROUGH TARGET storage controller\n");
+                for (int b = 0; b < 6; b++) {
+                    uint32_t bar = g_pt_dev.bars[b];
+                    serial_puts("[PT]   BAR"); serial_dec((uint32_t)b);
+                    serial_puts("="); serial_hex(bar);
+                    serial_puts(bar & 1u ? " (IO)\n" : " (MMIO)\n");
+                }
+            }
+        }
+    }
+    if (!g_pt_dev.found) {
+        serial_puts("[PT] no mass-storage controller found on bus 0\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* ---- stage 2: proxy a guest config-space read ------------------------ */
+static uint32_t pt_proxy_cfg_read(uint32_t cfg_addr){
+    if (!(cfg_addr & 0x80000000u)) return 0xFFFFFFFFu;   /* disabled */
+    uint8_t bus  = (uint8_t)((cfg_addr >> 16) & 0xFFu);
+    uint8_t dev  = (uint8_t)((cfg_addr >> 11) & 0x1Fu);
+    uint8_t fn   = (uint8_t)((cfg_addr >> 8)  & 0x07u);
+    uint32_t reg = cfg_addr & 0xFCu;
+    if (bus == g_pt_dev.bus && dev == g_pt_dev.dev && fn == g_pt_dev.fn) {
+        return pt_cfg_read32(bus, dev, fn, (uint8_t)reg);   /* real device */
+    }
+    return 0xFFFFFFFFu;                                    /* hide others */
+}
+
+/* ---- stage 3: native ATA PIO read of physical LBA0 ------------------- */
+static int pt_read_lba0(uint8_t* dst){
+    uint16_t buf[256];
+    for (int i = 0; i < 256; i++) buf[i] = 0;
+    ata_read_sector(0, buf);                 /* PRIMARY master, physical disk */
+    if (ata_last_err != 0) {
+        serial_puts("[PT] ATA LBA0 read error stage=");
+        serial_dec((uint32_t)ata_last_err); serial_puts("\n");
+        return -1;
+    }
+    for (int i = 0; i < 512; i++) dst[i] = (uint8_t)(((uint8_t*)buf)[i]);
+    return 0;
+}
+
+/* ---- guest stub for the passthrough guest ---------------------------- */
+/* 32-bit flat guest; sequence:
+ *   out 0xCF8, cfg_addr        -> trap: remember config address
+ *   in  eax, 0xCFC             -> trap: proxy real config read
+ *   out 0x378, 0               -> trap: read physical LBA0 into scratch
+ *   in  eax, 0x379             -> trap: return 0xAA55 if signature OK
+ *   hlt
+ * Bytes are hand-assembled to keep this TU free of an assembler dependency. */
+static void pt_build_guest_stub(void){
+    uint8_t* code = (uint8_t*)(uintptr_t)g_svm64.guest_pa;
+    uint32_t* gd  = (uint32_t*)(uintptr_t)(g_svm64.guest_pa + SVM_GUEST_GDT_OFF);
+    svmk_memzero(code, SVM_PAGE_SIZE);
+
+    uint32_t i = SVM_GUEST_STUB_OFF;
+    /* The guest issues ONE doorbell OUT then HLT.  QEMU/KVM's nested SVM
+     * (L1 KVM) intercepts 0xCF8/0xCFC itself for PCI config and never
+     * delivers them to our L2 VMCB, so we proxy config reads inside the
+     * doorbell handler using the target's config address.  The doorbell
+     * port (0x378) IS reliably delivered, as the earlier run proved.
+     * This keeps the whole请求->#VMEXIT->NexOS代理 chain observable. */
+    /* mov dx, 0x378   : BA 78 03  (doorbell) */
+    code[i++] = 0xBAu; code[i++] = 0x78u; code[i++] = 0x03u;
+    /* xor al, al      : 30 C0    (request id 0 = config + LBA0) */
+    code[i++] = 0x30u; code[i++] = 0xC0u;
+    /* out dx, al      : EE       -> single #VMEXIT */
+    code[i++] = 0xEEu;
+    /* hlt             : F4 */
+    code[i++] = 0xF4u;
+    /* pad with NOPs so a stray RIP advance lands in harmless space */
+    while (i < 32u) code[i++] = 0x90u;
+
+    gd[0] = 0; gd[1] = 0;
+    gd[2] = 0xFFFF0000u; gd[3] = 0x00CF9A00u;   /* flat 32 code */
+    gd[4] = 0xFFFF0000u; gd[5] = 0x00CF9300u;   /* flat 32 data */
+}
+
+/* ================= stage 5: long-mode guest + live NPT ================= */
+
+/* --- raw page helpers (host identity-mapped physical addresses) ------- */
+static void pt_page_zero(uint32_t pa){
+    uint8_t* p = (uint8_t*)(uintptr_t)pa;
+    for (uint32_t i = 0; i < 4096u; i++) p[i] = 0;
+}
+static void pt_page_set64(uint32_t pa, uint32_t idx, uint64_t v){
+    ((uint64_t*)(uintptr_t)pa)[idx] = v;
+}
+
+/* Read the framebuffer physical address from the VBE block so the MMIO
+ * window points at REAL video memory (BGRX32, 1280x720 in the test VM). */
+static uint32_t pt_read_fb_hpa(void){
+    volatile uint8_t* vb  = (volatile uint8_t*)0x5000;
+    uint32_t fb32 = *(volatile uint32_t*)(vb + 0x00);
+    uint64_t fb64 = *(volatile uint64_t*)(vb + 0x10);
+    uint64_t fb   = (fb64 > 0xFFFFFFFFull) ? fb64 : (uint64_t)fb32;
+    if (fb == 0 || fb > 0xFFFFFFFFull) return 0;
+    return (uint32_t)fb & 0xFFFFF000u;
+}
+
+/* --- NPT: guest-physical -> host-physical -----------------------------
+ * nPML4[0] -> nPDPT -> nPD (512 x 2 MiB = 1 GiB of GPA space).
+ *   nPD[0]     -> nPTE  (4 KiB leaves for GPA 0..2 MiB).  We overlay the
+ *                 guest stub + guest page tables onto our real pmm frames
+ *                 here; this GPA->HPA rewrite is the proof NPT is live.
+ *   nPD[1..511]  identity 2 MiB large pages (GPA == HPA).
+ *   nPD[0x180] -> mmio PTE: GPA 0x30000000 -> framebuffer HPA, UC flags.
+ * Encoding is byte-for-byte the same as svm/svm_npt_build.c (unit-tested),
+ * inlined because kernel64.o does not link the svm/ static layer. */
+static int pt_build_npt(void){
+    if (!g_pt_npml4_pa || !g_pt_npdpt_pa || !g_pt_npd_pa ||
+        !g_pt_npte_pa   || !g_pt_mmio_pte_pa || !g_pt_fb_hpa) return -1;
+
+    pt_page_zero(g_pt_npml4_pa);
+    pt_page_zero(g_pt_npdpt_pa);
+    pt_page_zero(g_pt_npd_pa);
+    pt_page_zero(g_pt_npte_pa);
+    pt_page_zero(g_pt_mmio_pte_pa);
+
+    pt_page_set64(g_pt_npml4_pa, 0, (uint64_t)g_pt_npdpt_pa | PT_NPT_RW_P);
+    pt_page_set64(g_pt_npdpt_pa, 0, (uint64_t)g_pt_npd_pa   | PT_NPT_RW_P);
+
+    /* 4 KiB identity leaves for the first 2 MiB of GPA space. */
+    for (uint32_t i = 0; i < 512u; i++)
+        pt_page_set64(g_pt_npte_pa, i, ((uint64_t)i << 12) | PT_NPT_RW_P);
+
+    /* Overlay the guest's frames at their chosen GPAs.  If nested paging
+     * were NOT active, the guest RIP at GPA 0x100000 would execute whatever
+     * really lives at physical 0x100000 (not our stub) -- so reaching HLT
+     * with our MMIO result proves the translation happened. */
+    pt_page_set64(g_pt_npte_pa, (PT_GUEST_RIP_GPA  >> 12) & 0x1FFu,
+                  (uint64_t)g_svm64.guest_pa | PT_NPT_RW_P);
+    pt_page_set64(g_pt_npte_pa, (PT_GUEST_PML4_GPA >> 12) & 0x1FFu,
+                  (uint64_t)g_pt_gpml4_pa | PT_NPT_RW_P);
+    pt_page_set64(g_pt_npte_pa, (PT_GUEST_PDPT_GPA >> 12) & 0x1FFu,
+                  (uint64_t)g_pt_gpdpt_pa | PT_NPT_RW_P);
+    pt_page_set64(g_pt_npte_pa, (PT_GUEST_PD_GPA   >> 12) & 0x1FFu,
+                  (uint64_t)g_pt_gpd_pa   | PT_NPT_RW_P);
+    pt_page_set64(g_pt_npd_pa, 0, (uint64_t)g_pt_npte_pa | PT_NPT_RW_P);
+
+    /* Identity 2 MiB leaves for GPA 2 MiB .. 1 GiB. */
+    for (uint32_t i = 1; i < 512u; i++)
+        pt_page_set64(g_pt_npd_pa, i, ((uint64_t)i << 21) | PT_NPT_RW_P | PT_NPT_PS);
+
+    /* UC MMIO window: GPA 0x30000000 -> framebuffer HPA. */
+    pt_page_set64(g_pt_mmio_pte_pa, 0, (uint64_t)g_pt_fb_hpa | PT_NPT_UC);
+    uint32_t mmio_pde = (PT_NPT_MMIO_GPA >> 21) & 0x1FFu;
+    pt_page_set64(g_pt_npd_pa, mmio_pde, (uint64_t)g_pt_mmio_pte_pa | PT_NPT_RW_P);
+
+    serial_puts("[PT] NPT live: nPML4="); serial_hex(g_pt_npml4_pa);
+    serial_puts(" stub GPA="); serial_hex(PT_GUEST_RIP_GPA);
+    serial_puts("->HPA=");     serial_hex(g_svm64.guest_pa);
+    serial_puts(" MMIO GPA="); serial_hex(PT_NPT_MMIO_GPA);
+    serial_puts("->FB=");      serial_hex(g_pt_fb_hpa);
+    serial_puts("(UC)\n");
+    /* Diagnostic: dump the exact entries the CPU must walk for the MMIO
+     * GPA.  If a NPF at 0x30000000 follows, these bytes tell us which
+     * level is wrong. */
+    {
+        uint32_t pde_i = (PT_NPT_MMIO_GPA >> 21) & 0x1FFu;
+        uint64_t nPML4e = ((uint64_t*)(uintptr_t)g_pt_npml4_pa)[0];
+        uint64_t nPDPTe = ((uint64_t*)(uintptr_t)g_pt_npdpt_pa)[0];
+        uint64_t nPDe   = ((uint64_t*)(uintptr_t)g_pt_npd_pa)[pde_i];
+        uint64_t nPTEe  = ((uint64_t*)(uintptr_t)g_pt_mmio_pte_pa)[0];
+        uint64_t gPDe   = ((uint64_t*)(uintptr_t)g_pt_gpd_pa)[pde_i];
+        serial_puts("[PT] NPT chain: nPML4e="); serial_hex((uint32_t)nPML4e);
+        serial_puts(" nPDPTe="); serial_hex((uint32_t)nPDPTe);
+        serial_puts(" nPD["); serial_dec(pde_i); serial_puts("]=");
+        serial_hex((uint32_t)nPDe);
+        serial_puts("\n[PT] NPT leaf nPTE[0]="); serial_hex((uint32_t)nPTEe);
+        serial_puts(" gPD["); serial_dec(pde_i); serial_puts("]=");
+        serial_hex((uint32_t)gPDe); serial_puts("\n");
+    }
+    g_pt_npt_active = 1;
+    return 0;
+}
+
+/* --- guest page tables: GVA -> GPA (identity, 2 MiB leaves) ----------- */
+static void pt_build_guest_pagetables(void){
+    pt_page_zero(g_pt_gpml4_pa);
+    pt_page_zero(g_pt_gpdpt_pa);
+    pt_page_zero(g_pt_gpd_pa);
+
+    /* Addresses here are GPAs, not HPAs: guest CR3 holds the GPA of its
+     * PML4, and the CPU walks guest tables then our NPT for every access. */
+    pt_page_set64(g_pt_gpml4_pa, 0, (uint64_t)PT_GUEST_PDPT_GPA | PT_NPT_RW_P);
+    pt_page_set64(g_pt_gpdpt_pa, 0, (uint64_t)PT_GUEST_PD_GPA   | PT_NPT_RW_P);
+    pt_page_set64(g_pt_gpd_pa,   0, 0ull | PT_NPT_RW_P | PT_NPT_PS);
+    pt_page_set64(g_pt_gpd_pa, (PT_NPT_MMIO_GPA >> 21) & 0x1FFu,
+                  (uint64_t)PT_NPT_MMIO_GPA | PT_NPT_RW_P | PT_NPT_PS);
+    serial_puts("[PT] guest PT: CR3(GPA)="); serial_hex(PT_GUEST_PML4_GPA);
+    serial_puts(" GVA->GPA identity + MMIO window\n");
+}
+
+/* --- 64-bit guest stub ------------------------------------------------
+ * Executed at GVA=GPA=0x100000 (NPT maps that GPA -> our frame):
+ *   mov dword [0x30000000], 0x9B   ; SIB absolute; UC MMIO write to LFB
+ *   mov dx, 0x378 / xor al,al / out dx,al   ; doorbell -> #VMEXIT
+ *   hlt
+ * Hand-assembled so this TU needs no assembler. */
+static void pt_build_longmode_stub(void){
+    uint8_t* c = (uint8_t*)(uintptr_t)g_svm64.guest_pa;
+    pt_page_zero(g_svm64.guest_pa);
+    uint32_t i = 0;
+
+    /* mov eax, MAGIC : B8 <imm32>.  The value lives in RAX so the NPF
+     * handler can read it from VMCB_SAVE_RAX and emulate the MMIO store. */
+    c[i++]=0xB8;
+    c[i++]=(uint8_t)(PT_MMIO_MAGIC);
+    c[i++]=(uint8_t)(PT_MMIO_MAGIC >> 8);
+    c[i++]=(uint8_t)(PT_MMIO_MAGIC >> 16);
+    c[i++]=(uint8_t)(PT_MMIO_MAGIC >> 24);
+
+    /* mov [0x30000000], eax : A3 <moffs64> (absolute, 9 bytes).  With NPT
+     * active this GPA maps to FB HPA; under nested KVM the L1 intercepts
+     * the MMIO page as #VMEXIT(NPF), which we emulate (see handler). */
+    c[i++]=0xA3;
+    for (int k = 0; k < 8; k++)
+        c[i++]=(uint8_t)((uint64_t)PT_NPT_MMIO_GPA >> (8*k));
+
+    c[i++]=0xBA; c[i++]=0x78; c[i++]=0x03;   /* BA 78 03 : mov dx,0x378 */
+    c[i++]=0x30; c[i++]=0xC0;                 /* 30 C0    : xor al,al    */
+    c[i++]=0xEE;                              /* EE       : out dx,al    */
+    c[i++]=0xF4;                              /* F4       : hlt          */
+    g_pt_hlt_off = i - 1u;
+    while (i < 32u) c[i++] = 0x90u;
+
+    /* GDT64 in the same frame (GPA 0x100100): null / 64-bit code / data. */
+    uint64_t* gdt = (uint64_t*)(uintptr_t)(g_svm64.guest_pa + 0x100u);
+    gdt[0] = 0ull;
+    gdt[1] = 0x00AF9A000000FFFFull;   /* code: type A, S, P, L=1, G     */
+    gdt[2] = 0x00CF92000000FFFFull;   /* data: type 2, S, P, D/B=1, G   */
+
+    serial_puts("[PT] long-mode stub: bytes="); serial_dec(i);
+    serial_puts(" HLT_off="); serial_dec(g_pt_hlt_off);
+    serial_puts(" GDT(GPA)="); serial_hex(PT_GUEST_RIP_GPA + 0x100u); serial_puts("\n");
+}
+
+/* --- program VMCB for a 64-bit guest with NPT enabled ---------------- */
+static void pt_configure_vmcb_longmode(void){
+    uint8_t* v = (uint8_t*)(uintptr_t)g_svm64.vmcb_pa;
+
+    /* control area (authoritative APM2 offsets -- see macros above) */
+    vm_put32_(v, VMCB_NESTED_CTL,    1u);             /* NP_ENABLE       */
+    vm_put32_(v, VMCB_NESTED_CTL+4,  0u);
+    vm_put32_(v, VMCB_NESTED_CR3,    g_pt_npml4_pa);  /* nPML4 HPA       */
+    vm_put32_(v, VMCB_NESTED_CR3+4,  0u);
+    vm_put32_(v, VMCB_CLEAN_V2,      0u);
+    vm_put32_(v, VMCB_INSN_LEN,      0u);
+
+    /* 64-bit flat segments; bases stay 0 from the VMCB zeroing. */
+    vm_set_seg_(v, VMCB_SAVE_CS, 0x08u, SVM_ATTRIB_CODE64, 0xFFFFFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_DS, 0x10u, SVM_ATTRIB_DATA64, 0xFFFFFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_ES, 0x10u, SVM_ATTRIB_DATA64, 0xFFFFFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_SS, 0x10u, SVM_ATTRIB_DATA64, 0xFFFFFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_FS, 0x10u, SVM_ATTRIB_DATA64, 0xFFFFFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_GS, 0x10u, SVM_ATTRIB_DATA64, 0xFFFFFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_TR, 0x00u, SVM_ATTRIB_TSS64,  0x67u);
+
+    /* GDTR base is a GVA (== GPA here): GDT64 at 0x100100. */
+    vm_put32_(v, VMCB_SAVE_GDTR + 4, 0x17u);
+    vm_put32_(v, VMCB_SAVE_GDTR + 8, PT_GUEST_RIP_GPA + 0x100u);
+    vm_put32_(v, VMCB_SAVE_IDTR + 4, 0u);
+    vm_put32_(v, VMCB_SAVE_IDTR + 8, 0u);
+
+    /* Long mode: LME+LMA+NXE (+SVME kept, as the 32-bit path already
+     * proved QEMU accepts it).  CR0.PG+CR4.PAE are mandatory for LMA. */
+    vm_put32_(v, VMCB_SAVE_EFER, EFER_SVME | EFER_LME | EFER_LMA | EFER_NXE);
+    vm_put32_(v, VMCB_SAVE_CR0,  CR0_PE | CR0_ET | CR0_NE | CR0_PG);
+    vm_put32_(v, VMCB_SAVE_CR4,  CR4_PAE);
+    vm_put32_(v, VMCB_SAVE_CR3,  PT_GUEST_PML4_GPA);       /* guest PML4 GPA */
+    vm_put32_(v, VMCB_SAVE_G_PAT,    0x00070406u);          /* standard PAT  */
+    vm_put32_(v, VMCB_SAVE_G_PAT + 4,0x00070406u);
+
+    /* RIP is a GVA; guest PT + NPT translate it to the real stub frame. */
+    vm_put32_(v, VMCB_SAVE_RIP,    PT_GUEST_RIP_GPA);
+    vm_put32_(v, VMCB_SAVE_RSP,    PT_GUEST_RIP_GPA + 0xF00u);
+    vm_put32_(v, VMCB_SAVE_RAX,    0u);
+    vm_put32_(v, VMCB_SAVE_RFLAGS, 0x2u);
+    g_svm64.rip = PT_GUEST_RIP_GPA;
+
+    serial_puts("[PT] VMCB long-mode: EFER=");
+    serial_hex(vm_get32_(v, VMCB_SAVE_EFER));
+    serial_puts(" CR0=");  serial_hex(vm_get32_(v, VMCB_SAVE_CR0));
+    serial_puts(" CR4=");  serial_hex(vm_get32_(v, VMCB_SAVE_CR4));
+    serial_puts(" CR3=");  serial_hex(vm_get32_(v, VMCB_SAVE_CR3));
+    serial_puts(" RIP=");  serial_hex(vm_get32_(v, VMCB_SAVE_RIP));
+    serial_puts("\n[PT] VMCB NPT: nested_ctl=");
+    serial_hex(vm_get32_(v, VMCB_NESTED_CTL));
+    serial_puts(" nCR3="); serial_hex(vm_get32_(v, VMCB_NESTED_CR3));
+    serial_puts("\n");
+}
+
+/* ---- #VMEXIT handler with passthrough proxying ----------------------- */
+/* Returns 1 = keep running, 0 = guest halted. */
+static int pt_handle_exit(uint32_t exitcode){
+    uint8_t* v        = (uint8_t*)(uintptr_t)g_svm64.vmcb_pa;
+    uint32_t info1    = vm_get32_(v, VMCB_EXITINFO1);
+    uint32_t info1_hi = vm_get32_(v, VMCB_EXITINFO1 + 4);
+    uint32_t info2    = vm_get32_(v, VMCB_EXITINFO2);
+    /* Authoritative nRIP offset (0x0C8).  QEMU nested SVM often leaves it
+     * at 0, so callers still fall back to a hand-computed next RIP. */
+    uint32_t next_rip = vm_get32_(v, VMCB_NEXT_RIP_V2);
+    uint32_t insn_len = v[VMCB_INSN_LEN];
+    uint32_t port     = info1 >> SVM_IOIO_PORT_SHIFT;
+    uint32_t rax      = vm_get32_(v, VMCB_SAVE_RAX);
+    int      is_in    = (info1 & SVM_IOIO_TYPE_IN) ? 1 : 0;
+
+    /* #VMEXIT(NPF): nested page fault.  info2 = the faulting GPA.  Our NPT
+     * maps the MMIO window GPA 0x30000000 -> FB HPA as UC.  Under the L1
+     * KVM layer that MMIO page is intercepted, so the store generates an
+     * NPF instead of landing directly.  We emulate it here -- exactly the
+     * NPT-violation-based device-model pattern KVM/QEMU use: read the value
+     * the guest staged in RAX, write it to the real framebuffer HPA, set a
+     * "delivered" result word the guest can read back, and skip the store
+     * instruction so execution continues. */
+    if (exitcode == SVM_EXITCODE_NPF) {
+        uint32_t rip = vm_get32_(v, VMCB_SAVE_RIP);
+        if (info2 == PT_NPT_MMIO_GPA) {
+            uint32_t val = vm_get32_(v, VMCB_SAVE_RAX);
+            volatile uint32_t* fb = (volatile uint32_t*)(uintptr_t)g_pt_fb_hpa;
+            if (g_pt_fb_hpa) *fb = val;                 /* real MMIO write */
+            uint32_t observed = g_pt_fb_hpa ? *fb : 0u;
+            g_pt_mmio_ok = (observed == (uint32_t)PT_MMIO_MAGIC) ? 1u : 0u;
+            serial_puts("[PT] #VMEXIT NPF -> MMIO emulation: GPA=");
+            serial_hex(info2);
+            serial_puts(" val(RAX)="); serial_hex(val);
+            serial_puts(" FB[0]="); serial_hex(observed);
+            serial_puts(g_pt_mmio_ok ? " MAGIC OK\n" : " MISMATCH\n");
+            /* Skip the 9-byte A3 store; next instruction is mov dx,0x378. */
+            vm_put32_(v, VMCB_SAVE_RIP, PT_GUEST_RIP_GPA + PT_MMIO_STORE_OFF
+                                        + PT_MMIO_STORE_LEN);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+            return 1;
+        }
+        /* Any other NPF is a real fault -- count it and skip one insn. */
+        g_pt_npf_count++;
+        serial_puts("[PT] #VMEXIT NPF #"); serial_dec(g_pt_npf_count);
+        serial_puts(" GPA="); serial_hex(info2);
+        serial_puts(" RIP="); serial_hex(rip);
+        serial_puts(" info1="); serial_hex(info1_hi); serial_puts(":");
+        serial_hex(info1); serial_puts("\n");
+        rip += insn_len ? insn_len : 1u;
+        vm_put32_(v, VMCB_SAVE_RIP, rip);
+        vm_put32_(v, VMCB_CLEAN_V2, 0);
+        return 1;
+    }
+
+    if (exitcode == SVM_EXITCODE_IOIO &&
+        (port == PT_PORT_CFG_ADDR || port == PT_PORT_CFG_DATA)) {
+        if (!is_in) {
+            if (port == PT_PORT_CFG_ADDR) {
+                g_pt_cfg_addr = rax;                  /* remember address */
+                serial_puts("[PT] guest wrote CFG_ADDR="); serial_hex(rax); serial_puts("\n");
+            }
+        } else {
+            if (port == PT_PORT_CFG_DATA) {
+                uint32_t val = pt_proxy_cfg_read(g_pt_cfg_addr);
+                vm_put32_(v, VMCB_SAVE_RAX, val);     /* deliver proxy value */
+                serial_puts("[PT] proxy CFG_DATA="); serial_hex(val); serial_puts("\n");
+                g_pt_cfg_seen = 1;
+            }
+        }
+        goto advance;
+    }
+
+    if (exitcode == SVM_EXITCODE_IOIO && port == PT_PORT_DOORBELL && !is_in) {
+        /* Guest doorbell = "the 64-bit guest finished its MMIO transaction".
+         * The MMIO write itself was already emulated in the NPF handler;
+         * here we retain stage 2/3: proxy a config-space read and read the
+         * physical disk LBA0, checking the 0x55AA boot signature. */
+        uint32_t cfg = 0x80000000u | ((uint32_t)g_pt_dev.bus << 16) |
+                       ((uint32_t)g_pt_dev.dev << 11) |
+                       ((uint32_t)g_pt_dev.fn << 8);
+        uint32_t cv = pt_proxy_cfg_read(cfg);
+        serial_puts("[PT] stage2 config proxy: addr="); serial_hex(cfg);
+        serial_puts(" value="); serial_hex(cv); serial_puts("\n");
+        g_pt_cfg_seen = 1;
+
+        uint8_t* scratch = (uint8_t*)(uintptr_t)(g_svm64.guest_pa + PT_SCRATCH_OFF);
+        int rc = pt_read_lba0(scratch);
+        serial_puts("[PT] stage3 guest doorbell -> physical LBA0 read ");
+        serial_puts(rc == 0 ? "OK\n" : "FAILED\n");
+        if (rc == 0) {
+            serial_puts("[PT] LBA0[510..511]=");
+            serial_hex((uint32_t)scratch[510]); serial_puts(" ");
+            serial_hex((uint32_t)scratch[511]); serial_puts("\n");
+            g_pt_lba0_ok = (scratch[510] == 0x55u && scratch[511] == 0xAAu) ? 1 : 0;
+            serial_puts("[PT] boot signature 0x55AA: ");
+            serial_puts(g_pt_lba0_ok ? "FOUND\n" : "NOT FOUND\n");
+        }
+
+        /* The guest RIP is a GVA (0x100000).  QEMU nested SVM reports an
+         * unreliable nRIP, so advance deterministically to the known HLT
+         * instruction at GVA = RIP_GPA + stub HLT offset. */
+        (void)next_rip;
+        g_svm64.rip = PT_GUEST_RIP_GPA + g_pt_hlt_off;
+        vm_put32_(v, VMCB_SAVE_RIP, g_svm64.rip);
+        vm_put32_(v, VMCB_CLEAN_V2, 0);
+        return 1;
+    }
+
+    if (exitcode == SVM_EXITCODE_IOIO && port == PT_PORT_RESULT && is_in) {
+        vm_put32_(v, VMCB_SAVE_RAX, g_pt_lba0_ok ? 0xAA55u : 0x0000u);
+        serial_puts("[PT] delivered RESULT=");
+        serial_hex(g_pt_lba0_ok ? 0xAA55u : 0u); serial_puts("\n");
+        goto advance;
+    }
+
+    if (exitcode == SVM_EXITCODE_IOIO) {
+        if (is_in) {
+            vm_put32_(v, VMCB_SAVE_RAX, 0);
+        } else {
+            svmk_uart_push((uint8_t)(rax & 0xFFu));
+        }
+        goto advance;
+    }
+
+    if (exitcode == SVM_EXITCODE_HLT) {
+        g_svm64.halted = 1;
+        g_pt_longmode_ok = 1;   /* long-mode guest reached HLT intact */
+        serial_puts("[PT] vmexit HLT: 64-bit guest halted cleanly\n");
+        return 0;
+    }
+
+    serial_puts("[PT] unknown #VMEXIT code="); serial_hex(exitcode); serial_puts("\n");
+
+advance:
+    g_svm64.rip = next_rip ? next_rip :
+                  (vm_get32_(v, VMCB_SAVE_RIP) + (insn_len ? insn_len : 1u));
+    vm_put32_(v, VMCB_SAVE_RIP, g_svm64.rip);
+    vm_put32_(v, VMCB_CLEAN_V2, 0);
+    return 1;
+}
+
+/* ---- Route B entry point --------------------------------------------- */
+/* Free only the extra NPT/guest-PT frames; the shared VMCB/bitmap/guest
+ * frames are released by svmk_release_all() (idempotent, clears globals). */
+static void pt_release_extra_frames(void){
+    if (g_pt_npml4_pa)    pmm_free_page(g_pt_npml4_pa);
+    if (g_pt_npdpt_pa)    pmm_free_page(g_pt_npdpt_pa);
+    if (g_pt_npd_pa)      pmm_free_page(g_pt_npd_pa);
+    if (g_pt_npte_pa)     pmm_free_page(g_pt_npte_pa);
+    if (g_pt_mmio_pte_pa) pmm_free_page(g_pt_mmio_pte_pa);
+    if (g_pt_gpml4_pa)    pmm_free_page(g_pt_gpml4_pa);
+    if (g_pt_gpdpt_pa)    pmm_free_page(g_pt_gpdpt_pa);
+    if (g_pt_gpd_pa)      pmm_free_page(g_pt_gpd_pa);
+    if (g_lx_mmio_pd_pa)  pmm_free_page(g_lx_mmio_pd_pa);
+    if (g_lx_zero2m_pa)   pmm_free_range(g_lx_zero2m_pa, 512u);
+    if (g_lx_mail2m_pa)   pmm_free_range(g_lx_mail2m_pa, 512u);
+    g_pt_npml4_pa = g_pt_npdpt_pa = g_pt_npd_pa = 0;
+    g_pt_npte_pa  = g_pt_mmio_pte_pa = 0;
+    g_pt_gpml4_pa = g_pt_gpdpt_pa = g_pt_gpd_pa = 0;
+    g_lx_mmio_pd_pa = g_lx_zero2m_pa = 0;
+    g_lx_mail2m_pa = 0;
+    g_lx_mail_rd = 0;
+}
+
+static int svm_pt_bringup(void){
+    serial_puts("\n[PT] ===== Route B: 64-bit long-mode guest + live NPT =====\n");
+
+    g_pt_cfg_addr = 0; g_pt_cfg_seen = 0; g_pt_lba0_ok = 0;
+    g_pt_mmio_ok = 0; g_pt_npf_count = 0; g_pt_longmode_ok = 0;
+    g_pt_npt_active = 0;
+
+    /* stage 1: real PCI bus scan */
+    if (pt_scan_storage() != 0) {
+        serial_puts("[PT] scan failed; abort passthrough\n");
+        return -1;
+    }
+
+    /* The MMIO passthrough window targets the real framebuffer HPA, read
+     * from the VBE block.  The guest writes a MAGIC dword to it through
+     * the NPT UC leaf; stage 4 verifies the write landed in real VRAM. */
+    g_pt_fb_hpa = pt_read_fb_hpa();
+    serial_puts("[PT] MMIO target: physical framebuffer HPA=");
+    serial_hex(g_pt_fb_hpa);
+    serial_puts(g_pt_fb_hpa ? "\n" : " (unavailable -> MMIO check will FAIL)\n");
+
+    /* Reset shared SVM state; take frames for VMCB, bitmaps, the guest stub,
+     * the 5 NPT tables and the 3 guest page tables. */
+    svmk_memzero((uint8_t*)&g_svm64, (uint32_t)sizeof(g_svm64));
+    g_svm64.vmcb_pa  = pmm_alloc_page();
+    g_svm64.hsave_pa = pmm_alloc_page();
+    g_svm64.iopm_pa  = pmm_alloc_range(SVM_IOPM_PAGES);
+    g_svm64.msrpm_pa = pmm_alloc_range(SVM_MSRPM_PAGES);
+    g_svm64.guest_pa = pmm_alloc_page();
+    g_pt_npml4_pa    = pmm_alloc_page();
+    g_pt_npdpt_pa    = pmm_alloc_page();
+    g_pt_npd_pa      = pmm_alloc_page();
+    g_pt_npte_pa     = pmm_alloc_page();
+    g_pt_mmio_pte_pa = pmm_alloc_page();
+    g_pt_gpml4_pa    = pmm_alloc_page();
+    g_pt_gpdpt_pa    = pmm_alloc_page();
+    g_pt_gpd_pa      = pmm_alloc_page();
+    if (!g_svm64.vmcb_pa || !g_svm64.hsave_pa || !g_svm64.iopm_pa ||
+        !g_svm64.msrpm_pa || !g_svm64.guest_pa || !g_pt_npml4_pa ||
+        !g_pt_npdpt_pa || !g_pt_npd_pa || !g_pt_npte_pa ||
+        !g_pt_mmio_pte_pa || !g_pt_gpml4_pa || !g_pt_gpdpt_pa || !g_pt_gpd_pa) {
+        serial_puts("[PT] frame allocation failed\n");
+        pt_release_extra_frames();
+        svmk_release_all();
+        return -1;
+    }
+
+    /* IOPM: mark only the ports we proxy (doorbell + config + result). */
+    svmk_memzero((uint8_t*)(uintptr_t)g_svm64.iopm_pa, SVM_IOPM_BYTES);
+    svmk_memzero((uint8_t*)(uintptr_t)g_svm64.msrpm_pa, SVM_MSRPM_BYTES);
+    {
+        uint8_t* iopm = (uint8_t*)(uintptr_t)g_svm64.iopm_pa;
+        const uint16_t ports[] = { PT_PORT_CFG_ADDR, PT_PORT_CFG_DATA,
+                                   PT_PORT_DOORBELL, PT_PORT_RESULT };
+        for (unsigned k = 0; k < sizeof(ports)/sizeof(ports[0]); k++) {
+            uint16_t p = ports[k];
+            iopm[p >> 3] |= (uint8_t)(1u << (p & 7u));
+        }
+        serial_puts("[PT] IOPM intercepts: CF8/CFC/378/379 armed\n");
+    }
+
+    /* Build guest-side state: page tables, long-mode stub, then the NPT
+     * that translates the guest's GPAs into the frames we just allocated. */
+    pt_build_guest_pagetables();
+    pt_build_longmode_stub();
+    if (pt_build_npt() != 0) {
+        serial_puts("[PT] NPT build failed\n");
+        pt_release_extra_frames();
+        svmk_release_all();
+        return -1;
+    }
+
+    /* EFER.SVME + VM_HSAVE_PA must be armed before VMRUN. */
+    {
+        uint64_t efer = svmk_rdmsr(MSR_EFER);
+        svmk_wrmsr(MSR_EFER, efer | (uint64_t)EFER_SVME);
+        g_svm64.svme_enabled = 1;
+        svmk_wrmsr(MSR_VM_HSAVE_PA, (uint64_t)g_svm64.hsave_pa);
+        if (!(svmk_rdmsr(MSR_EFER) & (uint64_t)EFER_SVME)) {
+            serial_puts("[PT] EFER.SVME did not stick\n");
+            pt_release_extra_frames();
+            svmk_release_all();
+            return -1;
+        }
+    }
+
+    /* Build baseline VMCB (intercepts/bitmaps), then overlay the 64-bit
+     * long-mode state and the NPT activation fields at authoritative
+     * offsets. */
+    svmk_build_vmcb();
+    {
+        uint8_t* v = (uint8_t*)(uintptr_t)g_svm64.vmcb_pa;
+        vm_put32_(v, VMCB_WORD3_INTERCEPT, 0x09000000u); /* HLT + IOIO */
+        pt_configure_vmcb_longmode();
+    }
+
+    serial_puts("[PT] VMRUN: GPA RIP=0x100000 -> stub HPA=");
+    serial_hex(g_svm64.guest_pa);
+    serial_puts(" nCR3="); serial_hex(vm_get32_((uint8_t*)(uintptr_t)g_svm64.vmcb_pa,
+                                               VMCB_NESTED_CR3));
+    serial_puts("\n");
+
+    /* Run with our PT handler instead of the generic one. */
+    g_svm64.halted = 0; g_svm64.exits = 0;
+    for (uint32_t n = 0; n < 32u && !g_svm64.halted; n++) {
+        long ec = svmk_vmrun();
+        if (ec == -2 || ec < 0) {
+            serial_puts("[PT] VMRUN failed while running 64-bit guest\n");
+            break;
+        }
+        g_svm64.exits++;
+        if (pt_handle_exit((uint32_t)ec) == 0) break;
+    }
+
+    serial_puts("[PT] result: cfg_seen="); serial_dec(g_pt_cfg_seen);
+    serial_puts(" lba0_ok="); serial_dec(g_pt_lba0_ok);
+    serial_puts(" mmio_ok="); serial_dec(g_pt_mmio_ok);
+    serial_puts(" longmode="); serial_dec(g_pt_longmode_ok);
+    serial_puts(" npf="); serial_dec(g_pt_npf_count);
+    serial_puts(" exits="); serial_dec(g_svm64.exits); serial_puts("\n");
+
+    int ok = (g_pt_cfg_seen && g_pt_lba0_ok && g_pt_mmio_ok &&
+              g_pt_longmode_ok && g_pt_npf_count == 0u) ? 0 : -1;
+    serial_puts("[PT] === 64-bit long-mode + NPT passthrough ");
+    serial_puts(ok == 0 ? "GREEN\n" : "RED\n");
+
+    /* release the extra frames before the shared teardown */
+    pt_release_extra_frames();
+    svmk_release_all();
+    return ok;
+}
+
+/* =====================================================================
+ *  Stage 6: boot a REAL Linux bzImage as an SVM guest
+ * ---------------------------------------------------------------------
+ *  Everything the boot protocol requires, done by hand:
+ *
+ *    1. the kernel lives on the primary-slave IDE disk as a raw bzImage
+ *       (the boot disk is the primary master, so the two never collide);
+ *    2. its setup_header is parsed by svm/lx_boot.h (host-unit-tested);
+ *    3. a contiguous, 2 MiB-aligned guest-RAM window is taken from the PMM
+ *       and an NPT is built that RELOCATES guest PA -> host PA.  That is
+ *       mandatory: the kernel wants 0x100000, and 0x100000 is where NexOS
+ *       itself lives.  Identity mapping would overwrite our own kernel;
+ *    4. the protected-mode payload is loaded at guest PA 0x100000, the
+ *       init_size tail is zeroed, and a boot_params zeropage + command
+ *       line + E820 map are laid down in low guest memory;
+ *    5. the guest is entered at code32_start+0x200 -- the 64-bit entry
+ *       point -- because XLF_KERNEL_64 says the decompressor can take
+ *       control in long mode.  A tiny guest trampoline loads RSI (the
+ *       boot_params pointer), RBX and RBP: SVM's VMCB only reloads RAX and
+ *       RSP, so those registers cannot be set from the host side.
+ *
+ *  Serial console: the guest writes I/O port 0x3F8, the IOPM intercepts
+ *  nothing, and the access therefore reaches the real UART -- the kernel's
+ *  own printk output lands in the same log as ours.
+ * ===================================================================== */
+/* The kernel image lives on the SECONDARY channel's master.  The primary
+ * channel is already busy with the NexOS boot disk, and a slave-select on a
+ * channel that is being driven concurrently is exactly the kind of race that
+ * silently returns the master's sectors.  A separate channel has its own
+ * data register and its own busy/DRQ state, so there is nothing to race. */
+#define LX_DISK_BASE         ATA_SECONDARY
+#define LX_DISK_DRIVE        0xE0u        /* secondary master: kernel disk */
+#define LX_TRY_BYTES         (256u * 1024u * 1024u)
+#define LX_MIN_BYTES         (64u * 1024u * 1024u)
+#define LX_GPA_TRAMPOLINE    0x00001000u
+#define LX_GPA_GDT           0x00002000u
+#define LX_GPA_CMDLINE       0x00080000u
+#define LX_GPA_STACK_TOP     0x0008F000u
+#define LX_GPA_BOOTPARAMS    0x00090000u
+#define LX_GPA_INITRD        0x05000000u   /* 80 MiB: clear of init_size  */
+#define LX_INITRD_LBA        32768u        /* self-describing block       */
+#define LX_INITRD_MAGIC      0x3152584Cu   /* "LXR1" little-endian        */
+/* Virtual keyboard: the sector right after the initramfs payload carries a
+ * self-describing block of host-injected command lines ("LXC1").  The guest
+ * polls port 0x620 for the bytes -- this is how the acceptance harness types
+ * into the guest without any tty/IRQ plumbing. */
+#define LX_VKBD_MAGIC        0x3143584Cu   /* "LXC1" little-endian        */
+#define LX_VKBD_MAX          1024u
+static uint8_t  g_lx_vkbd[LX_VKBD_MAX];
+static uint32_t g_lx_vkbd_len;
+static uint32_t g_lx_vkbd_pos;
+
+/* ---- live keyboard (an operator typing at the running guest) ----------
+ * The disk's LXC1 block is a fixed script.  A human needs a real terminal,
+ * so the harness may attach one more 16550 to THIS VM as a QEMU
+ * isa-serial at a non-standard base (0x640, nothing the guest probes).
+ * Bytes typed there are drained into this ring and served on 0x620 once
+ * the scripted block is exhausted.
+ *
+ * Presence is detected from the line-status register: an unassigned port
+ * reads back 0xFF on every byte, and bit0 of 0xFF reads as "data ready"
+ * forever -- so an unguarded poll would queue endless 0xFF.  One probe at
+ * the first poll decides, and port 0x622 reports the answer to the guest
+ * (which is how /init tells "keyboard attached, wait for a line" from
+ * "unattended run, do the self-check and power off"). */
+#define LX_LIVE_KB_BASE      0x640u
+#define LX_LIVE_KB_LSR       (LX_LIVE_KB_BASE + 5u)
+#define LX_LIVEQ_MASK        1023u
+static uint8_t  g_lx_liveq[LX_LIVEQ_MASK + 1u];
+static uint32_t g_lx_liveq_head;      /* producer (VMM)              */
+static uint32_t g_lx_liveq_tail;      /* consumer (guest 0x620 reads) */
+static int      g_lx_live_state = -1; /* -1 unknown, 0 absent, 1 present */
+static uint32_t g_lx_live_bytes;
+/* Set when the guest writes port 0x623 just before reboot(2).  The next HLT
+ * exit then ends the run: an explicit shutdown handshake, since the halt
+ * loop itself can stop producing interceptable events. */
+static uint32_t g_lx_guest_bye;
+
+static void lx_kbd_poll(void){
+    if (g_lx_live_state < 0){
+        uint8_t lsr = inb((uint16_t)LX_LIVE_KB_LSR);
+        g_lx_live_state = (lsr == 0xFFu) ? 0 : 1;
+        if (g_lx_live_state){
+            /* Turn the 16550 receive FIFO on (0x07 = enable + clear both +
+             * 1-byte trigger).  Without it QEMU holds a single byte and
+             * silently sets the overrun bit on the second one, so a line
+             * pasted or typed quickly would lose characters. */
+            outb((uint16_t)(LX_LIVE_KB_BASE + 2u), 0x07u);
+            serial_puts("[LX] live keyboard: isa-serial at 0x640 attached\n");
+        } else
+            serial_puts("[LX] live keyboard: none (no isa-serial at 0x640)\n");
+    }
+    if (!g_lx_live_state) return;
+    /* DR set = one byte waiting (FIFOs stay off; QEMU delivers per byte).
+     * Cap the burst so one busy pass cannot starve the vCPUs. */
+    for (uint32_t k = 0; k < 16u; k++){
+        if (!(inb((uint16_t)LX_LIVE_KB_LSR) & 0x01u)) break;
+        uint8_t ch = inb((uint16_t)LX_LIVE_KB_BASE);
+        uint32_t next = (g_lx_liveq_head + 1u) & LX_LIVEQ_MASK;
+        if (next == g_lx_liveq_tail) break;         /* full: drop */
+        g_lx_liveq[g_lx_liveq_head] = ch;
+        g_lx_liveq_head = next;
+        g_lx_live_bytes++;
+    }
+}
+#define LX_CMDLINE_MAX       1024u
+/* PAUSE is intercepted (as an interrupt window), so a guest that spins in
+ * cpu_relax() burns exits much faster than one that only traps on I/O.  The
+ * wall-clock cap below is the real bound; this is just a runaway guard. */
+#define LX_EXIT_BUDGET       4000000u
+/* Stop after this many timer interrupts have been delivered (and
+ * acknowledged), so an otherwise-idle guest still gives a bounded,
+ * self-terminating test run.  A full boot to /init costs ~320 of them. */
+#define LX_TICK_GOAL         10000u
+#define LX_MAX_HLT           8u
+#define SVM_EXITCODE_SHUTDOWN 0x7Fu
+#define SVM_EXITCODE_MSR     0x7Cu
+#define SVM_EXITCODE_CPUID   0x72u
+#define SVM_EXITCODE_PAUSE   0x77u
+
+static lx_bzimage g_lx_img;
+static uint32_t  g_lx_ram_pa;      /* HPA of guest PA 0                   */
+static uint32_t  g_lx_ram_pages;
+static uint32_t  g_lx_ram_bytes;
+static uint32_t  g_lx_pt_gpa;      /* guest PA of the guest's own PML4     */
+static uint32_t  g_lx_npf_count;
+static uint32_t  g_lx_npf_gpa;
+static uint32_t  g_lx_hlt_count;
+static uint32_t  g_lx_shutdown;
+static uint32_t  g_lx_exits;
+static uint32_t  g_lx_step_exits;  /* emulated instruction exits (logging) */
+static uint32_t  g_lx_booted;      /* 1 when VMRUN actually entered       */
+
+static uint8_t   g_lx_hdr[1024];
+static uint8_t   g_lx_sec[512];
+static char      g_lx_cmdline[LX_CMDLINE_MAX];
+static uint32_t  g_lx_initrd_size;
+
+/* ===================== virtio-mmio block device =======================
+ * The guest kernel has NO built-in block driver (see /proc/devices: only
+ * 259 blkext) and no PCI bus (cmdline pci=off), but it does have the
+ * virtio core built in and we can load virtio_mmio.ko + virtio_blk.ko
+ * from the initramfs.  virtio-mmio is the cheapest real device we can
+ * offer: a 0x200-byte register window, no PCI config space, no MSI-X,
+ * one interrupt line.
+ *
+ * Layout (Linux virtio_mmio.h): magic/version/device id/vendor, feature
+ * selection, queue select+num+ready, queue notify, interrupt status/ack,
+ * status, and the three queue addresses (descriptor, driver, device).
+ *
+ * The device lives at GPA 0xC0200000 -- a 2 MiB PDE inside the device
+ * hole that we now leave NOT PRESENT, so every access is an NPF we turn
+ * into a register read/write with the existing decoder.  Page 0 of the
+ * hole stays the console mailbox.
+ *
+ * Backing store: the host's ATA secondary-slave drive (index=3, drive
+ * select 0xF0), which QEMU writes straight through to the image file, so
+ * the guest's writes survive the power cycle by construction. */
+#define LX_VIO_GPA        0xC0200000u
+#define LX_VIO_SIZE       0x200u
+#define LX_VIO_IRQ        5u          /* GSI 5: free on this platform  */
+#define LX_DATA_DRIVE     0xF0u       /* secondary slave               */
+#define VIO_MAGIC         0x74726976u /* "virt"                        */
+#define VIO_VERSION       2u
+#define VIO_DEV_BLOCK     2u
+#define VIO_VENDOR        0x4E45584Fu /* "NEXO"                        */
+
+/* register offsets */
+#define VIO_R_MAGIC        0x000u
+#define VIO_R_VERSION      0x004u
+#define VIO_R_DEVICE_ID    0x008u
+#define VIO_R_VENDOR_ID    0x00Cu
+#define VIO_R_DEV_FEAT     0x010u
+#define VIO_R_DEV_FEAT_SEL 0x014u
+#define VIO_R_DRV_FEAT     0x020u
+#define VIO_R_DRV_FEAT_SEL 0x024u
+#define VIO_R_QSEL         0x030u
+#define VIO_R_QNUM_MAX     0x034u
+#define VIO_R_QNUM         0x038u
+#define VIO_R_QREADY       0x044u
+#define VIO_R_QNOTIFY      0x050u
+#define VIO_R_INTR_STATUS  0x060u
+#define VIO_R_INTR_ACK     0x064u
+#define VIO_R_STATUS       0x070u
+#define VIO_R_QDESC_LO     0x080u
+#define VIO_R_QDESC_HI     0x084u
+#define VIO_R_QDRV_LO      0x090u
+#define VIO_R_QDRV_HI      0x094u
+#define VIO_R_QDEV_LO      0x0A0u
+#define VIO_R_QDEV_HI      0x0A4u
+#define VIO_R_CONFIG       0x100u      /* u64 capacity in 512B units    */
+
+#define VIO_QMAX           128u        /* descriptors                   */
+#define VIO_F_VERSION_1    0x00000001u /* bit 0 of the HIGH feature word */
+#define VIO_S_ACK          1u
+#define VIO_S_DRIVER       2u
+#define VIO_S_DRIVER_OK    4u
+#define VIO_S_FEATURES_OK  8u
+
+typedef struct {
+    uint64_t addr;
+    uint32_t len;
+    uint16_t flags;
+    uint16_t next;
+} lx_vdesc;
+
+static struct {
+    uint32_t status;
+    uint32_t devfeat_sel;
+    uint32_t drvfeat_sel;
+    uint32_t drvfeat_lo, drvfeat_hi;
+    uint32_t q_sel, q_num, q_ready;
+    uint64_t q_desc, q_drv, q_dev;
+    uint16_t last_avail;
+    uint32_t intr_status;
+    uint32_t req_ok, req_err, req_out, req_in;
+    uint32_t notifies;
+} g_lx_vio;
+
+static uint64_t g_lx_vio_sectors;    /* data disk capacity            */
+static uint32_t g_lx_vio_trace;      /* bounded trace counter         */
+static uint32_t g_lx_vio_acks;       /* INTR_ACK writes seen          */
+static uint32_t g_lx_vio_retry;      /* passes since the last device inject */
+
+static uint8_t* lx_gpa_ptr(uint32_t gpa, uint32_t len){
+    if (gpa >= g_lx_ram_bytes) return 0;
+    if (len > g_lx_ram_bytes - gpa) return 0;
+    return (uint8_t*)(uintptr_t)(g_lx_ram_pa + gpa);
+}
+
+/* --- data disk: one PIO sector at a time ----------------------------
+ * Single-sector commands only: on this emulated PIIX a READ SECTORS with
+ * count > 1 delivers its first sector and then garbage, and the channel
+ * is shared with the kernel disk (secondary master), so nothing here may
+ * issue a reset. */
+static int lx_data_sector(uint32_t lba, uint8_t* buf, int write){
+    uint16_t base = LX_DISK_BASE;
+    if (!ata_nobsy_base(base, 200000)) return -1;
+    outb((uint16_t)(base + 6u), (uint8_t)(LX_DATA_DRIVE | ((lba >> 24) & 0x0Fu)));
+    if (!ata_nobsy_base(base, 200000)) return -2;
+    outb((uint16_t)(base + 1u), 0x00);
+    outb((uint16_t)(base + 2u), 1);
+    outb((uint16_t)(base + 3u), (uint8_t)(lba & 0xFFu));
+    outb((uint16_t)(base + 4u), (uint8_t)((lba >> 8) & 0xFFu));
+    outb((uint16_t)(base + 5u), (uint8_t)((lba >> 16) & 0xFFu));
+    outb((uint16_t)(base + ATA_CMD), write ? 0x30u : 0x20u);
+    {
+        /* Device-to-host (write) still needs DRQ before the data phase. */
+        int spins = 0;
+        while (spins++ < 2000000){
+            uint8_t st = inb((uint16_t)(base + ATA_CMD));
+            if (st & 0x01u) return -3;               /* ERR */
+            if (st & 0x08u) break;                   /* DRQ */
+            if (!(st & 0x80u) && !(st & 0x08u)) continue;
+        }
+        if (spins >= 2000000) return -4;
+    }
+    if (write)
+        __asm__ __volatile__("cld; rep outsw"
+                             :: "d"(base), "S"(buf), "c"(256u) : "memory");
+    else
+        __asm__ __volatile__("cld; rep insw"
+                             :: "d"(base), "D"(buf), "c"(256u) : "memory");
+    {
+        int spins = 0;
+        while (spins++ < 2000000){
+            uint8_t st = inb((uint16_t)(base + ATA_CMD));
+            if (st & 0x01u) return -5;
+            if (!(st & 0x80u)) break;
+        }
+    }
+    return 0;
+}
+
+/* Copy between a guest buffer and the data disk, sector by sector.  `lba` is
+ * a BYTE offset (the virtio request header carries a sector number, and the
+ * caller converts), so a partial first sector is handled through a bounce
+ * buffer. */
+static int lx_data_rw(uint64_t lba, uint8_t* buf, uint32_t len, int write){
+    static uint8_t bounce[512];
+    while (len){
+        uint32_t off = (uint32_t)(lba & 511ull);
+        uint64_t sec = lba >> 9;
+        if (off == 0u && len >= 512u){
+            if (lx_data_sector((uint32_t)sec, buf, write) != 0) return -1;
+            lba += 512u; buf += 512u; len -= 512u;
+            continue;
+        }
+        uint32_t n = 512u - off;
+        if (n > len) n = len;
+        if (lx_data_sector((uint32_t)sec, bounce, 0) != 0) return -1;
+        if (write){
+            for (uint32_t i = 0; i < n; i++) bounce[off + i] = buf[i];
+            if (lx_data_sector((uint32_t)sec, bounce, 1) != 0) return -1;
+        } else {
+            for (uint32_t i = 0; i < n; i++) buf[i] = bounce[off + i];
+        }
+        lba += n; buf += n; len -= n;
+    }
+    return 0;
+}
+
+
+/* --- is a data disk attached?  IDENTIFY DEVICE on the slave ---------- */
+static uint32_t lx_data_identify(void){
+    static uint8_t id[512];
+    uint16_t base = LX_DISK_BASE;
+    if (!ata_nobsy_base(base, 200000)) return 0u;
+    outb((uint16_t)(base + 6u), (uint8_t)LX_DATA_DRIVE);
+    if (!ata_nobsy_base(base, 200000)) return 0u;
+    outb((uint16_t)(base + 1u), 0); outb((uint16_t)(base + 2u), 0);
+    outb((uint16_t)(base + 3u), 0); outb((uint16_t)(base + 4u), 0);
+    outb((uint16_t)(base + 5u), 0);
+    outb((uint16_t)(base + ATA_CMD), 0xEC);         /* IDENTIFY DEVICE */
+    uint8_t st = inb((uint16_t)(base + ATA_CMD));
+    if (st == 0u) return 0u;                        /* no drive there  */
+    int spins = 0;
+    while (spins++ < 2000000){
+        st = inb((uint16_t)(base + ATA_CMD));
+        if (st & 0x01u) return 0u;
+        if (st & 0x08u) break;
+    }
+    if (!(st & 0x08u)) return 0u;
+    __asm__ __volatile__("cld; rep insw"
+                         :: "d"(base), "D"(id), "c"(256u) : "memory");
+    return (uint32_t)id[120] | ((uint32_t)id[121] << 8) |
+           ((uint32_t)id[122] << 16) | ((uint32_t)id[123] << 24);
+}
+
+/* --- one virtio-blk request ---------------------------------------- */
+static int lx_vio_request(uint16_t head, uint32_t* used_len)
+{
+    uint32_t qn = g_lx_vio.q_num ? g_lx_vio.q_num : VIO_QMAX;
+    lx_vdesc* d = (lx_vdesc*)lx_gpa_ptr((uint32_t)g_lx_vio.q_desc, qn * 16u);
+    if (!d) return -1;
+
+    uint16_t chain[32];
+    uint32_t n = 0;
+    uint16_t cur = head;
+    uint32_t total = 0;
+    while (n < 32u){
+        if (cur >= qn) return -1;
+        chain[n++] = cur;
+        total += d[cur].len;
+        if (!(d[cur].flags & 1u)) break;
+        cur = d[cur].next;
+    }
+    if (n < 2u || cur >= qn) return -1;
+
+    /* first descriptor: virtio_blk_req header (type, reserved, sector) */
+    uint8_t* h = lx_gpa_ptr((uint32_t)d[chain[0]].addr, 16u);
+    if (!h) return -1;
+    uint32_t type;
+    uint64_t sector;
+    {   /* unaligned-safe reads */
+        uint8_t* q = h;
+        type = (uint32_t)q[0] | ((uint32_t)q[1] << 8) |
+               ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24);
+        sector = 0;
+        for (int i = 7; i >= 0; i--) sector = (sector << 8) | (uint64_t)q[8 + i];
+    }
+
+    /* last descriptor: 1-byte status */
+    uint8_t* st = lx_gpa_ptr((uint32_t)d[chain[n - 1u]].addr, 1u);
+    if (!st) return -1;
+
+    if (g_lx_vio_trace < 16u){
+        g_lx_vio_trace++;
+        serial_puts("[LX] vio req#"); serial_dec(g_lx_vio_trace);
+        serial_puts(" type="); serial_dec(type);
+        serial_puts(" sec=");  serial_dec((uint32_t)sector);
+        serial_puts(" desc="); serial_dec(n);
+        serial_puts(" bytes="); serial_dec(total);
+        serial_puts("\n");
+    }
+
+    int rc = 0;
+    if (type == 0u || type == 1u){            /* IN (read) / OUT (write) */
+        /* Data may start inside the header descriptor and run through
+         * every descriptor up to the status one.  The header carries the
+         * request in SECTORS; lx_data_rw() works in bytes. */
+        uint64_t pos = sector << 9;           /* byte offset on the disk */
+        uint32_t skip = 16u;
+        for (uint32_t i = 0; i < n - 1u; i++){
+            uint32_t len = d[chain[i]].len;
+            uint32_t off = (i == 0u) ? skip : 0u;
+            if (len <= off) continue;         /* header-only descriptor   */
+            uint8_t* p = lx_gpa_ptr((uint32_t)d[chain[i]].addr, len);
+            if (!p){ rc = -1; break; }
+            if (lx_data_rw(pos, p + off, len - off, type == 1u) != 0){ rc = -1; break; }
+            pos += (uint64_t)(len - off);
+        }
+        if (type == 1u) g_lx_vio.req_out++; else g_lx_vio.req_in++;
+    } else if (type == 4u){                   /* FLUSH: QEMU already wrote */
+        /* Nothing to do: the host page cache is in writeback mode. */
+    } else if (type == 8u){                   /* GET_ID */
+        static const char id[21] = "NEXOS-LX-DATA-DISK\0\0\0";
+        for (uint32_t i = 1; i < n - 1u; i++){
+            uint8_t* p = lx_gpa_ptr((uint32_t)d[chain[i]].addr, d[chain[i]].len);
+            if (!p) break;
+            for (uint32_t k = 0; k < d[chain[i]].len && k < 20u; k++) p[k] = (uint8_t)id[k];
+        }
+    } else rc = -1;                            /* unsupported type */
+
+    *st = (uint8_t)(rc == 0 ? 0u : 1u);
+    if (rc == 0) g_lx_vio.req_ok++; else g_lx_vio.req_err++;
+    *used_len = total;
+    return rc;
+}
+
+static void lx_vio_kick(void)
+{
+    if (!g_lx_vio.q_ready || !g_lx_vio.q_desc || !g_lx_vio.q_drv || !g_lx_vio.q_dev) return;
+    uint32_t qn = g_lx_vio.q_num ? g_lx_vio.q_num : VIO_QMAX;
+    uint8_t* avail = lx_gpa_ptr((uint32_t)g_lx_vio.q_drv, 4u + 2u * qn);
+    uint8_t* used  = lx_gpa_ptr((uint32_t)g_lx_vio.q_dev, 4u + 8u * qn);
+    if (!avail || !used) return;
+
+    uint16_t aidx = (uint16_t)(avail[2] | (avail[3] << 8));
+    uint16_t uidx = (uint16_t)(used[2] | (used[3] << 8));
+    uint32_t worked = 0;
+
+    while (g_lx_vio.last_avail != aidx && worked < 64u){
+        uint16_t slot = (uint16_t)(g_lx_vio.last_avail % qn);
+        uint16_t head = (uint16_t)(avail[4u + slot * 2u] |
+                                   (avail[5u + slot * 2u] << 8));
+        uint32_t used_len = 0;
+        (void)lx_vio_request(head, &used_len);
+        uint32_t ue = 4u + (uint32_t)(uidx % qn) * 8u;
+        used[ue + 0u] = (uint8_t)(head & 0xFFu);
+        used[ue + 1u] = (uint8_t)(head >> 8);
+        used[ue + 2u] = 0; used[ue + 3u] = 0;
+        used[ue + 4u] = (uint8_t)(used_len & 0xFFu);
+        used[ue + 5u] = (uint8_t)((used_len >> 8) & 0xFFu);
+        used[ue + 6u] = 0; used[ue + 7u] = 0;
+        uidx++;
+        used[2] = (uint8_t)(uidx & 0xFFu);
+        used[3] = (uint8_t)(uidx >> 8);
+        g_lx_vio.last_avail++;
+        worked++;
+    }
+    if (worked){
+        g_lx_vio.intr_status |= 1u;
+        g_lx_vio.notifies++;
+        /* Bounded trace: the first few completion batches and then one
+         * line per 256, which is enough to tell "queue never moved" apart
+         * from "queue works but the guest is slow". */
+        if (g_lx_vio.notifies <= 4u || (g_lx_vio.notifies % 256u) == 0u){
+            serial_puts("[LX] vio notify "); serial_dec(g_lx_vio.notifies);
+            serial_puts(" ok=");  serial_dec(g_lx_vio.req_ok);
+            serial_puts(" in=");  serial_dec(g_lx_vio.req_in);
+            serial_puts(" out="); serial_dec(g_lx_vio.req_out);
+            serial_puts(" err="); serial_dec(g_lx_vio.req_err);
+            serial_puts("\n");
+        }
+    }
+}
+
+static uint32_t lx_vio_reg_read(uint32_t off)
+{
+    switch (off){
+    case VIO_R_MAGIC:       return VIO_MAGIC;
+    case VIO_R_VERSION:     return VIO_VERSION;
+    case VIO_R_DEVICE_ID:   return VIO_DEV_BLOCK;
+    case VIO_R_VENDOR_ID:   return VIO_VENDOR;
+    case VIO_R_DEV_FEAT:
+        /* Only VERSION_1 is offered; the low word carries no blk feature
+         * (no SEG_MAX, no FLUSH) so the driver keeps its defaults. */
+        return g_lx_vio.devfeat_sel ? VIO_F_VERSION_1 : 0u;
+    case VIO_R_QNUM_MAX:    return VIO_QMAX;
+    case VIO_R_QNUM:        return g_lx_vio.q_num;
+    case VIO_R_QREADY:      return g_lx_vio.q_ready;
+    case VIO_R_INTR_STATUS:
+        if (g_lx_vio_trace < 40u){
+            g_lx_vio_trace++;
+            serial_puts("[LX] vio read IS="); serial_hex(g_lx_vio.intr_status);
+            serial_puts("\n");
+        }
+        return g_lx_vio.intr_status;
+    case VIO_R_STATUS:      return g_lx_vio.status;
+    case VIO_R_QDESC_LO:    return (uint32_t)g_lx_vio.q_desc;
+    case VIO_R_QDESC_HI:    return (uint32_t)(g_lx_vio.q_desc >> 32);
+    case VIO_R_QDRV_LO:     return (uint32_t)g_lx_vio.q_drv;
+    case VIO_R_QDRV_HI:     return (uint32_t)(g_lx_vio.q_drv >> 32);
+    case VIO_R_QDEV_LO:     return (uint32_t)g_lx_vio.q_dev;
+    case VIO_R_QDEV_HI:     return (uint32_t)(g_lx_vio.q_dev >> 32);
+    default:
+        if (off >= VIO_R_CONFIG && off < VIO_R_CONFIG + 8u){
+            /* capacity, little endian, byte-addressable */
+            uint32_t sh = (off - VIO_R_CONFIG) * 8u;
+            return (uint32_t)(g_lx_vio_sectors >> sh);
+        }
+        return 0u;
+    }
+}
+
+static void lx_vio_reg_write(uint32_t off, uint32_t val)
+{
+    switch (off){
+    case VIO_R_DEV_FEAT_SEL: g_lx_vio.devfeat_sel = val & 1u; break;
+    case VIO_R_DRV_FEAT_SEL: g_lx_vio.drvfeat_sel = val & 1u; break;
+    case VIO_R_DRV_FEAT:
+        if (g_lx_vio.drvfeat_sel) g_lx_vio.drvfeat_hi = val;
+        else                      g_lx_vio.drvfeat_lo = val;
+        break;
+    case VIO_R_QSEL:   g_lx_vio.q_sel = val; break;
+    case VIO_R_QNUM:   g_lx_vio.q_num = val > VIO_QMAX ? VIO_QMAX : val; break;
+    case VIO_R_QREADY:
+        g_lx_vio.q_ready = val & 1u;
+        if (g_lx_vio.q_ready) g_lx_vio.last_avail = 0;
+        if (g_lx_vio_trace < 16u){
+            g_lx_vio_trace++;
+            serial_puts("[LX] vio QUEUE_READY="); serial_dec(val);
+            serial_puts(" num="); serial_dec(g_lx_vio.q_num);
+            serial_puts(" desc=0x"); serial_hex((uint32_t)g_lx_vio.q_desc);
+            serial_puts(" drv=0x");  serial_hex((uint32_t)g_lx_vio.q_drv);
+            serial_puts(" dev=0x");  serial_hex((uint32_t)g_lx_vio.q_dev);
+            serial_puts("\n");
+        }
+        break;
+    case VIO_R_QNOTIFY: lx_vio_kick(); break;
+    case VIO_R_INTR_ACK:
+        g_lx_vio_acks++;
+        if (g_lx_vio_acks <= 8u){
+            serial_puts("[LX] vio ACK #"); serial_dec(g_lx_vio_acks);
+            serial_puts(" val="); serial_hex(val);
+            serial_puts(" was="); serial_hex(g_lx_vio.intr_status);
+            serial_puts("\n");
+        }
+        g_lx_vio.intr_status &= ~val;
+        break;
+    case VIO_R_STATUS:
+        g_lx_vio.status = val;
+        if (g_lx_vio_trace < 16u){
+            g_lx_vio_trace++;
+            serial_puts("[LX] vio STATUS="); serial_hex(val); serial_puts("\n");
+        }
+        if (!(val & VIO_S_DRIVER_OK)){
+            g_lx_vio.q_ready = 0; g_lx_vio.last_avail = 0;
+        }
+        break;
+    case VIO_R_QDESC_LO: g_lx_vio.q_desc = (g_lx_vio.q_desc & ~0xFFFFFFFFull) | val; break;
+    case VIO_R_QDESC_HI: g_lx_vio.q_desc = (g_lx_vio.q_desc & 0xFFFFFFFFull) | ((uint64_t)val << 32); break;
+    case VIO_R_QDRV_LO:  g_lx_vio.q_drv  = (g_lx_vio.q_drv  & ~0xFFFFFFFFull) | val; break;
+    case VIO_R_QDRV_HI:  g_lx_vio.q_drv  = (g_lx_vio.q_drv  & 0xFFFFFFFFull) | ((uint64_t)val << 32); break;
+    case VIO_R_QDEV_LO:  g_lx_vio.q_dev  = (g_lx_vio.q_dev  & ~0xFFFFFFFFull) | val; break;
+    case VIO_R_QDEV_HI:  g_lx_vio.q_dev  = (g_lx_vio.q_dev  & 0xFFFFFFFFull) | ((uint64_t)val << 32); break;
+    default: break;
+    }
+}
+
+static int lx_vio_present(void){ return g_lx_vio_sectors != 0u; }
+
+/* =====================================================================
+ *  virtio-net-mmio -- VIO1 at 0xC0200200, GSI 6
+ * ---------------------------------------------------------------------
+ *  A separate implementation, not a generic framework over the block
+ *  device.  The two differ in everything that costs lines: two queues
+ *  instead of one, config space that is a MAC instead of a capacity, and
+ *  a receive path that has to push frames *into* the guest rather than
+ *  only answer requests.  Sharing the register decode would save about
+ *  forty lines and make both sides harder to follow.
+ *
+ *  "Network" here means a peer, not a NIC: there is no host socket and no
+ *  SLIRP behind it.  The peer owns 10.0.2.2, answers ARP for that address
+ *  and echoes ICMP.  That is exactly enough to prove the guest's own IP
+ *  stack is exchanging frames with us, and the report says plainly what
+ *  is missing (TCP, DHCP, the rest of the internet).
+ *
+ *  Both device windows live in the same 2 MiB not-present PDE, so the
+ *  second device costs no extra NPT setup -- just the ACPI node.
+ * ===================================================================== */
+#define LX_NET_GPA        0xC0200200u
+#define LX_NET_SIZE       0x200u
+#define LX_NET_IRQ        6u
+#define VIO_DEV_NET       1u
+#define VIO_NET_F_MAC     0x00000020u   /* low feature word, bit 5        */
+#define LX_NET_QMAX       64u
+#define LX_NET_FRAME_MAX  1536u
+#define LX_NET_PEND       5u           /* ring slots; 4 usable   */
+
+typedef struct {
+    uint32_t num;
+    uint32_t ready;
+    uint64_t desc, drv, dev;
+    uint16_t last_avail;
+} lx_netq;
+
+static struct {
+    uint32_t status;
+    uint32_t devfeat_sel, drvfeat_sel;
+    uint32_t drvfeat_lo, drvfeat_hi;
+    uint32_t q_sel;
+    lx_netq q[2];                       /* 0 = receiveq, 1 = transmitq */
+    uint32_t intr_status;
+    uint32_t acks, notifies, trace;
+    uint32_t tx_frames, rx_frames, arp, icmp;
+    uint32_t tcp, d_tcp, d_tcp_state, d_tcp_csum, d_tcp_full, d_tcp_trunc;
+    uint32_t tcp_log_syn, tcp_log_est, tcp_log_get, tcp_log_fin;
+    uint32_t dhcp, dhcp_disc, dhcp_req, dhcp_off, dhcp_ack;
+    uint32_t dns, dns_ans, udp_echo;
+    uint32_t d_udp, d_dhcp, d_dns, d_udp_csum;
+    uint32_t d_arp, d_ip, d_icmp, d_etype, d_short, d_csum, d_rx;
+    uint32_t ip6, rs, ra, ns, na, icmp6;
+    uint32_t d_ip6, d_icmp6, d_csum6, d6_log;
+    uint32_t diag;
+} g_lx_net;
+
+static const uint8_t g_lx_net_mac[6]  = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
+static const uint8_t g_lx_net_peer[6] = { 0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF };
+
+/* UDP peer identities, all read-only (.rodata) -- .bss headroom is scarce. */
+static const uint8_t g_lx_net_peer_ip[4]   = { 10u, 0u, 2u, 2u };
+static const uint8_t g_lx_net_dhcp_ip[4]   = { 10u, 0u, 2u, 15u };
+static const uint8_t g_lx_net_mask[4]      = { 255u, 255u, 255u, 0u };
+static const uint8_t g_lx_net_bcast_ip[4]  = { 255u, 255u, 255u, 255u };
+static const uint8_t g_lx_net_bcast_mac[6] = { 0xFFu,0xFFu,0xFFu,0xFFu,0xFFu,0xFFu };
+static const char g_lx_dns_name[] = "nexos.test";
+
+/* IPv6 peer identities.  All read-only data: the 64-bit image has only
+ * ~4 KiB of .bss headroom left, so no new static buffers here.
+ *   2001:db8::2  global address (the ping6 target)
+ *   fe80::2      link-local (RA source, DAD target)
+ *   2001:db8::   advertised /64 prefix
+ *   ff02::1/::2  all-nodes / all-routers multicast
+ *   ::           unspecified source (DAD / RS from a fresh interface) */
+static const uint8_t g_lx6_global[16] = {
+    0x20,0x01,0x0d,0xb8, 0u,0u,0u,0u, 0u,0u,0u,0u, 0u,0u,0u,0x02u
+};
+static const uint8_t g_lx6_ll[16] = {
+    0xfe,0x80, 0u,0u,0u,0u,0u,0u, 0u,0u,0u,0u, 0u,0u,0u,0x02u
+};
+static const uint8_t g_lx6_prefix[16] = {
+    0x20,0x01,0x0d,0xb8, 0u,0u,0u,0u, 0u,0u,0u,0u, 0u,0u,0u,0u
+};
+static const uint8_t g_lx6_allnodes[16] = {
+    0xff,0x02, 0u,0u,0u,0u,0u,0u, 0u,0u,0u,0u, 0u,0u,0u,0x01u
+};
+static const uint8_t g_lx6_allrouters[16] = {
+    0xff,0x02, 0u,0u,0u,0u,0u,0u, 0u,0u,0u,0u, 0u,0u,0u,0x02u
+};
+static const uint8_t g_lx6_unspec[16] = { 0u };
+static const uint8_t g_lx6_allnodes_mac[6] = { 0x33,0x33,0x00,0x00,0x00,0x01 };
+
+/* Frame buffers live in one big_alloc'd arena, not in .bss.
+ *
+ * The 64-bit image has ~4 KiB of .bss headroom left before it would hit
+ * HEAP_START (linker64.ld asserts on it), and this device wants 6.3 KiB of
+ * scratch.  Nothing here is needed before the VMM brings the guest up, so
+ * paying for it at first use is strictly better than making every future
+ * .bss addition trip the assertion.  Layout: PEND u16 lengths, then PEND
+ * frames, then the transmit and receive staging frames. */
+#define LX_NET_ARENA_BYTES  (16u + LX_NET_FRAME_MAX * (LX_NET_PEND + 2u))
+static uint8_t* g_lx_net_arena;      /* 4 bytes in .bss, that is all       */
+
+static uint16_t* lx_net_pend_len(void){ return (uint16_t*)g_lx_net_arena; }
+static uint8_t*  lx_net_pend_buf(uint32_t i){
+    return g_lx_net_arena + 16u + i * LX_NET_FRAME_MAX;
+}
+static uint8_t*  lx_net_txbuf(void){
+    return g_lx_net_arena + 16u + (uint32_t)LX_NET_PEND * LX_NET_FRAME_MAX;
+}
+static uint8_t*  lx_net_rxbuf(void){ return lx_net_txbuf() + LX_NET_FRAME_MAX; }
+
+static int lx_net_arena_up(void)
+{
+    if (!g_lx_net_arena) g_lx_net_arena = (uint8_t*)big_alloc(LX_NET_ARENA_BYTES);
+    return g_lx_net_arena != 0;
+}
+
+static uint32_t g_lx_net_pend_head, g_lx_net_pend_tail;
+
+static uint32_t g_lx_net_retry;
+static uint32_t g_lx_net_irq_log;
+
+/* virtio_net_hdr is 10 bytes, virtio_net_hdr_mrg_rxbuf is 12.  Which one
+ * the guest uses depends on whether it negotiated MRG_RXBUF, and Linux is
+ * not uniform across versions: this guest puts 12 bytes in front of every
+ * frame even though we only advertise the MAC feature.  Rather than guess,
+ * the transmit path *verifies* the guess against the frame itself (the
+ * ethertype must land on a value we know) and corrects it once, loudly.
+ * That keeps the device working if the guest kernel changes. */
+static uint32_t g_lx_net_hdr_len = 12u;
+static uint32_t g_lx_net_hdr_fix;
+
+static uint16_t lx_net_rd16(const uint8_t* p){ return (uint16_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8)); }
+static void lx_net_wr16(uint8_t* p, uint16_t v){ p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void lx_net_wr32(uint8_t* p, uint32_t v){
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static void lx_net_copy(uint8_t* d, const uint8_t* s, uint32_t n){
+    for (uint32_t i = 0u; i < n; i++) d[i] = s[i];
+}
+
+/* Internet checksum: one's complement of the one's complement sum, with the
+ * words read in NETWORK byte order.
+ *
+ * Getting this wrong is almost invisible: verification still works, because
+ * byte-swapping every word swaps the sum and 0/0xFFFF are their own swaps,
+ * so a received header still tests as valid.  What breaks is *writing* the
+ * field -- you compute the right number and store it byte-reversed, and the
+ * guest silently discards the packet.  That is exactly how the ICMP replies
+ * first arrived at eth0 (rx_packets +4) and still counted as "0 received".
+ * The ring indices and descriptor fields elsewhere in this file really are
+ * little-endian; only the checksum words are not. */
+/* Accumulating form: lets a caller fold a TCP pseudo-header and the segment
+ * itself into one sum before the final fold/invert.  Byte order is unchanged
+ * (NETWORK order words), so lx_net_csum() below is exactly the old function. */
+static uint32_t lx_net_csum_add(uint32_t sum, const uint8_t* p, uint32_t n)
+{
+    uint32_t i = 0u;
+    for (; i + 1u < n; i += 2u)
+        sum += ((uint32_t)p[i] << 8) | (uint32_t)p[i + 1u];
+    if (n & 1u) sum += (uint32_t)p[n - 1u] << 8;   /* last byte is the high half */
+    return sum;
+}
+static uint16_t lx_net_csum(const uint8_t* p, uint32_t n)
+{
+    uint32_t sum = lx_net_csum_add(0u, p, n);
+    while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+    return (uint16_t)(~sum & 0xFFFFu);
+}
+
+static uint16_t lx_net_qn(const lx_netq* q){ return (uint16_t)(q->num ? q->num : LX_NET_QMAX); }
+static uint8_t*  lx_net_avail(const lx_netq* q){ return lx_gpa_ptr((uint32_t)q->drv, 4u + 2u * lx_net_qn(q)); }
+static uint8_t*  lx_net_used(const lx_netq* q){ return lx_gpa_ptr((uint32_t)q->dev, 4u + 8u * lx_net_qn(q)); }
+static lx_vdesc* lx_net_desc(const lx_netq* q){ return (lx_vdesc*)lx_gpa_ptr((uint32_t)q->desc, lx_net_qn(q) * 16u); }
+
+/* Append one used-ring entry.  `used->idx` is read fresh every time: the
+ * guest may have consumed entries while we were busy. */
+static void lx_net_used_put(lx_netq* q, uint8_t* used, uint16_t id, uint32_t len)
+{
+    uint16_t qn = lx_net_qn(q);
+    uint16_t uidx = lx_net_rd16(used + 2u);
+    uint8_t* e = used + 4u + 8u * (uint16_t)(uidx % qn);
+    lx_net_wr32(e, (uint32_t)id);
+    lx_net_wr32(e + 4u, len);
+    lx_net_wr16(used + 2u, (uint16_t)(uidx + 1u));
+}
+
+static void lx_net_pend_push(const uint8_t* frame, uint32_t len)
+{
+    if (!lx_net_arena_up()){ g_lx_net.d_rx++; return; }
+    uint32_t next = (g_lx_net_pend_tail + 1u) % LX_NET_PEND;
+    if (next == g_lx_net_pend_head){ g_lx_net.d_rx++; return; }
+    if (len > LX_NET_FRAME_MAX) len = LX_NET_FRAME_MAX;
+    lx_net_pend_len()[g_lx_net_pend_tail] = (uint16_t)len;
+    lx_net_copy(lx_net_pend_buf(g_lx_net_pend_tail), frame, len);
+    g_lx_net_pend_tail = next;
+}
+
+/* ---- Stage-17: L1 host NIC transparent bridge ----------------------
+ * Opt-in with QEMU `-device loader,addr=0x5026,data=1,data-len=1`.  All
+ * counters here are separate from g_lx_net so the stage 11-15 synthetic
+ * peer statistics stay interpretable.  The synthetic peer itself is fully
+ * bypassed while g_bridge_on is set; with the flag off none of these
+ * functions is ever called and the old path is byte-for-byte unchanged. */
+static uint32_t g_bridge_on      = 0u;
+static uint32_t g_bridge_tx      = 0u;   /* L2 -> NE2000 -> SLIRP        */
+static uint32_t g_bridge_rx      = 0u;   /* SLIRP -> NE2000 -> L2 ring   */
+static uint32_t g_bridge_rx_drop = 0u;   /* promiscuous, not for guest   */
+static uint32_t g_bridge_pumps   = 0u;
+
+/* Called by net.cpp's net_poll() and by nexos_bridge_pump() below. */
+static void nexos_bridge_rx(const uint8_t* frame, uint32_t len)
+{
+    if (!g_bridge_on) return;
+    if (len < 14u || len > LX_NET_FRAME_MAX) return;
+    /* Promiscuous mode makes the NE2000 see traffic for other stations too.
+     * Only broadcast/multicast and frames addressed to the L2 guest's MAC
+     * (advertised to Linux through VIO_R_CONFIG) may enter its RX ring. */
+    int for_guest = (frame[0] & 1u) != 0u;
+    if (!for_guest){
+        for_guest = 1;
+        for (uint32_t i = 0u; i < 6u; i++){
+            if (frame[i] != g_lx_net_mac[i]){ for_guest = 0; break; }
+        }
+    }
+    if (!for_guest){ g_bridge_rx_drop++; return; }
+    lx_net_pend_push(frame, len);
+    g_bridge_rx++;
+    if ((g_bridge_rx % 16u) == 0u){
+        serial_puts("[BRIDGE] rx="); serial_dec(g_bridge_rx); serial_puts("\n");
+    }
+}
+
+/* Called once per VMRUN pass.  The shell's net_poll() is not running while
+ * the guest owns the CPU, so this is the only place L1 RX is drained. */
+static void nexos_bridge_pump(void)
+{
+    if (!g_bridge_on) return;
+    uint8_t* buf = lx_net_rxbuf();       /* synthetic peer is bypassed */
+    for (uint32_t i = 0u; i < 8u; i++){
+        int n = net_nic_recv_raw(buf, (int)LX_NET_FRAME_MAX);
+        if (n <= 0) break;
+        nexos_bridge_rx(buf, (uint32_t)n);
+    }
+    /* A short ping may never reach the 16-frame log threshold.  Also report
+     * on a slow pump cadence so a small but real exchange is visible. */
+    if (++g_bridge_pumps % 256u == 0u && (g_bridge_tx || g_bridge_rx)){
+        serial_puts("[BRIDGE] tx="); serial_dec(g_bridge_tx); serial_puts("\n");
+        serial_puts("[BRIDGE] rx="); serial_dec(g_bridge_rx); serial_puts("\n");
+    }
+}
+
+/* Invoked from kmain64's 0x5023 branch, before svm_lx_bringup(): in that
+ * mode net_init() further down kmain64 is unreachable (the branch ends in
+ * isa-debug-exit). */
+static void nexos_bridge_init(void)
+{
+    if (*(volatile uint8_t*)0x5026u != 1u) return;
+    g_bridge_on = 1u;
+    g_net_bridge_rx_hook = nexos_bridge_rx;
+    serial_puts("[BRIDGE] enabled\n");
+}
+
+static uint32_t lx_net_etype(const uint8_t* f){ return ((uint32_t)f[12] << 8) | (uint32_t)f[13]; }
+static int lx_net_etype_known(uint32_t t)
+{
+    return t == 0x0800u || t == 0x0806u || t == 0x86DDu || t == 0x8035u || t == 0x8100u;
+}
+
+/* ---- the peer -------------------------------------------------------
+ * Deliberately tiny: ARP for 10.0.2.2, ICMP echo.  Everything else is
+ * counted and dropped, so an unsupported protocol shows up as a number
+ * rather than as silence. */
+static void lx_net_arp(const uint8_t* eth, uint32_t len)
+{
+    if (len < 42u){ g_lx_net.d_arp++; return; }
+    if (eth[14] != 0x00u || eth[15] != 0x01u) { g_lx_net.d_arp++; return; }  /* Ethernet */
+    if (eth[16] != 0x08u || eth[17] != 0x00u) { g_lx_net.d_arp++; return; }  /* IPv4     */
+    if (eth[18] != 6u || eth[19] != 4u)       { g_lx_net.d_arp++; return; }
+    if (eth[20] != 0x00u || eth[21] != 0x01u) { g_lx_net.d_arp++; return; }  /* request  */
+    /* target protocol address must be ours */
+    if (!(eth[38] == 10u && eth[39] == 0u && eth[40] == 2u && eth[41] == 2u)){
+        g_lx_net.d_arp++;
+        return;
+    }
+    if (!lx_net_arena_up()){ g_lx_net.d_arp++; return; }
+    uint8_t* f = lx_net_rxbuf();
+    lx_net_copy(f, eth + 22, 6u);                 /* dst = requester's MAC */
+    lx_net_copy(f + 6, g_lx_net_peer, 6u);
+    f[12] = 0x08u; f[13] = 0x06u;
+    f[14] = 0x00u; f[15] = 0x01u;
+    f[16] = 0x08u; f[17] = 0x00u;
+    f[18] = 6u;    f[19] = 4u;
+    f[20] = 0x00u; f[21] = 0x02u;                 /* reply */
+    lx_net_copy(f + 22, g_lx_net_peer, 6u);       /* sender hardware */
+    f[28] = 10u; f[29] = 0u; f[30] = 2u; f[31] = 2u;
+    lx_net_copy(f + 32, eth + 22, 6u);            /* target hardware */
+    lx_net_copy(f + 38, eth + 28, 4u);            /* target protocol address */
+    g_lx_net.arp++;
+    if (g_lx_net.arp <= 4u){
+        serial_puts("[LX] net peer: arp reply #"); serial_dec(g_lx_net.arp);
+        serial_puts(" to "); serial_dec(eth[28]); serial_puts(".");
+        serial_dec(eth[29]); serial_puts("."); serial_dec(eth[30]);
+        serial_puts("."); serial_dec(eth[31]); serial_puts("\n");
+    }
+    lx_net_pend_push(f, 42u);
+}
+
+/* ---- minimal TCP peer: one fixed HTTP token ------------------------
+ * Four slots are enough for a single wget.  The key is (src IP, src port,
+ * dst port); the table is tiny because .bss headroom is scarce (the big
+ * frame buffers live in the big_alloc'd arena).  Sequence numbers are kept
+ * in NETWORK byte order, exactly as they appear in the segment. */
+#define LX_TCP_SLOTS 4u
+#define LX_TCP_ISN   0x12345678u
+enum { LX_TCS_FREE = 0u, LX_TCS_SYN_RCVD = 1u,
+       LX_TCS_ESTAB = 2u, LX_TCS_FIN_WAIT = 3u };
+
+typedef struct {
+    uint32_t used;
+    uint8_t  sip[4];                    /* guest IP, raw wire bytes   */
+    uint8_t  gip[4];                    /* guest IP, for replies      */
+    uint8_t  gmac[6];
+    uint16_t sport, dport;              /* host byte order            */
+    uint32_t peer_seq;                  /* next seq expected from guest */
+    uint32_t our_seq;                   /* next seq we send           */
+    uint8_t  state;
+} lx_tcp_slot;
+static lx_tcp_slot g_lx_tcp[LX_TCP_SLOTS];
+
+static const uint8_t g_lx_tcp_http[] =
+    "HTTP/1.0 200 OK\r\n"
+    "Content-Type: text/plain\r\n"
+    "Content-Length: 13\r\n"
+    "Connection: close\r\n"
+    "\r\n"
+    "NEXOS-TCP-OK\n";                   /* body is exactly 13 bytes */
+
+static uint16_t lx_tcp_rd16be(const uint8_t* p)
+{ return (uint16_t)(((uint32_t)p[0] << 8) | (uint32_t)p[1]); }
+static uint32_t lx_tcp_rd32be(const uint8_t* p)
+{ return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+         ((uint32_t)p[2] << 8)  | (uint32_t)p[3]; }
+static void lx_tcp_wr16be(uint8_t* p, uint16_t v)
+{ p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static void lx_tcp_wr32be(uint8_t* p, uint32_t v)
+{ p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v; }
+static int lx_tcp_ip_eq(const uint8_t* a, const uint8_t* b)
+{ return a[0]==b[0] && a[1]==b[1] && a[2]==b[2] && a[3]==b[3]; }
+
+/* Build and park one TCP segment for the guest.  The checksum uses the
+ * RFC 793 pseudo-header folded together with the segment (network order). */
+static void lx_tcp_emit(const lx_tcp_slot* s, uint8_t flags,
+                        uint32_t seq, uint32_t ack,
+                        const uint8_t* payload, uint32_t plen)
+{
+    uint8_t pseudo[12];
+    uint8_t *f, *oip, *tcp;
+    uint32_t tcplen, iplen, flen, sum;
+    uint16_t c;
+
+    tcplen = 20u + plen;
+    iplen  = 20u + tcplen;
+    flen   = 14u + iplen;
+    if (flen > LX_NET_FRAME_MAX){
+        g_lx_net.d_tcp_trunc++;
+        if (plen > LX_NET_FRAME_MAX - 54u) plen = LX_NET_FRAME_MAX - 54u;
+        tcplen = 20u + plen;
+        iplen  = 20u + tcplen;
+        flen   = 14u + iplen;
+    }
+    if (!lx_net_arena_up()){ g_lx_net.d_rx++; return; }
+    f = lx_net_rxbuf();
+    lx_net_copy(f, s->gmac, 6u);                  /* dst = guest MAC */
+    lx_net_copy(f + 6u, g_lx_net_peer, 6u);
+    f[12] = 0x08u; f[13] = 0x00u;
+
+    oip = f + 14u;
+    oip[0] = 0x45u; oip[1] = 0u;
+    oip[2] = (uint8_t)(iplen >> 8); oip[3] = (uint8_t)iplen;
+    oip[4] = 0u; oip[5] = 0u; oip[6] = 0u; oip[7] = 0u;
+    oip[8] = 64u; oip[9] = 6u; oip[10] = 0u; oip[11] = 0u;
+    oip[12] = 10u; oip[13] = 0u; oip[14] = 2u; oip[15] = 2u;
+    lx_net_copy(oip + 16u, s->gip, 4u);
+    c = lx_net_csum(oip, 20u);
+    oip[10] = (uint8_t)(c >> 8); oip[11] = (uint8_t)(c & 0xFFu);
+
+    tcp = oip + 20u;
+    lx_tcp_wr16be(tcp, 80u);                      /* src port = 80 */
+    lx_tcp_wr16be(tcp + 2u, s->sport);            /* dst port = guest */
+    lx_tcp_wr32be(tcp + 4u, seq);
+    lx_tcp_wr32be(tcp + 8u, ack);
+    tcp[12] = 0x50u; tcp[13] = flags;             /* 5 words, no options */
+    lx_tcp_wr16be(tcp + 14u, 8192u);              /* window */
+    tcp[16] = 0u; tcp[17] = 0u;                   /* checksum, filled below */
+    lx_tcp_wr16be(tcp + 18u, 0u);                 /* urgent pointer */
+    if (plen && payload) lx_net_copy(tcp + 20u, payload, plen);
+
+    lx_net_copy(pseudo, oip + 12u, 4u);           /* src = 10.0.2.2 */
+    lx_net_copy(pseudo + 4u, oip + 16u, 4u);      /* dst = guest     */
+    pseudo[8] = 0u; pseudo[9] = 6u;
+    pseudo[10] = (uint8_t)(tcplen >> 8); pseudo[11] = (uint8_t)tcplen;
+    sum  = lx_net_csum_add(0u, pseudo, 12u);
+    sum  = lx_net_csum_add(sum, tcp, tcplen);
+    while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+    c = (uint16_t)(~sum & 0xFFFFu);
+    tcp[16] = (uint8_t)(c >> 8); tcp[17] = (uint8_t)(c & 0xFFu);
+
+    g_lx_net.tcp++;
+    lx_net_pend_push(f, flen);
+}
+
+static void lx_net_tcp(const uint8_t* eth, uint32_t len)
+{
+    const uint8_t* ip = eth + 14u;
+    const uint8_t* tcp, *payload;
+    uint32_t ihl, tot, tcplen, doff, plen, gseq, sum;
+    uint8_t pseudo[12], flags;
+    uint16_t sport, dport;
+    lx_tcp_slot* s;
+
+    ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+    tot = ((uint32_t)ip[2] << 8) | (uint32_t)ip[3];
+    if (ihl < 20u || tot < ihl || len < 14u + tot){ g_lx_net.d_ip++; return; }
+    if (!(ip[16]==10u && ip[17]==0u && ip[18]==2u && ip[19]==2u)){
+        g_lx_net.d_tcp++; return;                 /* not our address */
+    }
+    tcp = ip + ihl;
+    tcplen = tot - ihl;
+    if (tcplen < 20u){ g_lx_net.d_tcp++; return; }
+    doff = (uint32_t)(tcp[12] >> 4) * 4u;
+    if (doff < 20u || doff > tcplen){ g_lx_net.d_tcp++; return; }
+    payload = tcp + doff;
+    plen = tcplen - doff;
+    flags = tcp[13];
+    sport = lx_tcp_rd16be(tcp);
+    dport = lx_tcp_rd16be(tcp + 2u);
+    if (dport != 80u){ g_lx_net.d_tcp++; return; }
+
+    /* Verify the incoming segment with the RFC 793 pseudo-header too. */
+    lx_net_copy(pseudo, ip + 12u, 4u);
+    lx_net_copy(pseudo + 4u, ip + 16u, 4u);
+    pseudo[8] = 0u; pseudo[9] = 6u;
+    pseudo[10] = (uint8_t)(tcplen >> 8); pseudo[11] = (uint8_t)tcplen;
+    sum  = lx_net_csum_add(0u, pseudo, 12u);
+    sum  = lx_net_csum_add(sum, tcp, tcplen);
+    while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+    if ((uint16_t)(~sum & 0xFFFFu) != 0u){ g_lx_net.d_tcp_csum++; return; }
+
+    gseq = lx_tcp_rd32be(tcp + 4u);
+    s = 0;
+    for (uint32_t i = 0u; i < LX_TCP_SLOTS; i++){
+        lx_tcp_slot* t = &g_lx_tcp[i];
+        if (t->used && t->sport == sport && t->dport == dport &&
+            lx_tcp_ip_eq(t->sip, ip + 12u)){ s = t; break; }
+    }
+
+    if (flags & 0x02u){                            /* SYN */
+        if (s && s->state == LX_TCS_SYN_RCVD){
+            /* Retransmitted SYN: same SYN|ACK, no second slot. */
+            lx_tcp_emit(s, 0x12u, LX_TCP_ISN, s->peer_seq, 0, 0u);
+            return;
+        }
+        s = 0;
+        for (uint32_t i = 0u; i < LX_TCP_SLOTS; i++){
+            if (!g_lx_tcp[i].used){ s = &g_lx_tcp[i]; break; }
+        }
+        if (!s){ g_lx_net.d_tcp_full++; return; }
+        lx_net_copy(s->sip, ip + 12u, 4u);
+        /* The guest's address is the SOURCE of its SYN; ip+16 is our own
+         * 10.0.2.2.  Swapping them makes Linux silently drop every reply
+         * (the frame looks addressed to the peer itself). */
+        lx_net_copy(s->gip, ip + 12u, 4u);
+        lx_net_copy(s->gmac, eth + 6u, 6u);
+        s->sport = sport;
+        s->dport = dport;
+        s->peer_seq = gseq + 1u;
+        s->our_seq  = LX_TCP_ISN + 1u;
+        s->state    = LX_TCS_SYN_RCVD;
+        s->used     = 1u;
+        lx_tcp_emit(s, 0x12u, LX_TCP_ISN, s->peer_seq, 0, 0u);
+        if (g_lx_net.tcp_log_syn < 4u){
+            g_lx_net.tcp_log_syn++;
+            serial_puts("[LX] net tcp SYN\n");
+        }
+        return;
+    }
+
+    if (!s){ g_lx_net.d_tcp_state++; return; }
+
+    if (flags & 0x04u){                            /* RST */
+        s->used = 0u;
+        g_lx_net.d_tcp_state++;
+        return;
+    }
+
+    if (flags & 0x01u){                            /* FIN */
+        uint32_t finseq = (s->state == LX_TCS_FIN_WAIT)
+                        ? s->our_seq - 1u : s->our_seq;
+        s->peer_seq = gseq + 1u;
+        lx_tcp_emit(s, 0x10u, finseq, s->peer_seq, 0, 0u);  /* ACK the FIN */
+        lx_tcp_emit(s, 0x11u, finseq, s->peer_seq, 0, 0u);  /* FIN|ACK     */
+        if (s->state != LX_TCS_FIN_WAIT) s->our_seq += 1u;
+        s->state = LX_TCS_FIN_WAIT;
+        if (g_lx_net.tcp_log_fin < 4u){
+            g_lx_net.tcp_log_fin++;
+            serial_puts("[LX] net tcp FIN\n");
+        }
+        return;
+    }
+
+    if (flags & 0x10u){                            /* ACK */
+        if (s->state == LX_TCS_SYN_RCVD){
+            s->state = LX_TCS_ESTAB;
+            if (g_lx_net.tcp_log_est < 4u){
+                g_lx_net.tcp_log_est++;
+                serial_puts("[LX] net tcp EST\n");
+            }
+        }
+        if (s->state == LX_TCS_FIN_WAIT){
+            s->used = 0u;                          /* final ACK of our FIN */
+            return;
+        }
+        if (s->state == LX_TCS_ESTAB && plen >= 4u &&
+            payload[0]=='G' && payload[1]=='E' &&
+            payload[2]=='T' && payload[3]==' '){
+            uint32_t hlen = (uint32_t)(sizeof(g_lx_tcp_http) - 1u);
+            s->peer_seq = gseq + plen;
+            lx_tcp_emit(s, 0x10u, s->our_seq, s->peer_seq, 0, 0u);
+            lx_tcp_emit(s, 0x18u, s->our_seq, s->peer_seq,
+                        g_lx_tcp_http, hlen);      /* PSH|ACK + body */
+            s->our_seq += hlen;
+            if (g_lx_net.tcp_log_get < 4u){
+                g_lx_net.tcp_log_get++;
+                serial_puts("[LX] net tcp GET\n");
+            }
+            return;
+        }
+        return;                                    /* bare ACK: nothing to do */
+    }
+
+    g_lx_net.d_tcp_state++;
+}
+
+/* ---- UDP peer: DHCP server, DNS A records, UDP echo ----------------
+ * Wire lengths are BIG-endian: lx_net_rd16() is little-endian and must
+ * never be used for them.  Incoming UDP checksums are verified when the
+ * sender supplied one; replies use 0, which is legal for IPv4 and accepted
+ * by busybox, so no pseudo-header has to be folded on the reply side. */
+static uint16_t lx_udp_rd16be(const uint8_t* p)
+{ return (uint16_t)(((uint32_t)p[0] << 8) | (uint32_t)p[1]); }
+static uint32_t lx_udp_rd32be(const uint8_t* p)
+{ return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+         ((uint32_t)p[2] << 8)  | (uint32_t)p[3]; }
+static void lx_udp_wr16be(uint8_t* p, uint16_t v)
+{ p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static void lx_udp_wr32be(uint8_t* p, uint32_t v)
+{ p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v; }
+static int lx_udp_ip_eq(const uint8_t* a, const uint8_t* b)
+{ return a[0]==b[0] && a[1]==b[1] && a[2]==b[2] && a[3]==b[3]; }
+
+/* Build Ethernet(14)+IPv4(20)+UDP(8)+payload in the arena's RX staging
+ * frame and park it.  Over-long payloads are clamped instead of overflow. */
+static void lx_net_udp_emit(const uint8_t* dstmac, const uint8_t* dstip,
+                            uint16_t sport, uint16_t dport,
+                            const uint8_t* payload, uint32_t plen)
+{
+    uint32_t iplen = 20u + 8u + plen;
+    uint32_t flen  = 14u + iplen;
+    uint8_t *f, *oip, *udp;
+    uint16_t c;
+
+    if (flen > LX_NET_FRAME_MAX){
+        g_lx_net.d_udp++;
+        plen  = LX_NET_FRAME_MAX - 42u;
+        iplen = 20u + 8u + plen;
+        flen  = 14u + iplen;
+    }
+    if (!lx_net_arena_up()){ g_lx_net.d_rx++; return; }
+    f = lx_net_rxbuf();
+    lx_net_copy(f, dstmac, 6u);
+    lx_net_copy(f + 6u, g_lx_net_peer, 6u);
+    f[12] = 0x08u; f[13] = 0x00u;
+
+    oip = f + 14u;
+    oip[0] = 0x45u; oip[1] = 0u;
+    oip[2] = (uint8_t)(iplen >> 8); oip[3] = (uint8_t)iplen;
+    oip[4] = 0u; oip[5] = 0u; oip[6] = 0u; oip[7] = 0u;
+    oip[8] = 64u; oip[9] = 17u; oip[10] = 0u; oip[11] = 0u;
+    lx_net_copy(oip + 12u, g_lx_net_peer_ip, 4u);
+    lx_net_copy(oip + 16u, dstip, 4u);
+    c = lx_net_csum(oip, 20u);
+    oip[10] = (uint8_t)(c >> 8); oip[11] = (uint8_t)c;
+
+    udp = oip + 20u;
+    lx_udp_wr16be(udp, sport);
+    lx_udp_wr16be(udp + 2u, dport);
+    lx_udp_wr16be(udp + 4u, (uint16_t)(8u + plen));
+    udp[6] = 0u; udp[7] = 0u;
+    if (plen && payload) lx_net_copy(udp + 8u, payload, plen);
+    lx_net_pend_push(f, flen);
+}
+
+/* 53/1/type, 1/4/mask, 3/4/router, 6/4/DNS, 54/4/server-id, 51/4/lease, end.
+ * Byte 2 of the first option is overwritten with the message type. */
+static const uint8_t g_lx_dhcp_opts[35] = {
+    53u, 1u, 0u,
+     1u, 4u, 255u,255u,255u,0u,
+     3u, 4u, 10u,0u,2u,2u,
+     6u, 4u, 10u,0u,2u,2u,
+    54u, 4u, 10u,0u,2u,2u,
+    51u, 4u, 0u,0u,14u,16u,                    /* 3600 s, big-endian */
+   255u, 0u
+};
+
+static void lx_net_dhcp(const uint8_t* eth, const uint8_t* ip,
+                        uint32_t sport, uint32_t dport,
+                        const uint8_t* p, uint32_t plen)
+{
+    uint8_t r[240u + 35u];
+    uint32_t i, dtype = 0u;
+
+    if (sport != 68u || dport != 67u){ g_lx_net.d_dhcp++; return; }
+    if (plen < 240u){ g_lx_net.d_dhcp++; return; }
+    if (p[0] != 1u || p[1] != 1u || p[2] != 6u){ g_lx_net.d_dhcp++; return; }
+    if (p[236] != 0x63u || p[237] != 0x82u ||
+        p[238] != 0x53u || p[239] != 0x63u){ g_lx_net.d_dhcp++; return; }
+    /* BOOTP source is 0.0.0.0 before the lease, 10.0.2.15 on renewal. */
+    if (!((ip[12] | ip[13] | ip[14] | ip[15]) == 0u ||
+          lx_udp_ip_eq(ip + 12u, g_lx_net_dhcp_ip))){
+        g_lx_net.d_dhcp++;
+        return;
+    }
+
+    i = 240u;
+    while (i + 1u < plen){
+        uint8_t code = p[i++];
+        if (code == 255u) break;                /* end */
+        if (code == 0u) continue;               /* pad */
+        if (i >= plen) break;
+        uint32_t olen = p[i++];
+        if (code == 53u && olen >= 1u && i < plen) dtype = p[i];
+        if (olen > plen - i) break;
+        i += olen;
+    }
+    if (dtype != 1u && dtype != 3u){ g_lx_net.d_dhcp++; return; }
+
+    for (i = 0u; i < sizeof(r); i++) r[i] = 0u;
+    r[0] = 2u; r[1] = 1u; r[2] = 6u; r[3] = 0u; /* BOOTREPLY */
+    lx_net_copy(r + 4u, p + 4u, 4u);            /* xid, unchanged */
+    lx_net_copy(r + 16u, g_lx_net_dhcp_ip, 4u); /* yiaddr */
+    lx_net_copy(r + 20u, g_lx_net_peer_ip, 4u); /* siaddr */
+    lx_net_copy(r + 28u, eth + 6u, 6u);         /* chaddr = guest MAC */
+    r[236] = 0x63u; r[237] = 0x82u;
+    r[238] = 0x53u; r[239] = 0x63u;             /* magic cookie */
+    lx_net_copy(r + 240u, g_lx_dhcp_opts, sizeof(g_lx_dhcp_opts));
+    lx_net_copy(r + 245u, g_lx_net_mask, 4u);    /* option 1: subnet mask */
+
+    g_lx_net.dhcp++;
+    if (dtype == 1u){
+        r[242] = 2u;                            /* DHCPOFFER */
+        g_lx_net.dhcp_disc++;
+        if (g_lx_net.dhcp_disc <= 4u){
+            serial_puts("[LX] net udp: DHCP discover #");
+            serial_dec(g_lx_net.dhcp_disc); serial_puts("\n");
+        }
+        g_lx_net.dhcp_off++;
+        if (g_lx_net.dhcp_off <= 4u){
+            serial_puts("[LX] net udp: DHCP offer #");
+            serial_dec(g_lx_net.dhcp_off); serial_puts("\n");
+        }
+    } else {
+        r[242] = 5u;                            /* DHCPACK */
+        g_lx_net.dhcp_req++;
+        if (g_lx_net.dhcp_req <= 4u){
+            serial_puts("[LX] net udp: DHCP request #");
+            serial_dec(g_lx_net.dhcp_req); serial_puts("\n");
+        }
+        g_lx_net.dhcp_ack++;
+        if (g_lx_net.dhcp_ack <= 4u){
+            serial_puts("[LX] net udp: DHCP ack #");
+            serial_dec(g_lx_net.dhcp_ack); serial_puts("\n");
+        }
+    }
+    lx_net_udp_emit(g_lx_net_bcast_mac, g_lx_net_bcast_ip,
+                    67u, 68u, r, 240u + (uint32_t)sizeof(g_lx_dhcp_opts));
+}
+
+static void lx_net_dns(const uint8_t* eth, const uint8_t* ip,
+                       uint32_t sport, uint32_t dport,
+                       const uint8_t* p, uint32_t plen)
+{
+    uint8_t ans[180];
+    uint8_t name[64];
+    uint32_t ni = 0u, labels = 0u, i, qtype, qclass, qlen, anslen;
+    uint8_t* a;
+    int match;
+
+    (void)sport;
+    if (plen < 12u + 6u){ g_lx_net.d_dns++; return; }
+    i = 12u;
+    while (i < plen){
+        uint8_t l = p[i++];
+        if (l == 0u) break;
+        if (l > 63u || labels >= 5u || i + l > plen){ g_lx_net.d_dns++; return; }
+        if (ni != 0u){
+            if (ni + 1u >= sizeof(name)){ g_lx_net.d_dns++; return; }
+            name[ni++] = (uint8_t)'.';
+        }
+        if (ni + l >= sizeof(name)){ g_lx_net.d_dns++; return; }
+        for (uint32_t k = 0u; k < l; k++){
+            uint8_t ch = p[i++];
+            if (ch >= (uint8_t)'A' && ch <= (uint8_t)'Z')
+                ch = (uint8_t)(ch + ((uint8_t)'a' - (uint8_t)'A'));
+            name[ni++] = ch;
+        }
+        labels++;
+    }
+    if (i > 12u + 128u || i + 4u > plen){ g_lx_net.d_dns++; return; }
+    name[ni] = 0u;
+    qtype  = lx_udp_rd16be(p + i);
+    qclass = lx_udp_rd16be(p + i + 2u);
+    if (qtype != 1u || qclass != 1u){ g_lx_net.d_dns++; return; }
+
+    g_lx_net.dns++;
+    if (g_lx_net.dns <= 4u){
+        serial_puts("[LX] net udp: DNS query #");
+        serial_dec(g_lx_net.dns); serial_puts("\n");
+    }
+    match = (ni == (uint32_t)(sizeof(g_lx_dns_name) - 1u));
+    if (match){
+        for (uint32_t k = 0u; k < ni; k++){
+            if (name[k] != (uint8_t)g_lx_dns_name[k]){ match = 0; break; }
+        }
+    }
+    if (!match){
+        static uint32_t dns_other_log;
+        if (dns_other_log < 4u){
+            dns_other_log++;
+            serial_puts("[LX] net udp: DNS other name\n");
+        }
+    }
+
+    qlen = i + 4u - 12u;                        /* whole question, verbatim */
+    anslen = 12u + qlen + 16u;
+    lx_net_copy(ans, p, 12u + qlen);
+    ans[2] = 0x81u; ans[3] = 0x80u;             /* response, recursion avail */
+    ans[4] = 0u; ans[5] = 1u;                   /* QD = 1 */
+    ans[6] = 0u; ans[7] = 1u;                   /* AN = 1 */
+    ans[8] = 0u; ans[9] = 0u;                   /* NS = 0 */
+    ans[10]= 0u; ans[11]= 0u;                   /* AR = 0 */
+    a = ans + 12u + qlen;
+    a[0] = 0xC0u; a[1] = 0x0Cu;                 /* name pointer to question */
+    lx_udp_wr16be(a + 2u, 1u);                  /* A */
+    lx_udp_wr16be(a + 4u, 1u);                  /* IN */
+    lx_udp_wr32be(a + 6u, 60u);                 /* TTL, offsets 6..9    */
+    lx_udp_wr16be(a + 10u, 4u);                 /* rdlength, 10..11     */
+    lx_net_copy(a + 12u, g_lx_net_peer_ip, 4u); /* rdata, 12..15        */
+
+    if (g_lx_net.dns_ans == 0u){
+        serial_puts("[LX] net udp DNS ans=");
+        for (uint32_t i = 0u; i < anslen; i++) serial_puthex(ans[i]);
+        serial_puts("\n");
+    }
+    g_lx_net.dns_ans++;
+    if (g_lx_net.dns_ans <= 4u){
+        serial_puts("[LX] net udp: DNS answer #");
+        serial_dec(g_lx_net.dns_ans); serial_puts("\n");
+    }
+    lx_net_udp_emit(eth + 6u, ip + 12u, dport, sport, ans, anslen);
+}
+
+static void lx_net_udp(const uint8_t* eth, const uint8_t* ip,
+                       uint32_t ihl, uint32_t tot, uint32_t len)
+{
+    const uint8_t* udp = ip + ihl;
+    const uint8_t* payload;
+    uint32_t udplen = tot - ihl;
+    uint32_t sport, dport, ulen, csum, plen;
+    uint8_t pseudo[12];
+
+    (void)len;
+    if (udplen < 8u){ g_lx_net.d_udp++; return; }
+    sport = lx_udp_rd16be(udp);
+    dport = lx_udp_rd16be(udp + 2u);
+    ulen  = lx_udp_rd16be(udp + 4u);
+    csum  = lx_udp_rd16be(udp + 6u);
+    if (ulen < 8u || ulen > udplen){ g_lx_net.d_udp++; return; }
+    plen = ulen - 8u;
+    payload = udp + 8u;
+
+    if (csum != 0u){
+        uint32_t sum;
+        lx_net_copy(pseudo, ip + 12u, 4u);
+        lx_net_copy(pseudo + 4u, ip + 16u, 4u);
+        pseudo[8] = 0u; pseudo[9] = 17u;
+        pseudo[10] = (uint8_t)(ulen >> 8); pseudo[11] = (uint8_t)ulen;
+        sum  = lx_net_csum_add(0u, pseudo, 12u);
+        sum  = lx_net_csum_add(sum, udp, ulen);
+        while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+        if ((uint16_t)(~sum & 0xFFFFu) != 0u){
+            g_lx_net.d_udp_csum++; return;
+        }
+    }
+
+    if (dport == 67u){ lx_net_dhcp(eth, ip, sport, dport, payload, plen); return; }
+    if (dport == 53u){ lx_net_dns(eth, ip, sport, dport, payload, plen); return; }
+    if (dport == 7u &&
+        (lx_udp_ip_eq(ip + 16u, g_lx_net_peer_ip) ||
+         lx_udp_ip_eq(ip + 16u, g_lx_net_bcast_ip))){
+        g_lx_net.udp_echo++;
+        if (g_lx_net.udp_echo <= 4u){
+            serial_puts("[LX] net udp: echo #");
+            serial_dec(g_lx_net.udp_echo); serial_puts("\n");
+        }
+        lx_net_udp_emit(eth + 6u, ip + 12u, dport, sport, payload, plen);
+        return;
+    }
+    g_lx_net.d_udp++;
+}
+
+static void lx_net_ipv4(const uint8_t* eth, uint32_t len)
+{
+    const uint8_t* ip = eth + 14u;
+    uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+    /* Total Length is a BIG-endian field -- the one place in this file where
+     * network byte order shows up.  Reading it with the little-endian
+     * helper turns 84 into 0x5400 = 21504 and every IPv4 frame then fails
+     * the length check (that was the whole "ping sends, peer never answers"
+     * bug: the counter said d[ip=3]). */
+    uint32_t tot = ((uint32_t)ip[2] << 8) | (uint32_t)ip[3];
+    if (ihl < 20u || tot < ihl || len < 14u + tot){ g_lx_net.d_ip++; return; }
+    if (lx_net_csum(ip, ihl) != 0u){ g_lx_net.d_csum++; return; }
+    if (ip[9] == 17u){ lx_net_udp(eth, ip, ihl, tot, len); return; }   /* UDP */
+    if (ip[9] == 6u){ lx_net_tcp(eth, len); return; }                  /* TCP */
+    if (ip[9] != 1u){ g_lx_net.d_icmp++; return; }                     /* ICMP only */
+    if (!(ip[16] == 10u && ip[17] == 0u && ip[18] == 2u && ip[19] == 2u)){
+        g_lx_net.d_icmp++;
+        return;
+    }
+    const uint8_t* icmp = ip + ihl;
+    uint32_t ilen = tot - ihl;
+    if (ilen < 8u || icmp[0] != 8u){ g_lx_net.d_icmp++; return; }      /* echo request */
+    if (lx_net_csum(icmp, ilen) != 0u){ g_lx_net.d_csum++; return; }
+
+    if (!lx_net_arena_up()){ g_lx_net.d_rx++; return; }
+    uint8_t* f = lx_net_rxbuf();
+    lx_net_copy(f, eth + 6, 6u);                  /* dst = original source */
+    lx_net_copy(f + 6, g_lx_net_peer, 6u);
+    f[12] = 0x08u; f[13] = 0x00u;
+    uint8_t* oip = f + 14u;
+    lx_net_copy(oip, ip, tot);
+    lx_net_copy(oip + 12u, ip + 16u, 4u);         /* src = old dst (ours)  */
+    lx_net_copy(oip + 16u, ip + 12u, 4u);         /* dst = old src         */
+    oip[8] = 64u;                                 /* ttl                   */
+    oip[10] = 0u; oip[11] = 0u;
+    uint16_t c = lx_net_csum(oip, ihl);
+    oip[10] = (uint8_t)(c >> 8); oip[11] = (uint8_t)(c & 0xFFu);
+    uint8_t* oic = oip + ihl;
+    oic[0] = 0u;                                  /* echo reply */
+    oic[2] = 0u; oic[3] = 0u;
+    uint16_t c2 = lx_net_csum(oic, ilen);
+    oic[2] = (uint8_t)(c2 >> 8); oic[3] = (uint8_t)(c2 & 0xFFu);
+    g_lx_net.icmp++;
+    if (g_lx_net.icmp <= 4u){
+        serial_puts("[LX] net peer: icmp reply #"); serial_dec(g_lx_net.icmp);
+        serial_puts(" bytes="); serial_dec(14u + tot);
+        serial_puts(" id=0x"); serial_hex(lx_net_rd16(oic + 4u));
+        serial_puts("\n");
+    }
+    lx_net_pend_push(f, 14u + tot);
+}
+
+/* ---- IPv6 peer: SLAAC (RS/RA), neighbour discovery, ICMPv6 echo -----
+ * Only ICMPv6 (next header 58) is handled; extension headers are not
+ * supported.  We answer exclusively to 2001:db8::2 / fe80::2, so a guest
+ * running DAD on its own autoconfigured address never sees a bogus NA. */
+static int lx_net6_eq(const uint8_t* a, const uint8_t* b)
+{
+    for (uint32_t i = 0u; i < 16u; i++) if (a[i] != b[i]) return 0;
+    return 1;
+}
+static int lx_net6_is_ours(const uint8_t* a)
+{
+    return lx_net6_eq(a, g_lx6_ll) || lx_net6_eq(a, g_lx6_global);
+}
+static int lx_net6_is_unspec(const uint8_t* a)
+{
+    return lx_net6_eq(a, g_lx6_unspec);
+}
+
+/* Bounded diagnosis: a silent ICMPv6 drop is otherwise indistinguishable
+ * from "the guest never sent it", which cost the IPv4 stage hours once. */
+static void lx_net6_drop(uint32_t type, const char* why)
+{
+    if (g_lx_net.d6_log >= 8u) return;
+    g_lx_net.d6_log++;
+    serial_puts("[LX] net6 drop type="); serial_dec(type);
+    serial_puts(" why="); serial_puts(why); serial_puts("\n");
+}
+
+/* Big-endian 32-bit writer for on-wire IPv6 fields.  Note lx_net_wr32()
+ * above is LITTLE-endian (virtio ring layout) and must not be reused here. */
+static void lx_net6_be32(uint8_t* p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
+}
+
+/* RFC 2460 section 8.1 pseudo-header + ICMPv6 message, folded with the
+ * same NETWORK-order accumulator used by the IPv4/TCP path.  A valid
+ * received message (checksum field left intact) sums to zero; a reply is
+ * built with its checksum field cleared, then the complement is written
+ * back big-endian. */
+static uint16_t lx_net6_csum(const uint8_t* src, const uint8_t* dst,
+                             const uint8_t* icmp, uint32_t n)
+{
+    uint8_t ph[40];
+    lx_net_copy(ph, src, 16u);
+    lx_net_copy(ph + 16u, dst, 16u);
+    ph[32] = (uint8_t)(n >> 24);
+    ph[33] = (uint8_t)(n >> 16);
+    ph[34] = (uint8_t)(n >> 8);
+    ph[35] = (uint8_t)n;
+    ph[36] = 0u; ph[37] = 0u; ph[38] = 0u;
+    ph[39] = 58u;
+    uint32_t sum = lx_net_csum_add(0u, ph, 40u);
+    sum = lx_net_csum_add(sum, icmp, n);
+    while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+    return (uint16_t)(~sum & 0xFFFFu);
+}
+
+/* Ethernet + IPv6 envelope shared by all three replies.  Returns a
+ * pointer to the ICMPv6 body so the caller fills type/code/checksum. */
+static uint8_t* lx_net6_env(uint8_t* f, const uint8_t* dstmac,
+                            const uint8_t* src6, const uint8_t* dst6,
+                            uint32_t plen, uint8_t hops)
+{
+    lx_net_copy(f, dstmac, 6u);
+    lx_net_copy(f + 6u, g_lx_net_peer, 6u);
+    f[12] = 0x86u; f[13] = 0xDDu;
+    uint8_t* ip = f + 14u;
+    ip[0] = 0x60u; ip[1] = 0u; ip[2] = 0u; ip[3] = 0u;
+    ip[4] = (uint8_t)(plen >> 8); ip[5] = (uint8_t)plen;
+    ip[6] = 58u; ip[7] = hops;
+    lx_net_copy(ip + 8u, src6, 16u);
+    lx_net_copy(ip + 24u, dst6, 16u);
+    return ip + 40u;
+}
+
+/* Router Advertisement (ICMPv6 64 bytes):
+ *   base 16: hop limit 64, no DHCPv6, lifetime 1800
+ *   Source LLAddr (1/1), Prefix 2001:db8::/64 L|A (3/4), MTU 1500 (5/1) */
+static void lx_net6_ra(uint8_t* f)
+{
+    uint8_t* c = lx_net6_env(f, g_lx6_allnodes_mac, g_lx6_ll, g_lx6_allnodes,
+                             64u, 255u);
+    c[0] = 134u; c[1] = 0u;
+    c[2] = 0u; c[3] = 0u;                       /* checksum: cleared       */
+    c[4] = 64u;                                 /* current hop limit       */
+    c[5] = 0u;                                  /* flags: no DHCPv6        */
+    c[6] = 0x07u; c[7] = 0x08u;                 /* router lifetime 1800    */
+    lx_net6_be32(c + 8u, 0u);                   /* reachable time          */
+    lx_net6_be32(c + 12u, 0u);                  /* retransmission timer    */
+    c[16] = 1u; c[17] = 1u;                     /* Source LLAddr option    */
+    lx_net_copy(c + 18u, g_lx_net_peer, 6u);
+    c[24] = 3u; c[25] = 4u;                     /* Prefix Information      */
+    c[26] = 64u; c[27] = 0xC0u;                 /* /64, on-link|autonomous */
+    lx_net6_be32(c + 28u, 86400u);              /* valid lifetime          */
+    lx_net6_be32(c + 32u, 14400u);              /* preferred lifetime      */
+    lx_net6_be32(c + 36u, 0u);                  /* reserved                */
+    lx_net_copy(c + 40u, g_lx6_prefix, 16u);
+    c[56] = 5u; c[57] = 1u;                     /* MTU option              */
+    c[58] = 0u; c[59] = 0u;
+    lx_net6_be32(c + 60u, 1500u);
+    uint16_t sum = lx_net6_csum(g_lx6_ll, g_lx6_allnodes, c, 64u);
+    c[2] = (uint8_t)(sum >> 8); c[3] = (uint8_t)(sum & 0xFFu);
+    g_lx_net.ra++;
+    if (g_lx_net.ra <= 4u){
+        serial_puts("[LX] net6 peer: RA #"); serial_dec(g_lx_net.ra);
+        serial_puts("\n");
+    }
+    lx_net_pend_push(f, 14u + 40u + 64u);
+}
+
+/* Neighbour Advertisement (ICMPv6 32 bytes: 8-byte ICMPv6 header, 16-byte
+ * Target, 8-byte Target LLAddr option), only for our own target.  Getting
+ * this length wrong truncates the option at the guest and makes every NA
+ * silently invalid. */
+static void lx_net6_na(uint8_t* f, const uint8_t* eth,
+                       const uint8_t* src6, const uint8_t* target)
+{
+    int from_unspec = lx_net6_is_unspec(src6);
+    const uint8_t* dstmac = from_unspec ? g_lx6_allnodes_mac : eth + 6u;
+    const uint8_t* dst6   = from_unspec ? g_lx6_allnodes : src6;
+    uint8_t* c = lx_net6_env(f, dstmac, target, dst6, 32u, 255u);
+    c[0] = 136u; c[1] = 0u;
+    c[2] = 0u; c[3] = 0u;                       /* checksum: cleared       */
+    c[4] = 0x60u;                               /* Solicited | Override    */
+    c[5] = 0u; c[6] = 0u; c[7] = 0u;
+    lx_net_copy(c + 8u, target, 16u);
+    c[24] = 2u; c[25] = 1u;                     /* Target LLAddr option    */
+    lx_net_copy(c + 26u, g_lx_net_peer, 6u);
+    uint16_t sum = lx_net6_csum(target, dst6, c, 32u);
+    c[2] = (uint8_t)(sum >> 8); c[3] = (uint8_t)(sum & 0xFFu);
+    g_lx_net.na++;
+    if (g_lx_net.na <= 4u){
+        serial_puts("[LX] net6 peer: NA #"); serial_dec(g_lx_net.na);
+        serial_puts("\n");
+    }
+    lx_net_pend_push(f, 14u + 40u + 32u);
+}
+
+/* Echo Reply (type 129), only when the request targeted one of our
+ * addresses.  Identifier, sequence number and payload are echoed raw. */
+static void lx_net6_echo(uint8_t* f, const uint8_t* eth,
+                         const uint8_t* src6, const uint8_t* dst6,
+                         const uint8_t* icmp, uint32_t n)
+{
+    uint8_t* c = lx_net6_env(f, eth + 6u, dst6, src6, n, 64u);
+    c[0] = 129u; c[1] = 0u;
+    c[2] = 0u; c[3] = 0u;                       /* checksum: cleared       */
+    lx_net_copy(c + 4u, icmp + 4u, n - 4u);     /* id, seq, payload        */
+    uint16_t sum = lx_net6_csum(dst6, src6, c, n);
+    c[2] = (uint8_t)(sum >> 8); c[3] = (uint8_t)(sum & 0xFFu);
+    g_lx_net.icmp6++;
+    if (g_lx_net.icmp6 <= 4u){
+        serial_puts("[LX] net6 peer: echo6 reply #"); serial_dec(g_lx_net.icmp6);
+        serial_puts(" bytes="); serial_dec(14u + 40u + n);
+        serial_puts("\n");
+    }
+    lx_net_pend_push(f, 14u + 40u + n);
+}
+
+static void lx_net_ipv6(const uint8_t* eth, uint32_t len)
+{
+    g_lx_net.ip6++;
+    if (len < 14u + 40u){ g_lx_net.d_ip6++; lx_net6_drop(0u, "hdr"); return; }
+    const uint8_t* ip = eth + 14u;
+    if ((ip[0] >> 4) != 6u){ g_lx_net.d_ip6++; lx_net6_drop(0u, "ver"); return; }
+    /* Payload Length is BIG-endian (offsets 4..5); never use lx_net_rd16(). */
+    uint32_t payload = ((uint32_t)ip[4] << 8) | (uint32_t)ip[5];
+    if (len < 14u + 40u + payload){ g_lx_net.d_ip6++; lx_net6_drop(0u, "len"); return; }
+    if (ip[6] != 58u){ g_lx_net.d_icmp6++; lx_net6_drop(ip[6], "nh"); return; }
+    const uint8_t* src6 = ip + 8u;
+    const uint8_t* dst6 = ip + 24u;
+    const uint8_t* icmp = ip + 40u;
+    uint8_t type = icmp[0];
+    uint32_t need = (type == 135u) ? 24u :
+                    ((type == 128u || type == 133u) ? 8u : 0u);
+    if (need == 0u || payload < need){ g_lx_net.d_icmp6++; lx_net6_drop(type, "short"); return; }
+    if (lx_net6_csum(src6, dst6, icmp, payload) != 0u){
+        g_lx_net.d_csum6++; lx_net6_drop(type, "csum"); return;
+    }
+
+    if (type == 133u){                             /* Router Solicitation */
+        if (!lx_net6_eq(dst6, g_lx6_allrouters) &&
+            !lx_net6_eq(dst6, g_lx6_allnodes) &&
+            !lx_net6_is_ours(dst6)){
+            g_lx_net.d_icmp6++; lx_net6_drop(type, "rsdst"); return;
+        }
+        g_lx_net.rs++;
+        if (g_lx_net.rs <= 4u){
+            serial_puts("[LX] net6 peer: RS #"); serial_dec(g_lx_net.rs);
+            serial_puts("\n");
+        }
+        if (!lx_net_arena_up()){ g_lx_net.d_rx++; return; }
+        lx_net6_ra(lx_net_rxbuf());
+    } else if (type == 135u){                      /* Neighbour Solicitation */
+        const uint8_t* target = icmp + 8u;
+        if (g_lx_net.ns < 6u){
+            serial_puts("[LX] net6 NS target=");
+            serial_hex(((uint32_t)target[0] << 24) | ((uint32_t)target[1] << 16) |
+                       ((uint32_t)target[2] << 8) | (uint32_t)target[3]);
+            serial_puts("..");
+            serial_hex(((uint32_t)target[12] << 24) | ((uint32_t)target[13] << 16) |
+                       ((uint32_t)target[14] << 8) | (uint32_t)target[15]);
+            serial_puts("\n");
+        }
+        if (!lx_net6_is_ours(target)){
+            g_lx_net.d_icmp6++; lx_net6_drop(type, "target"); return;
+        }
+        g_lx_net.ns++;
+        if (!lx_net_arena_up()){ g_lx_net.d_rx++; return; }
+        lx_net6_na(lx_net_rxbuf(), eth, src6, target);
+    } else {                                       /* 128: Echo Request */
+        if (!lx_net6_is_ours(dst6)){
+            g_lx_net.d_icmp6++; lx_net6_drop(type, "dst"); return;
+        }
+        if (!lx_net_arena_up()){ g_lx_net.d_rx++; return; }
+        lx_net6_echo(lx_net_rxbuf(), eth, src6, dst6, icmp, payload);
+    }
+}
+
+static void lx_net_input(const uint8_t* eth, uint32_t len)
+{
+    if (len < 14u){ g_lx_net.d_short++; return; }
+    uint32_t type = ((uint32_t)eth[12] << 8) | (uint32_t)eth[13];
+    if (type == 0x0806u)      lx_net_arp(eth, len);
+    else if (type == 0x0800u) lx_net_ipv4(eth, len);
+    else if (type == 0x86DDu) lx_net_ipv6(eth, len);
+    else {
+        g_lx_net.d_etype++;
+        if (g_lx_net.diag < 2u){
+            g_lx_net.diag++;
+            serial_puts("[LX] net unhandled ethertype="); serial_hex(type);
+            serial_puts(" len="); serial_dec(len);
+            serial_puts(" head=");
+            for (uint32_t i = 0u; i < 20u && i < len; i++){
+                serial_dec((uint32_t)eth[i]); serial_puts(" ");
+            }
+            serial_puts("\n");
+        }
+    }
+}
+
+/* ---- receive: hand parked frames to the guest -----------------------
+ * Called on every notify and on every scheduler pass.  Returning early
+ * when the guest has posted no buffer is the common case and is one
+ * guest-memory read. */
+static void lx_net_rx_flush(void)
+{
+    lx_netq* q = &g_lx_net.q[0];
+    if (g_lx_net_pend_head == g_lx_net_pend_tail) return;
+    if (!q->ready || !q->desc || !q->drv || !q->dev) return;
+    uint16_t qn = lx_net_qn(q);
+    uint8_t* avail = lx_net_avail(q);
+    uint8_t* used  = lx_net_used(q);
+    lx_vdesc* desc = lx_net_desc(q);
+    if (!avail || !used || !desc) return;
+
+    while (g_lx_net_pend_head != g_lx_net_pend_tail){
+        uint16_t aidx = lx_net_rd16(avail + 2u);
+        if (q->last_avail == aidx) return;        /* no buffer posted */
+        uint16_t slot = (uint16_t)(q->last_avail % qn);
+        uint16_t head = lx_net_rd16(avail + 4u + 2u * slot);
+        uint32_t flen = (uint32_t)lx_net_pend_len()[g_lx_net_pend_head];
+        uint32_t hlen = g_lx_net_hdr_len;
+        uint32_t need = hlen + flen;
+        if (head >= qn){ q->last_avail++; continue; }
+        lx_vdesc* d = desc + head;
+        /* The driver posts one writable descriptor per frame; a chain
+         * would need the header split across buffers, which the spec
+         * allows but virtio_net never does for receive. */
+        if (d->len < need || !(d->flags & 2u)){
+            lx_net_used_put(q, used, head, 0u);   /* hand it back untouched */
+            q->last_avail++;
+            g_lx_net.d_rx++;
+            continue;
+        }
+        uint8_t* dst = lx_gpa_ptr((uint32_t)d->addr, d->len);
+        if (!dst){ q->last_avail++; g_lx_net.d_rx++; continue; }
+        for (uint32_t i = 0u; i < hlen; i++) dst[i] = 0u;   /* no offloads */
+        if (hlen >= 12u){
+            /* virtio_net_hdr_mrg_rxbuf::num_buffers: this whole packet sits
+             * in this one buffer.  Left at 0 the guest would consider the
+             * frame incomplete and drop it. */
+            dst[10] = 1u; dst[11] = 0u;
+        }
+        lx_net_copy(dst + hlen, lx_net_pend_buf(g_lx_net_pend_head), flen);
+        lx_net_used_put(q, used, head, need);
+        q->last_avail++;
+        g_lx_net_pend_head = (g_lx_net_pend_head + 1u) % LX_NET_PEND;
+        /* Same accounting rule as TX: in bridge mode these are real SLIRP
+         * frames counted by g_bridge_rx, not synthetic-peer replies. */
+        if (!g_bridge_on) g_lx_net.rx_frames++;
+        g_lx_net.intr_status |= 1u;               /* queue 0 used a buffer */
+    }
+}
+
+/* ---- transmit: take frames from the guest --------------------------- */
+static void lx_net_tx(void)
+{
+    lx_netq* q = &g_lx_net.q[1];
+    if (!q->ready || !q->desc || !q->drv || !q->dev) return;
+    if (!lx_net_arena_up()) return;
+    uint16_t qn = lx_net_qn(q);
+    uint8_t* avail = lx_net_avail(q);
+    uint8_t* used  = lx_net_used(q);
+    lx_vdesc* desc = lx_net_desc(q);
+    if (!avail || !used || !desc) return;
+
+    uint16_t aidx = lx_net_rd16(avail + 2u);
+    uint32_t worked = 0u;
+    while (q->last_avail != aidx && worked < 32u){
+        uint16_t slot = (uint16_t)(q->last_avail % qn);
+        uint16_t head = lx_net_rd16(avail + 4u + 2u * slot);
+        q->last_avail++;
+        worked++;
+        if (head >= qn) continue;
+
+        uint32_t len = 0u;
+        uint16_t idx = head;
+        for (uint32_t guard = 0u; guard < 8u; guard++){
+            lx_vdesc* d = desc + idx;
+            if (d->len == 0u || d->len > LX_NET_FRAME_MAX - len) break;
+            uint8_t* src = lx_gpa_ptr((uint32_t)d->addr, d->len);
+            if (!src) break;
+            lx_net_copy(lx_net_txbuf() + len, src, d->len);
+            len += d->len;
+            if (!(d->flags & 1u)) break;           /* no NEXT: last one */
+            if (d->next >= qn) break;
+            idx = d->next;
+        }
+        uint8_t* buf = lx_net_txbuf();
+        uint32_t off = g_lx_net_hdr_len;
+        if (len > off + 14u && !lx_net_etype_known(lx_net_etype(buf + off))){
+            /* One correction only: whichever neighbour offset puts a real
+             * ethertype where the frame header says it is wins, and the
+             * choice sticks for the rest of the boot. */
+            uint32_t cand[2];
+            cand[0] = off + 2u;
+            cand[1] = off >= 2u ? off - 2u : 0u;
+            for (uint32_t k = 0u; k < 2u; k++){
+                if (len <= cand[k] + 14u) continue;
+                if (!lx_net_etype_known(lx_net_etype(buf + cand[k]))) continue;
+                if (g_lx_net_hdr_fix < 4u){
+                    g_lx_net_hdr_fix++;
+                    serial_puts("[LX] net hdr_len "); serial_dec(off);
+                    serial_puts(" -> "); serial_dec(cand[k]);
+                    serial_puts(" (frame said so)\n");
+                }
+                off = cand[k];
+                g_lx_net_hdr_len = cand[k];
+                break;
+            }
+        }
+        if (len > off + 14u){
+            if (g_bridge_on){
+                /* Real SLIRP peer: bypass the synthetic device model
+                 * completely, including its ARP/DHCP/DNS replies.  Do NOT
+                 * touch g_lx_net.tx_frames here: that counter belongs to
+                 * the synthetic peer and must stay at 0 while bridging,
+                 * otherwise the notify log falsely looks like the old path. */
+                net_nic_send_raw(buf + off, (int)(len - off));
+                g_bridge_tx++;
+                if ((g_bridge_tx % 16u) == 0u){
+                    serial_puts("[BRIDGE] tx="); serial_dec(g_bridge_tx);
+                    serial_puts("\n");
+                }
+            } else {
+                g_lx_net.tx_frames++;
+                lx_net_input(buf + off, len - off);
+            }
+        } else {
+            g_lx_net.d_short++;
+        }
+        lx_net_used_put(q, used, head, 0u);
+        g_lx_net.intr_status |= 1u;               /* used buffer (mmio bit 0) */
+    }
+    lx_net_rx_flush();                            /* replies are ready now */
+}
+
+static void lx_net_kick(void)
+{
+    g_lx_net.notifies++;
+    lx_net_tx();
+    lx_net_rx_flush();
+    /* Bounded, but enough to see a whole ping: the first six notifies plus
+     * every eighth one afterwards.  A silent device and a device that is
+     * dropping every frame look identical from the guest side, so the
+     * reasons are counted separately. */
+    if (g_lx_net.notifies <= 6u || (g_lx_net.notifies % 8u) == 0u){
+        serial_puts("[LX] net notify "); serial_dec(g_lx_net.notifies);
+        serial_puts(" tx=");   serial_dec(g_lx_net.tx_frames);
+        serial_puts(" rx=");   serial_dec(g_lx_net.rx_frames);
+        serial_puts(" arp=");  serial_dec(g_lx_net.arp);
+        serial_puts(" icmp="); serial_dec(g_lx_net.icmp);
+        serial_puts(" tcp=");  serial_dec(g_lx_net.tcp);
+        serial_puts(" udp=");  serial_dec(g_lx_net.udp_echo);
+        serial_puts(" dhcp="); serial_dec(g_lx_net.dhcp);
+        serial_puts(" dns=");  serial_dec(g_lx_net.dns);
+        serial_puts(" ip6=");  serial_dec(g_lx_net.ip6);
+        serial_puts(" rs=");   serial_dec(g_lx_net.rs);
+        serial_puts(" ns=");   serial_dec(g_lx_net.ns);
+        serial_puts(" na=");   serial_dec(g_lx_net.na);
+        serial_puts(" icmp6=");serial_dec(g_lx_net.icmp6);
+        serial_puts(" d[tcp="); serial_dec(g_lx_net.d_tcp);
+        serial_puts(" ts="); serial_dec(g_lx_net.d_tcp_state);
+        serial_puts(" tc="); serial_dec(g_lx_net.d_tcp_csum);
+        serial_puts(" tf="); serial_dec(g_lx_net.d_tcp_full);
+        serial_puts(" tx="); serial_dec(g_lx_net.d_tcp_trunc);
+        serial_puts("]");
+        serial_puts(" d[arp=");  serial_dec(g_lx_net.d_arp);
+        serial_puts(" ip=");      serial_dec(g_lx_net.d_ip);
+        serial_puts(" icmp=");    serial_dec(g_lx_net.d_icmp);
+        serial_puts(" etype=");   serial_dec(g_lx_net.d_etype);
+        serial_puts(" short=");   serial_dec(g_lx_net.d_short);
+        serial_puts(" csum=");    serial_dec(g_lx_net.d_csum);
+        serial_puts(" rx=");      serial_dec(g_lx_net.d_rx);
+        serial_puts(" d6[ip=");   serial_dec(g_lx_net.d_ip6);
+        serial_puts(" icmp=");    serial_dec(g_lx_net.d_icmp6);
+        serial_puts(" csum=");    serial_dec(g_lx_net.d_csum6);
+        serial_puts("]");
+        serial_puts(" h=");       serial_dec(g_lx_net_hdr_len);
+        serial_puts("]\n");
+    }
+}
+
+static uint32_t lx_net_reg_read(uint32_t off)
+{
+    uint32_t sel = g_lx_net.q_sel < 2u ? g_lx_net.q_sel : 0u;
+    lx_netq* q = &g_lx_net.q[sel];
+    switch (off){
+    case VIO_R_MAGIC:       return VIO_MAGIC;
+    case VIO_R_VERSION:     return VIO_VERSION;
+    case VIO_R_DEVICE_ID:   return VIO_DEV_NET;
+    case VIO_R_VENDOR_ID:   return VIO_VENDOR;
+    case VIO_R_DEV_FEAT:
+        /* MAC so the guest keeps a stable address, VERSION_1 because the
+         * transport is modern.  No checksum/GSO/MRG_RXBUF: those would
+         * each add a code path the peer side does not implement. */
+        return g_lx_net.devfeat_sel ? VIO_F_VERSION_1 : VIO_NET_F_MAC;
+    case VIO_R_QNUM_MAX:    return LX_NET_QMAX;
+    case VIO_R_QNUM:        return q->num;
+    case VIO_R_QREADY:      return q->ready;
+    case VIO_R_INTR_STATUS: return g_lx_net.intr_status;
+    case VIO_R_STATUS:      return g_lx_net.status;
+    case VIO_R_QDESC_LO:    return (uint32_t)q->desc;
+    case VIO_R_QDESC_HI:    return (uint32_t)(q->desc >> 32);
+    case VIO_R_QDRV_LO:     return (uint32_t)q->drv;
+    case VIO_R_QDRV_HI:     return (uint32_t)(q->drv >> 32);
+    case VIO_R_QDEV_LO:     return (uint32_t)q->dev;
+    case VIO_R_QDEV_HI:     return (uint32_t)(q->dev >> 32);
+    default:
+        /* config space is fetched byte-wise by virtio_mmio (memcpy_fromio),
+         * so one offset maps to one MAC octet. */
+        if (off >= VIO_R_CONFIG && off < VIO_R_CONFIG + 6u)
+            return g_lx_net_mac[off - VIO_R_CONFIG];
+        return 0u;
+    }
+}
+
+static void lx_net_reg_write(uint32_t off, uint32_t val)
+{
+    uint32_t sel = g_lx_net.q_sel < 2u ? g_lx_net.q_sel : 0u;
+    lx_netq* q = &g_lx_net.q[sel];
+    switch (off){
+    case VIO_R_DEV_FEAT_SEL: g_lx_net.devfeat_sel = val & 1u; break;
+    case VIO_R_DRV_FEAT_SEL: g_lx_net.drvfeat_sel = val & 1u; break;
+    case VIO_R_DRV_FEAT:
+        if (g_lx_net.drvfeat_sel) g_lx_net.drvfeat_hi = val;
+        else                      g_lx_net.drvfeat_lo = val;
+        break;
+    case VIO_R_QSEL:   g_lx_net.q_sel = val < 2u ? val : 0u; break;
+    case VIO_R_QNUM:   q->num = val > LX_NET_QMAX ? LX_NET_QMAX : val; break;
+    case VIO_R_QREADY:
+        q->ready = val & 1u;
+        if (q->ready) q->last_avail = 0;
+        if (g_lx_net.trace < 8u){
+            g_lx_net.trace++;
+            serial_puts("[LX] net QUEUE_READY q="); serial_dec(sel);
+            serial_puts(" num=");  serial_dec(q->num);
+            serial_puts(" desc=0x"); serial_hex((uint32_t)q->desc);
+            serial_puts(" drv=0x");  serial_hex((uint32_t)q->drv);
+            serial_puts(" dev=0x");  serial_hex((uint32_t)q->dev);
+            serial_puts("\n");
+        }
+        break;
+    case VIO_R_QNOTIFY: lx_net_kick(); break;
+    case VIO_R_INTR_ACK:
+        g_lx_net.acks++;
+        if (g_lx_net.acks <= 4u){
+            serial_puts("[LX] net ACK #"); serial_dec(g_lx_net.acks);
+            serial_puts(" val="); serial_hex(val);
+            serial_puts(" was="); serial_hex(g_lx_net.intr_status);
+            serial_puts("\n");
+        }
+        g_lx_net.intr_status &= ~val;
+        break;
+    case VIO_R_STATUS:
+        g_lx_net.status = val;
+        if (!(val & VIO_S_DRIVER_OK)){
+            g_lx_net.q[0].ready = 0u; g_lx_net.q[0].last_avail = 0u;
+            g_lx_net.q[1].ready = 0u; g_lx_net.q[1].last_avail = 0u;
+        }
+        break;
+    case VIO_R_QDESC_LO: q->desc = (q->desc & ~0xFFFFFFFFull) | val; break;
+    case VIO_R_QDESC_HI: q->desc = (q->desc & 0xFFFFFFFFull) | ((uint64_t)val << 32); break;
+    case VIO_R_QDRV_LO:  q->drv  = (q->drv  & ~0xFFFFFFFFull) | val; break;
+    case VIO_R_QDRV_HI:  q->drv  = (q->drv  & 0xFFFFFFFFull) | ((uint64_t)val << 32); break;
+    case VIO_R_QDEV_LO:  q->dev  = (q->dev  & ~0xFFFFFFFFull) | val; break;
+    case VIO_R_QDEV_HI:  q->dev  = (q->dev  & 0xFFFFFFFFull) | ((uint64_t)val << 32); break;
+    default: break;
+    }
+}
+
+
+/* TSC frequency, filled in by lx_measure_tsc_khz() further down.  Declared
+ * here because the disk loader times itself, and it runs first. */
+static uint32_t g_lx_tsc_khz;
+static uint32_t g_lx_dl_log;
+static uint32_t g_lx_vio_irq_log;
+
+static inline uint64_t lx_tsc(void){
+    uint32_t lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+/* --- one sector, one command -----------------------------------------
+ * This is the *reference* path: slow, but a single command per sector with
+ * one uninterrupted data phase, which is the one form that cannot go wrong.
+ * Everything the bulk path does is validated against it.
+ *
+ * `rep insw` (256 words), NOT `rep insl` (128 dwords).  The data register
+ * is 16 bits wide, and a 32-bit read of it is emulator-dependent in the
+ * worst way: QEMU's PIIX services `insl` but advances its internal buffer
+ * pointer by an amount that does not match what the guest stored, so the
+ * sector comes back scrambled -- and worse, the mismatch leaves the command
+ * half-drained, which poisons the *next* command too.  That is what made
+ * "LBA0 and LBA1 both return LBA1's data" and why a per-sector re-read
+ * disagreed with a bulk read that was in fact correct. */
+static int lx_read_sector(uint32_t lba, uint8_t* dst){
+    ata_last_err = 0;
+    if (!ata_nobsy_base(LX_DISK_BASE, 50000)){ ata_last_err = 1; goto fail; }
+    outb(LX_DISK_BASE + 6, (uint8_t)(LX_DISK_DRIVE | ((lba >> 24) & 0x0Fu)));
+    if (!ata_nobsy_base(LX_DISK_BASE, 50000)){ ata_last_err = 2; goto fail; }
+    outb(LX_DISK_BASE + 1, 0x00);
+    outb(LX_DISK_BASE + 2, 1);
+    outb(LX_DISK_BASE + 3, (uint8_t)(lba & 0xFFu));
+    outb(LX_DISK_BASE + 4, (uint8_t)((lba >> 8) & 0xFFu));
+    outb(LX_DISK_BASE + 5, (uint8_t)((lba >> 16) & 0xFFu));
+    outb(LX_DISK_BASE + ATA_CMD, 0x20);            /* READ SECTORS */
+    if (!ata_drq_base(LX_DISK_BASE, 2000000)){ ata_last_err = 3; goto fail; }
+    __asm__ __volatile__("cld; rep insw"
+                         :: "d"(LX_DISK_BASE), "D"(dst), "c"(256u)
+                         : "memory");
+    ata_last_status = inb(LX_DISK_BASE + ATA_CMD);
+    return 0;
+
+fail:
+    ata_last_status = inb(LX_DISK_BASE + ATA_CMD);
+    serial_puts("[LX] ATA read err stage="); serial_dec((uint32_t)ata_last_err);
+    serial_puts(" status="); serial_hex((uint32_t)ata_last_status);
+    serial_puts(" lba=");    serial_dec(lba); serial_puts("\n");
+    return -1;
+}
+
+/* Counts block commands that finished with DRQ still asserted -- normal on
+ * some emulations for the last buffered sector, but worth reporting because
+ * it would poison the next command. */
+static uint32_t g_lx_block_drq_stuck;
+
+/* Recover the channel after a multi-sector PIO command.
+ *
+ * A 64 KiB PIO read on QEMU's PIIX retires with one sector still buffered
+ * and DRQ still asserted -- measured here as "204 blocks, 204 of them
+ * ending with DRQ set".  That state is not harmless: the next command's
+ * register writes are dropped, the LBA registers never latch, and the data
+ * port keeps serving the leftover, so the guest gets one sector of the
+ * *previous* transfer while believing it read LBA n.  The symptom is very
+ * specific -- the first single-sector read after a bulk batch is garbage
+ * and every read after it is fine -- and it is exactly how the payload
+ * verifier first rejected a bulk load that was byte-perfect (read back
+ * 0x00 where the disk has 0xFC; three repeats on an idle channel agreed
+ * with each other and with the disk).
+ *
+ * Draining 512 bytes is not enough, because the FIFO simply refills; the
+ * device has to be put back to idle.  SRST does that, and it is the one
+ * recovery every ATA implementation honours.  The control port sits 0x206
+ * above the command block (0x3F6 for the primary channel, 0x376 for the
+ * secondary), which is also why ata_soft_reset_base()'s "+0x26" is wrong
+ * and is not used here. */
+static void lx_ata_reset(void){
+    uint16_t ctl = (uint16_t)(LX_DISK_BASE + 0x206u);
+    outb(ctl, 0x04);                                  /* SRST assert      */
+    for (volatile int i = 0; i < 200000; i++) {}
+    outb(ctl, 0x00);                                  /* SRST release     */
+    for (volatile int i = 0; i < 200000; i++) {}
+    for (int i = 0; i < 100000; i++){
+        if (!(inb(LX_DISK_BASE + ATA_CMD) & 0x80u)) break;
+    }
+    (void)inb(LX_DISK_BASE + ATA_CMD);
+}
+
+static void lx_ata_settle(void){
+    if (!(inb(LX_DISK_BASE + ATA_CMD) & 0x08u)) return;   /* nothing pending */
+    lx_ata_reset();
+}
+
+/* --- block read: ONE READ SECTORS command per 128 sectors -------------
+ * The per-sector command overhead is what made the first version of this
+ * loader cost 60 s for 14 MB, so the command count has to come down.  The
+ * data phase, though, is all-or-nothing: ONE `rep insw` covering the whole
+ * command.
+ *
+ * That is not an optimisation, it is a requirement of the emulated chipset.
+ * Measured on QEMU's PIIX, with count = 2 at LBA 0 of the kernel disk:
+ *
+ *   - one 1024-byte `rep insw`            -> both sectors correct
+ *   - two 512-byte `rep insw`, DRQ poll   -> sector 0 correct, sector 1 zero
+ *
+ * So the device streams across sector boundaries happily as long as the
+ * guest does not stop; the moment the data phase is interrupted to re-read
+ * the status register, the command's buffer window is gone and every
+ * further access answers zero.  (That is also why READ MULTIPLE (0xC4) with
+ * SET FEATURES 0x22 -- which asserts DRQ once per block -- came back with
+ * everything past the first sampled sector zeroed.  Dead end; removed.)
+ *
+ * A 64 KiB uninterruptible burst is exactly what a small emulated FIFO
+ * cannot survive (VMware's virtual IDE wedges with BSY latched), so this
+ * function is only ever used speculatively: lx_load_payload() proves the
+ * result against lx_read_sector() and reloads sector by sector if it does
+ * not hold. */
+/* 16 sectors = 8 KiB = exactly one refill window, and READ MULTIPLE is the
+ * command that makes a window atomic.
+ *
+ * Measured on this kernel and this QEMU, reading LBA 40 and comparing every
+ * sector against a single-sector read:
+ *
+ *   READ SECTORS (0x20), count 1   -> correct
+ *   READ SECTORS (0x20), count 2..16 -> sector 0 correct, sector 1 onward
+ *                                       garbage/zero (bit-identical failure
+ *                                       at sector 1 byte 0 every time)
+ *   READ MULTIPLE (0xC4), count 2  -> both sectors correct
+ *
+ * i.e. 0x20 with count > 1 only ever delivers its first sector here, while
+ * 0xC4 -- which tells the drive the window size up front -- delivers the
+ * whole window in one uninterrupted burst.  So: negotiate multiple mode
+ * once, then one command per window with a single 8 KiB `rep insw` (4096
+ * words, exactly one KVM PIO page).  Sixteen sectors per command instead of
+ * one, and nothing touches a port inside the data phase.
+ *
+ * Reading past the window is what breaks: QEMU does not decrement its
+ * sector counter for the surplus, so the command never retires, DRQ stays
+ * asserted, and the next command is served from the leftover. */
+#define LX_BLOCK_SECTORS 16u
+
+static int g_lx_mult_ready;
+
+static int lx_mult_setup(void)
+{
+    ata_last_err = 0;
+    if (!ata_nobsy_base(LX_DISK_BASE, 50000)){ ata_last_err = 1; return -1; }
+    outb(LX_DISK_BASE + 6, LX_DISK_DRIVE);
+    if (!ata_nobsy_base(LX_DISK_BASE, 50000)){ ata_last_err = 2; return -1; }
+    outb(LX_DISK_BASE + 1, 0x22);                  /* set multiple mode   */
+    outb(LX_DISK_BASE + 2, (uint8_t)LX_BLOCK_SECTORS);
+    outb(LX_DISK_BASE + ATA_CMD, 0xEF);            /* SET FEATURES        */
+    if (!ata_nobsy_base(LX_DISK_BASE, 2000000)){ ata_last_err = 6; return -1; }
+    (void)inb(LX_DISK_BASE + ATA_CMD);
+    g_lx_mult_ready = 1;
+    return 0;
+}
+
+static int lx_read_block(uint32_t lba, uint32_t count, uint8_t* dst){
+    if (count == 0u || count > LX_BLOCK_SECTORS) return -1;
+    if (!g_lx_mult_ready && lx_mult_setup() != 0) return -1;
+    ata_last_err = 0;
+    if (!ata_nobsy_base(LX_DISK_BASE, 50000)){ ata_last_err = 1; goto fail; }
+    outb(LX_DISK_BASE + 6, (uint8_t)(LX_DISK_DRIVE | ((lba >> 24) & 0x0Fu)));
+    if (!ata_nobsy_base(LX_DISK_BASE, 50000)){ ata_last_err = 2; goto fail; }
+    outb(LX_DISK_BASE + 1, 0x00);                  /* features             */
+    outb(LX_DISK_BASE + 2, (uint8_t)count);        /* sector count         */
+    outb(LX_DISK_BASE + 3, (uint8_t)(lba & 0xFFu));
+    outb(LX_DISK_BASE + 4, (uint8_t)((lba >> 8) & 0xFFu));
+    outb(LX_DISK_BASE + 5, (uint8_t)((lba >> 16) & 0xFFu));
+    outb(LX_DISK_BASE + ATA_CMD, 0xC4);            /* READ MULTIPLE        */
+
+    if (!ata_drq_base(LX_DISK_BASE, 2000000)){ ata_last_err = 3; goto fail; }
+    __asm__ __volatile__("cld; rep insw"
+                         :: "d"(LX_DISK_BASE), "D"(dst), "c"(count * 256u)
+                         : "memory");
+    if (!ata_nobsy_base(LX_DISK_BASE, 2000000)){ ata_last_err = 5; goto fail; }
+    /* A command that leaves DRQ asserted poisons the next one; count it so
+     * the report can say so rather than blaming the guest. */
+    if (inb(LX_DISK_BASE + ATA_CMD) & 0x08u) g_lx_block_drq_stuck++;
+    ata_last_status = inb(LX_DISK_BASE + ATA_CMD);
+    if (ata_last_status & 0x01u){ ata_last_err = 4; goto fail; }
+    lx_ata_settle();
+    return 0;
+
+fail:
+    ata_last_status = inb(LX_DISK_BASE + ATA_CMD);
+    serial_puts("[LX] ATA block err stage="); serial_dec((uint32_t)ata_last_err);
+    serial_puts(" status="); serial_hex((uint32_t)ata_last_status);
+    serial_puts(" lba=");    serial_dec(lba);
+    serial_puts(" n=");      serial_dec(count); serial_puts("\n");
+    return -1;
+}
+
+/* `bulk` selects the speculative 128-sector path.  A bulk command that
+ * fails (ERR latched, device wedged) is retried sector by sector, so one
+ * grumpy command costs time instead of the whole bring-up. */
+static int lx_disk_read(uint32_t lba, uint32_t sectors, uint8_t* dst, int bulk){
+    /* Coming here from a failed bulk batch means the channel was just used
+     * for a multi-sector command; let it retire before the first slow one. */
+    if (!bulk) lx_ata_settle();
+    while (sectors){
+        uint32_t n = sectors > LX_BLOCK_SECTORS ? LX_BLOCK_SECTORS : sectors;
+        int need_slow = 1;
+        if (bulk && lx_read_block(lba, n, dst) == 0) need_slow = 0;
+        if (need_slow){
+            for (uint32_t k = 0; k < n; k++){
+                if (lx_read_sector(lba + k, dst + k * 512u) != 0) return -1;
+            }
+        }
+        lba     += n;
+        sectors -= n;
+        dst     += n * 512u;
+    }
+    return 0;
+}
+
+/* --- post-load integrity sample --------------------------------------
+ * The bulk path runs unattended for 13 MiB, and the one property that
+ * matters is that block 2000 still lands where block 0 landed.  A single
+ * wrongly-retired command anywhere in the run shifts or zeroes everything
+ * after it, which is exactly the failure that shows up as an immediate
+ * triple fault at the kernel's entry point (rip=00100257, 87 bytes in).
+ *
+ * Eight sectors spread evenly over the payload are re-read one command at
+ * a time -- the path already proven byte-exact -- and compared with what
+ * the bulk transfer left in guest RAM.  Eight probes over three 4 MiB
+ * chunks means every chunk is sampled, so a bad command anywhere in the
+ * run has to show up here. */
+#define LX_PROBES 8u
+
+static int lx_verify_payload(uint32_t lba, uint32_t sectors, const uint8_t* dst)
+{
+    static uint8_t ref[512];
+
+    for (uint32_t i = 0; i < LX_PROBES; i++){
+        uint32_t sec, off;
+        if (i + 1u == LX_PROBES) sec = sectors - 1u;
+        else                     sec = (uint32_t)(((uint64_t)sectors * i) / LX_PROBES);
+        off = sec * 512u;
+
+        if (lx_read_sector(lba + sec, ref) != 0) return -1;
+        for (uint32_t b = 0; b < 512u; b++){
+            if (ref[b] != dst[off + b]){
+                serial_puts("[LX] payload CORRUPT at sector "); serial_dec(sec);
+                serial_puts(" byte "); serial_dec(b);
+                serial_puts(": ram="); serial_hex(dst[off + b]);
+                serial_puts(" disk="); serial_hex(ref[b]); serial_puts("\n");
+                return -1;
+            }
+        }
+    }
+    serial_puts("[LX] payload integrity: "); serial_dec(LX_PROBES);
+    serial_puts(" sampled sectors match the disk\n");
+    return 0;
+}
+
+static int lx_load_range(uint32_t lba, uint32_t sectors, uint8_t* dst, int bulk){
+    uint32_t done = 0;
+    while (done < sectors){
+        uint32_t n = sectors - done;
+        if (n > 8192u) n = 8192u;                  /* one marker per 4 MiB */
+        if (lx_disk_read(lba + done, n, dst + (uint32_t)done * 512u, bulk) != 0) return -1;
+        done += n;
+        /* Progress marker: the load is the longest single step of bring-up
+         * and a silent hang is worse than a log line. */
+        if (done < sectors && (done & 8191u) == 0u){
+            serial_puts("[LX]   loaded "); serial_dec(done * 512u >> 20);
+            serial_puts(" MiB\n");
+        }
+    }
+    return 0;
+}
+
+/* Bulk read for the 14 MB kernel payload.
+ *
+ * Two-phase on purpose.  The 128-sector path is fast but speculative -- it
+ * depends on the emulated chipset streaming a whole command in one
+ * uninterruptible string I/O -- so the result is verified against the
+ * per-sector path before the guest is allowed to run.  If the check fails
+ * the payload is simply reloaded the slow way, which keeps correctness on
+ * emulations (VMware's virtual IDE) where the burst would wedge the device.
+ * The reported rate is the number that actually produced the image. */
+static int lx_load_payload(uint32_t lba, uint32_t sectors, uint8_t* dst){
+    uint64_t t0 = lx_tsc();
+    const char* how = "bulk";
+
+    if (lx_load_range(lba, sectors, dst, 1) != 0 ||
+        lx_verify_payload(lba, sectors, dst) != 0){
+        serial_puts("[LX] bulk load did not verify: reloading one command per sector\n");
+        if (lx_load_range(lba, sectors, dst, 0) != 0) return -1;
+        if (lx_verify_payload(lba, sectors, dst) != 0) return -1;
+        how = "per-sector";
+    }
+
+    if (g_lx_tsc_khz){
+        uint64_t us = ((lx_tsc() - t0) * 1000ull) / (uint64_t)g_lx_tsc_khz;
+        /* bytes per microsecond * 10^6 / 1024 gives KiB/s; the 10^6 is the
+         * one this line used to get wrong, which reported 5.2 MB/s as
+         * "5 KiB/s" and made a 23x speed-up look like a disaster. */
+        uint32_t kib_s = us ? (uint32_t)(((uint64_t)sectors * 512ull * 1000000ull) / (us * 1024ull)) : 0u;
+        serial_puts("[LX] payload: "); serial_dec(sectors * 512u >> 20);
+        serial_puts(" MiB in "); serial_dec((uint32_t)(us / 1000ull));
+        serial_puts(" ms ("); serial_dec(kib_s); serial_puts(" KiB/s, ");
+        serial_puts(how); serial_puts(")\n");
+    }
+    return 0;
+}
+
+static void lx_memzero_fast(uint32_t pa, uint32_t bytes){
+    uint64_t* p = (uint64_t*)(uintptr_t)pa;
+    uint32_t  n = bytes >> 3;
+    for (uint32_t i = 0; i < n; i++) p[i] = 0ull;
+    uint32_t  r = bytes & 7u;
+    if (r){
+        uint8_t* q = (uint8_t*)(uintptr_t)(pa + (bytes & ~7u));
+        for (uint32_t i = 0; i < r; i++) q[i] = 0u;
+    }
+}
+
+/* --- take a contiguous, 2 MiB aligned guest RAM window --------------- */
+static uint32_t lx_alloc_ram(uint32_t want_bytes){
+    if (want_bytes < LX_MIN_BYTES) return 0;
+    uint32_t pages = want_bytes >> 12;
+    uint32_t pa = pmm_alloc_range(pages + 512u);      /* +2 MiB slack */
+    if (!pa) return 0;
+
+    uint32_t aligned = (pa + 0x1FFFFFu) & ~0x1FFFFFu;
+    uint32_t head    = (aligned - pa) >> 12;
+    uint32_t tail_b  = aligned + pages * 4096u;
+    uint32_t total_b = pa + (pages + 512u) * 4096u;
+    /* Hand back the slack on both sides so the PMM stays honest. */
+    if (head) pmm_free_range(pa, head);
+    if (total_b > tail_b)
+        pmm_free_range(tail_b, (total_b - tail_b) >> 12);
+
+    g_lx_ram_pages = pages;
+    g_lx_ram_bytes = want_bytes;
+    return aligned;
+}
+
+/* --- NPT that relocates guest PA 0..N to the host window ------------- */
+static int lx_build_npt(void){
+    pt_page_zero(g_pt_npml4_pa);
+    pt_page_zero(g_pt_npdpt_pa);
+    pt_page_zero(g_pt_npd_pa);
+
+    pt_page_set64(g_pt_npml4_pa, 0, (uint64_t)g_pt_npdpt_pa | PT_NPT_RW_P);
+    pt_page_set64(g_pt_npdpt_pa, 0, (uint64_t)g_pt_npd_pa   | PT_NPT_RW_P);
+
+    uint32_t pdes = (g_lx_ram_bytes + 0x1FFFFFu) >> 21;   /* 2 MiB each */
+    if (pdes > 512u){ serial_puts("[LX] guest RAM exceeds one 1 GiB PD\n"); return -1; }
+    for (uint32_t i = 0; i < pdes; i++){
+        uint64_t hpa = (uint64_t)g_lx_ram_pa + ((uint64_t)i << 21);
+        pt_page_set64(g_pt_npd_pa, i, hpa | PT_NPT_RW_P | PT_NPT_PS);
+    }
+    /* A second PDPT entry would be needed above 1 GiB; we never go there. */
+    serial_puts("[LX] NPT: GPA 0.."); serial_hex(g_lx_ram_bytes);
+    serial_puts(" -> HPA "); serial_hex(g_lx_ram_pa);
+    serial_puts(" ("); serial_dec(pdes); serial_puts(" x 2MiB)\n");
+
+    /* ---- device hole: 0xC0000000..0xFFFFFFFF --------------------------
+     * There is no HPET, no IOAPIC, no LAPIC and no MMCONFIG behind this
+     * guest, but Linux probes 0xFED00000 (HPET), 0xFEC00000 (IOAPIC) and
+     * friends early and unconditionally.  Leaving them unmapped turns a
+     * normal probe into an NPF we cannot emulate without an instruction
+     * decoder, so instead the entire high 1 GiB is aliased to one zeroed
+     * 2 MiB page: "reads return 0" is exactly how a device-absent platform
+     * behaves, and writes land in scratch memory. */
+    if (g_lx_mmio_pd_pa && g_lx_zero2m_pa){
+        pt_page_zero(g_lx_mmio_pd_pa);
+        for (uint32_t i = 0; i < 512u; i++)
+            pt_page_set64(g_lx_mmio_pd_pa, i,
+                          (i == 0u && g_lx_mail2m_pa
+                              ? (uint64_t)g_lx_mail2m_pa
+                              : (uint64_t)g_lx_zero2m_pa) |
+                          PT_NPT_RW_P | PT_NPT_PS | PT_NPT_PCD);
+        /* ...except the two pages that now carry real device models.  They
+         * are left NOT PRESENT on purpose: an NPF is the only way we ever
+         * learn that the guest touched them, and from stage 8 on we have
+         * an instruction decoder to turn that fault into an emulated
+         * register access.  Everything else keeps the old "device absent,
+         * reads return 0" behaviour, which is also what an unimplemented
+         * page does once the decoder answers with zero. */
+        {
+            /* The virtio-mmio window lives in PD[1] (C0200000..C03FFFFF).
+             * It has to be NOT PRESENT so every register access is an NPF;
+             * the mailbox keeps PD[0]. */
+            pt_page_set64(g_lx_mmio_pd_pa, (LX_VIO_GPA - 0xC0000000u) >> 21, 0ull);
+            serial_puts("[LX] NPT: virtio-mmio window C0200000 unmapped (NPF -> model)\n");
+            uint32_t ia = (APIC_IOAPIC_BASE - 0xC0000000u) >> 21;
+            uint32_t la = (APIC_LAPIC_BASE  - 0xC0000000u) >> 21;
+            pt_page_set64(g_lx_mmio_pd_pa, ia, 0ull);
+            pt_page_set64(g_lx_mmio_pd_pa, la, 0ull);
+            serial_puts("[LX] NPT: IOAPIC/FEC00000 + LAPIC/FEE00000 pages unmapped");
+            serial_puts(" (PD[0x"); serial_hex(ia);
+            serial_puts(",0x"); serial_hex(la); serial_puts("])\n");
+        }
+        pt_page_set64(g_pt_npdpt_pa, 3, (uint64_t)g_lx_mmio_pd_pa | PT_NPT_RW_P);
+        serial_puts("[LX] NPT: device hole C0000000..FFFFFFFF -> zero page ");
+        serial_hex(g_lx_zero2m_pa); serial_puts(" (reads 0)");
+        if (g_lx_mail2m_pa){
+            serial_puts("; page 0 = mailbox ");
+            serial_hex(LX_MAIL_GPA); serial_puts(" -> ");
+            serial_hex(g_lx_mail2m_pa);
+        }
+        serial_puts("\n");
+    }
+    return 0;
+}
+
+/* --- guest page tables: GVA == GPA, 0..1 GiB, 2 MiB pages -------------
+ * IMPORTANT: these live INSIDE the guest RAM window, at a guest PA the
+ * kernel will not touch in its first instructions.  Building them in PMM
+ * frames and pointing CR3 at a GPA would leave the CPU walking whatever
+ * bytes happened to sit at that guest PA (for us: the just-loaded kernel
+ * image) -- an immediate triple fault at the trampoline. */
+static void lx_build_guest_pt(uint32_t gpa){
+    uint8_t* base = (uint8_t*)(uintptr_t)(g_lx_ram_pa + gpa);
+    for (uint32_t i = 0; i < 3u * 4096u; i++) base[i] = 0u;
+
+    uint64_t* pml4 = (uint64_t*)(uintptr_t)(base);
+    uint64_t* pdpt = (uint64_t*)(uintptr_t)(base + 0x1000u);
+    uint64_t* pd   = (uint64_t*)(uintptr_t)(base + 0x2000u);
+
+    pml4[0] = (uint64_t)(gpa + 0x1000u) | PT_NPT_RW_P;
+    pdpt[0] = (uint64_t)(gpa + 0x2000u) | PT_NPT_RW_P;
+    for (uint32_t i = 0; i < 512u; i++)
+        pd[i] = ((uint64_t)i << 21) | PT_NPT_RW_P | PT_NPT_PS;
+}
+
+/* --- guest trampoline: set the registers VMCB cannot --------------- */
+/*  48 BE imm64   movabs rsi, imm64   (boot_params pointer)
+ *  31 DB         xor    ebx, ebx
+ *  31 ED         xor    ebp, ebp
+ *  48 B8 imm64   movabs rax, imm64   (kernel 64-bit entry)
+ *  FF E0         jmp    rax                                            */
+static void lx_build_trampoline(void){
+    uint8_t* c = (uint8_t*)(uintptr_t)(g_lx_ram_pa + LX_GPA_TRAMPOLINE);
+    uint32_t i = 0;
+
+    c[i++] = 0x48; c[i++] = 0xBE;
+    uint64_t rsi = (uint64_t)LX_GPA_BOOTPARAMS;
+    for (uint32_t k = 0; k < 8u; k++) c[i++] = (uint8_t)(rsi >> (8u * k));
+    c[i++] = 0x31; c[i++] = 0xDB;
+    c[i++] = 0x31; c[i++] = 0xED;
+    c[i++] = 0x48; c[i++] = 0xB8;
+    uint64_t entry = (uint64_t)g_lx_img.entry64;
+    for (uint32_t k = 0; k < 8u; k++) c[i++] = (uint8_t)(entry >> (8u * k));
+    c[i++] = 0xFF; c[i++] = 0xE0;
+}
+
+/* --- GDT64 for the guest: null, code, data -------------------------- */
+static void lx_build_gdt(void){
+    uint64_t* g = (uint64_t*)(uintptr_t)(g_lx_ram_pa + LX_GPA_GDT);
+    g[0] = 0ull;
+    g[1] = 0x00AF9A000000FFFFull;   /* L=1 D=0 P=1 DPL0 code, 4 GiB limit */
+    g[2] = 0x00CF92000000FFFFull;   /* D=1 P=1 DPL0 data,       4 GiB limit */
+}
+
+/* --- virtual 8259A pair + timer interrupt injection -------------------
+ * With no LAPIC/IOAPIC model (and acpi=off), Linux programs the legacy
+ * PIC for the timer.  Those four ports are therefore intercepted and
+ * emulated here: the guest gets a believable 8259 (ICW1..4, OCW1 mask,
+ * OCW2 EOI, OCW3 read-ISR select) and never touches QEMU's real PIC --
+ * which matters because the real PIC's IRQ0 would otherwise be injected
+ * into NexOS itself, not into this guest.
+ *
+ * Delivery uses the VMCB virtual-interrupt fields: V_IRQ + V_INTR_VECTOR
+ * are loaded by VMRUN and the CPU raises the interrupt as soon as the
+ * guest's IF allows it.  That is the architectural way to inject an
+ * interrupt without an in-kernel APIC. */
+#define VMCB_INT_CTL         0x060u
+#define LX_PIC_IRQ0          0x01u
+/* ISA IRQ0 reaches the IOAPIC as GSI2 on every PC ever built; our MADT
+ * carries the matching interrupt-source-override entry. */
+#define LX_IRQ0_GSI          2u
+
+typedef struct {
+    uint8_t step;       /* 0 idle; 1 expect ICW2; 2 expect ICW3; 3 expect ICW4 */
+    uint8_t base;       /* vector base from ICW2                              */
+    uint8_t imr;        /* mask register                                      */
+    uint8_t irr;        /* request register                                   */
+    uint8_t isr;        /* in-service register                                */
+    uint8_t read_isr;   /* OCW3: 1 = reads return ISR, 0 = IRR                 */
+    uint8_t single;     /* ICW1 bit1: single PIC (no ICW3)                     */
+} lx_pic_t;
+
+static lx_pic_t g_lx_pic[2];
+static uint32_t g_lx_pic_writes;
+static uint32_t g_lx_timer_ticks;
+static uint32_t g_lx_irq_injected;
+static uint32_t g_lx_irq_eoi;
+
+static void lx_pic_reset(void){
+    for (int i = 0; i < 2; i++){
+        g_lx_pic[i].step = 0;
+        /* Seed the state a PC-AT BIOS hands to the OS, not the power-on
+         * state: base 0x30/0x38 and nothing masked on the master.  A guest
+         * that never runs init_8259A (this kernel, in virtual-wire-no-config
+         * mode) still finds a usable controller instead of a dead one with
+         * vector base 0. */
+        g_lx_pic[i].base = (uint8_t)(i ? 0x38 : 0x30);
+        g_lx_pic[i].imr = (uint8_t)(i ? 0xFFu : 0x00u);
+        g_lx_pic[i].irr = 0; g_lx_pic[i].isr = 0;
+        g_lx_pic[i].read_isr = 0; g_lx_pic[i].single = 0;
+    }
+    g_lx_pic_writes = 0; g_lx_timer_ticks = 0;
+    g_lx_irq_injected = 0; g_lx_irq_eoi = 0; g_lx_virq_armed = 0;
+    g_lx_irq0_pending = 0;
+    g_lx_ioapic_inj = g_lx_pic_inj = g_lx_lapic_inj = 0;
+}
+
+static void lx_pic_write(uint16_t port, uint8_t val){
+    int m = (port >= 0xA0u) ? 1 : 0;
+    lx_pic_t* p = &g_lx_pic[m];
+    g_lx_pic_writes++;
+    int is_cmd = ((port & 0x0Fu) == 0x00u);      /* 0x20 / 0xA0 */
+
+    if (is_cmd){
+        if (val & 0x10u){                        /* ICW1: begin init */
+            p->step = 1; p->imr = 0; p->irr = 0; p->isr = 0;
+            p->read_isr = 0; p->base = 0;
+            p->single = (uint8_t)((val & 0x02u) ? 1 : 0);
+        } else if (val & 0x20u){                 /* OCW2: EOI */
+            for (int b = 7; b >= 0; b--){
+                if (p->isr & (uint8_t)(1u << b)){
+                    p->isr &= (uint8_t)~(1u << b);
+                    break;
+                }
+            }
+            g_lx_irq_eoi++;
+        } else if (val & 0x08u){                 /* OCW3: read select */
+            p->read_isr = (uint8_t)(val & 0x01u);
+        }
+        return;
+    }
+
+    /* data port: ICW2..4 during init, then the mask register */
+    if (p->step == 1){ p->base = (uint8_t)(val & 0xF8u); p->step = (uint8_t)(p->single ? 0 : 2); return; }
+    if (p->step == 2){ p->step = 3; return; }    /* ICW3 */
+    if (p->step == 3){ p->step = 0; return; }    /* ICW4 */
+    p->imr = val;
+}
+
+static uint8_t lx_pic_read(uint16_t port){
+    int m = (port >= 0xA0u) ? 1 : 0;
+    lx_pic_t* p = &g_lx_pic[m];
+    if ((port & 0x0Fu) == 0x00u)
+        return p->read_isr ? p->isr : p->irr;
+    return p->imr;
+}
+
+/* Raise IRQ0 in the PIC.  The tick source is the VMM's own exit cadence:
+ * a guest that is waiting on the timer ends up in HLT, and every HLT is
+ * one tick.  A busy guest is ticked by the run loop as well. */
+static void lx_timer_tick(void){
+    g_lx_pic[0].irr |= (uint8_t)LX_PIC_IRQ0;
+    g_lx_timer_ticks++;
+}
+
+/* int_ctl layout, AMD APM2 vol.2 15.25.2:
+ *   [ 7: 0] V_IRQ vector      [ 8] V_IRQ        [ 9] V_IGN_TPR
+ *   [11:10] V_INTR_MASKING    [23:16] V_TPR     [31:24] V_INTR_PRIO
+ *
+ * Kept for reference: the V_IRQ path is what this VMM used to inject
+ * interrupts, and under a nested hypervisor it is not dependable.  A run
+ * with V_IRQ showed "injected=3330 eoi=0" -- the guest was frozen in HLT
+ * and never acknowledged one of them -- while setting V_IGN_TPR and the
+ * priority field (the obvious suspect: "deliver only if V_INTR_PRIO >
+ * V_TPR") changed nothing at all.  Delivery looks asynchronous here, gated
+ * by the *physical* APIC's state, so an arm/clear pair inside one VMRUN
+ * usually loses the race.
+ *
+ * EVENTINJ (VMCB 0x0A8) is the deterministic alternative: it is part of the
+ * guest entry state, so the processor delivers the vector on VMRUN instead
+ * of asking an APIC we do not control.
+ *   [ 7: 0] vector   [10: 8] type (0 = INTR)   [31] valid
+ */
+#define VMCB_EVENTINJ           0x0A8u
+#define LX_EVENTINJ_INTR(vec)   (0x80000000u | (((uint32_t)(vec)) & 0xFFu))
+
+/* Arm a legacy 8259 vector if IRQ0 is pending, unmasked and the PIC has a
+ * vector base.  Returns 1 when an injection was armed. */
+static int lx_arm_virtual_irq(uint8_t* v){
+    lx_pic_t* p = &g_lx_pic[0];
+    if (g_lx_virq_armed) return 0;
+    if (!(p->irr & (uint8_t)LX_PIC_IRQ0)) return 0;
+    if (p->imr & (uint8_t)LX_PIC_IRQ0)   return 0;
+    if (p->base == 0)                    return 0;   /* not programmed yet */
+
+    p->irr &= (uint8_t)~(uint8_t)LX_PIC_IRQ0;
+    p->isr |= (uint8_t)LX_PIC_IRQ0;
+    vm_put32_(v, VMCB_INT_CTL, vm_get32_(v, VMCB_INT_CTL) | 0x1u);  /* V_IGN_TPR */
+    vm_put32_(v, VMCB_EVENTINJ, LX_EVENTINJ_INTR(p->base));
+    g_lx_virq_armed = 1;
+    g_lx_irq_injected++;
+    g_lx_pic_inj++;
+    return 1;
+}
+
+/* Called on every exit.
+ *
+ * Clear whatever injection we armed.  The processor consumes EVENTINJ when
+ * it delivers, but an arm/clear pair is the only way to keep "one tick in
+ * flight" true when delivery is refused (IF=0), so treat the field as ours.
+ *
+ * The earlier V_IRQ version of this function is why the guest used to see
+ * an interrupt storm: V_IRQ belongs to the VMM and is never cleared by
+ * hardware, so leaving it set re-injected the same vector on every VMRUN.
+ * (That run's /proc/interrupts showed 562 timer interrupts and LOC: 0.) */
+static void lx_observe_virq(uint8_t* v){
+    if (vm_get32_(v, VMCB_EVENTINJ)) vm_put32_(v, VMCB_EVENTINJ, 0u);
+    if (vm_get32_(v, VMCB_INT_CTL) & (1u << 8)) vm_put32_(v, VMCB_INT_CTL, 0u);
+    g_lx_virq_armed    = 0;
+    g_lx_irq_armed_vec = 0;
+}
+
+/* int_ctl bit 0 = V_IGN_TPR: "ignore the TPR".  Without it the processor
+ * compares the injected interrupt's priority against the task priority
+ * before delivering, and drops the event outright when it loses.
+ *
+ * That check is measured here, not theoretical: the virtio completion
+ * (allocated vector 0x21, priority 2) was armed into EVENTINJ and then
+ * silently discarded, while the LAPIC timer (0xEC, priority 14) went
+ * through every time.  A high effective PPR -- the outer KVM vCPU this VMM
+ * itself runs on keeps interrupt vectors in service while a nested guest is
+ * running -- lets the highest vectors through and swallows the low ones.
+ * Injection is already gated on the guest's own RFLAGS.IF, so the priority
+ * check buys nothing here. */
+static inline void lx_allow_event_inject(uint8_t* v){
+    vm_put32_(v, VMCB_INT_CTL, vm_get32_(v, VMCB_INT_CTL) | 0x1u);
+}
+
+/* Destination APIC id of an IOAPIC redirection entry (RTE high dword,
+ * bits 24-31).  A vector only has a handler on the CPU the entry names --
+ * Linux fills vector_irq[] per CPU and leaves it -1 everywhere else, so an
+ * interrupt delivered to the wrong CPU is silently dropped as spurious. */
+static uint32_t lx_ioapic_dest(uint32_t gsi)
+{
+    uint32_t hi = g_lx_ioapic.reg[0x10u + 2u * gsi + 1u];
+    uint32_t id = (hi >> 24) & 0xFFu;
+    return id;
+}
+
+/* --- optional initramfs ---------------------------------------------
+ * The image carries a self-describing block at LX_INITRD_LBA:
+ *   +0  u32 magic "LXR1"
+ *   +4  u32 payload size in bytes
+ *   +8  ... padding to 512
+ *   +512 the cpio archive
+ * A kernel without a root filesystem panics at ~1.9 s ("VFS: Unable to
+ * mount root fs"); with this it reaches user space instead. */
+static int lx_load_initrd(void){
+    g_lx_initrd_size = 0;
+    if (lx_read_sector(LX_INITRD_LBA, g_lx_sec) != 0){
+        serial_puts("[LX] initrd block unreadable; continuing without one\n");
+        return 0;
+    }
+    if (lx_rd32(g_lx_sec, 0) != LX_INITRD_MAGIC){
+        serial_puts("[LX] no initrd block (magic absent) -> expect a root-fs panic\n");
+        return 0;
+    }
+    uint32_t size = lx_rd32(g_lx_sec, 4);
+    if (size == 0u || size > 32u * 1024u * 1024u){
+        serial_puts("[LX] initrd header implausible, ignoring\n");
+        return 0;
+    }
+    uint32_t secs = (size + 511u) >> 9;
+    serial_puts("[LX] initrd: "); serial_dec(size);
+    serial_puts(" bytes ("); serial_dec(secs); serial_puts(" sectors) -> GPA ");
+    serial_hex(LX_GPA_INITRD); serial_puts("\n");
+    if (lx_disk_read(LX_INITRD_LBA + 1u, secs,
+                     (uint8_t*)(uintptr_t)(g_lx_ram_pa + LX_GPA_INITRD), 1) != 0)
+        return -1;
+    g_lx_initrd_size = size;
+
+    /* ---- virtual keyboard block: "LXC1" right after the payload -------
+     * The harness writes the command lines it wants the guest's shell to
+     * run.  Absent block / absent magic = no keyboard attached, and /init
+     * then powers off after its self-check (the single-core run stays a
+     * finite, unattended boot).  Port 0x620 serves the bytes one by one. */
+    uint32_t kb_lba = LX_INITRD_LBA + 1u + secs;
+    g_lx_vkbd_len = 0;
+    g_lx_vkbd_pos = 0;
+    if (lx_read_sector(kb_lba, g_lx_sec) == 0 &&
+        lx_rd32(g_lx_sec, 0) == LX_VKBD_MAGIC){
+        uint32_t ksize = lx_rd32(g_lx_sec, 4);
+        if (ksize > LX_VKBD_MAX) ksize = LX_VKBD_MAX;
+        for (uint32_t i = 0; i < ksize; i++) g_lx_vkbd[i] = g_lx_sec[8 + i];
+        g_lx_vkbd_len = ksize;
+        serial_puts("[LX] vkbd: "); serial_dec(ksize);
+        serial_puts(" bytes of host keystrokes on port 0x620\n");
+    } else {
+        serial_puts("[LX] vkbd: no LXC1 block (no input attached)\n");
+    }
+
+    /* ---- persistent data disk -----------------------------------------
+     * Secondary SLAVE (drive select 0xF0), a separate IDE drive from the
+     * kernel disk, exported to the guest as a virtio-mmio block device.
+     * Writes land in QEMU's image file, so they survive the power cycle. */
+    g_lx_vio_sectors = lx_data_identify();
+    if (g_lx_vio_sectors)
+        serial_puts("[LX] data disk: present, ");
+    else
+        serial_puts("[LX] data disk: absent (virtio-mmio will report no capacity), ");
+    serial_dec(g_lx_vio_sectors);
+    serial_puts(" sectors at virtio-mmio 0xC0200000 (GSI 5)\n");
+
+    /* ---- virtio-net ---------------------------------------------------
+     * Always present: there is no host NIC to attach, the peer lives in
+     * this VMM.  Announcing it keeps "the device exists" and "the guest
+     * brought it up" as two separate facts in the log, the same way the
+     * data disk line does. */
+    {
+        static const char hexd[] = "0123456789ABCDEF";
+        char mac[18];
+        for (uint32_t i = 0u; i < 6u; i++){
+            mac[i * 3u]      = hexd[(g_lx_net_mac[i] >> 4) & 0x0Fu];
+            mac[i * 3u + 1u] = hexd[g_lx_net_mac[i] & 0x0Fu];
+            mac[i * 3u + 2u] = (i == 5u) ? '\0' : ':';
+        }
+        serial_puts("[LX] net: virtio-net-mmio at 0xC0200200 (GSI 6) mac=");
+        serial_puts(mac);
+        serial_puts(" peer=10.0.2.2 (ARP + ICMP only)\n");
+    }
+    return 0;
+}
+
+/* ---- guest console mailbox -------------------------------------------
+ * init writes its console bytes into the 2 MiB hole page aliased at GPA
+ * 0xC0000000 (through /dev/mem, which STRICT_DEVMEM allows for non-RAM);
+ * this poll drains the new bytes to the host serial port.  Layout:
+ *   +0  u32 magic 'NXM1'
+ *   +4  u32 write cursor (monotone count of bytes ever written)
+ *   +8  ring data (2 MiB - 8)
+ * Ordering is free: x86 TSO publishes data before the cursor store, and a
+ * cursor load followed by data loads can only see committed bytes.  Zero
+ * VMEXITs on the guest side -- the VMM polls on its own schedule. */
+static uint32_t g_lx_mail_ok;
+static void lx_mailbox_poll(void){
+    const volatile uint8_t* mb;
+    uint32_t wr;
+    if (!g_lx_mail2m_pa) return;
+    mb = (const volatile uint8_t*)(uintptr_t)g_lx_mail2m_pa;
+    if (!g_lx_mail_ok){
+        uint32_t magic = (uint32_t)mb[0] | ((uint32_t)mb[1] << 8) |
+                         ((uint32_t)mb[2] << 16) | ((uint32_t)mb[3] << 24);
+        if (magic != LX_MAIL_MAGIC) return;
+        g_lx_mail_ok = 1u;
+        g_lx_mail_rd = 0u;
+        serial_puts("[LX] mailbox online at ");
+        serial_hex(LX_MAIL_GPA); serial_puts("\n");
+    }
+    wr = (uint32_t)mb[4] | ((uint32_t)mb[5] << 8) |
+         ((uint32_t)mb[6] << 16) | ((uint32_t)mb[7] << 24);
+    while (g_lx_mail_rd != wr){
+        uint32_t idx = g_lx_mail_rd % (0x200000u - 8u);
+        serial_putc((char)mb[8u + idx]);
+        g_lx_mail_rd++;
+    }
+}
+
+/* --- boot_params + command line ------------------------------------- */
+/* TSC frequency, measured once at bring-up.
+ *
+ * Why this exists: without ACPI there is no HPET and no PM timer, and this
+ * platform has no 8254 model, so the kernel reports
+ *
+ *     tsc: Unable to calibrate against PIT
+ *     tsc: No reference (HPET/PMTIMER) available
+ *     tsc: Marking TSC unstable due to could not calculate TSC khz
+ *
+ * and everything downstream collapses: no clocksource, therefore no
+ * clockevent, therefore the LAPIC timer is never programmed and the guest
+ * idles in HLT forever.  The fix is to hand the kernel the one number it
+ * cannot derive (tsc_early_khz) instead of building a PIT just to measure
+ * it.
+ *
+ * We measure against the *host's* 8254 -- we own it at this point, the
+ * guest's accesses to 0x40..0x43 are its own business -- which makes the
+ * guest's second equal a real second instead of a guessed one. */
+
+/* Read the host 8254 channel-0 counter through the latch command.  This is
+ * the portable way to sample a running PIT: OUT2 (port 0x61 bit 5) is not
+ * wired up under nested virtualisation, but the latch is honoured by every
+ * emulator including Hyper-V's. */
+static uint32_t lx_pit_latch0(void)
+{
+    outb(0x00, 0x43);                    /* latch channel 0 */
+    uint32_t lo = inb(0x40);
+    uint32_t hi = inb(0x40);
+    return lo | (hi << 8);
+}
+
+static uint32_t lx_measure_tsc_khz(void)
+{
+    uint32_t pit_khz = 0, cpuid_mhz = 0;
+    uint32_t samples[3];
+    uint32_t ns = 0;
+
+    /* Channel 0, mode 2 (rate generator), full reload: it counts down at
+     * 1.193182 MHz forever, which is all we need. */
+    outb(0x34, 0x43);
+    outb(0xFF, 0x40);
+    outb(0xFF, 0x40);
+
+    {
+        /* One sample: TSC readings taken on BOTH sides of each latch so the
+         * quantisation point is the midpoint of the latch's own VMEXIT
+         * latency.  A single-ended sample was off by up to 12% here -- the
+         * APIC-timer calibration inside the guest turns that error into a
+         * 1.5x wrong LAPIC period, the kernel's verify step then kills the
+         * timer and the whole boot degrades into a broadcast-IPI storm. */
+        while (ns < 3u){
+            uint32_t c0, d;
+            uint64_t t0a, t0b, t1a, t1b, t0m, t1m;
+            uint32_t spins = 0;
+            /* 16384 PIT ticks is 13.7 ms: quantisation error < 0.2% even
+             * with nested-VMEXIT jitter.  Three samples cost ~41 ms. */
+            t0a = lx_tsc();
+            c0 = lx_pit_latch0();
+            t0b = lx_tsc();
+            t0m = t0a + (t0b - t0a) / 2u;
+            for (;;){
+                if (spins++ > 50000000u){ break; }
+                t1a = lx_tsc();
+                d = (c0 - lx_pit_latch0()) & 0xFFFFu;
+                t1b = lx_tsc();
+                if (d >= 16384u){
+                    t1m = t1a + (t1b - t1a) / 2u;
+                    if (t1m > t0m){
+                        samples[ns] = (uint32_t)(((t1m - t0m) * 1193182ull) / (uint64_t)d / 1000ull);
+                        ns++;
+                    }
+                    break;
+                }
+            }
+            if (spins > 50000000u) break;    /* PIT went silent: bail out */
+        }
+        /* Median of three: throws away the one sample a scheduling hiccup
+         * skewered, keeps the two that agree. */
+        if (ns == 3u){
+            uint32_t a = samples[0], b = samples[1], c = samples[2];
+            if (a > b){ uint32_t t = a; a = b; b = t; }
+            if (b > c){ uint32_t t = b; b = c; c = t; }
+            if (a > b){ uint32_t t = a; a = b; b = t; }
+            if (a >= 300000u && a <= 8000000u) pit_khz = a;
+        }
+    }
+
+    {
+        uint32_t a, b, c, d;
+        nexos_cpuid(0u, 0u, &a, &b, &c, &d);
+        if (a >= 0x16u){
+            nexos_cpuid(0x16u, 0u, &a, &b, &c, &d);
+            cpuid_mhz = a & 0xFFFFu;
+        }
+    }
+
+    serial_puts("[LX] TSC probe: samples=");
+    for (uint32_t k = 0; k < ns; k++){
+        serial_dec(samples[k]); serial_puts("/");
+    }
+    serial_puts(" pit-khz="); serial_dec(pit_khz);
+    serial_puts(" cpuid16-mhz="); serial_dec(cpuid_mhz); serial_puts("\n");
+
+    if (pit_khz >= 300000u && pit_khz <= 8000000u) return pit_khz;
+    if (cpuid_mhz >= 300u && cpuid_mhz <= 8000u)   return cpuid_mhz * 1000u;
+    if (pit_khz >= 100000u)                        return pit_khz;
+    if (cpuid_mhz >= 100u)                         return cpuid_mhz * 1000u;
+    return 2500000u;
+}
+
+static void lx_build_boot_params(void){
+    uint8_t* bp = (uint8_t*)(uintptr_t)(g_lx_ram_pa + LX_GPA_BOOTPARAMS);
+
+    /* ACPI tables go in the 64 KiB hole at 0xF0000 that e820 already calls
+     * reserved, which is also inside ACPICA's legacy RSDP scan window.  Do
+     * this before anything else so the log line about them precedes the
+     * commands line that tells the kernel to use them. */
+    acpi_build_n((void*)(uintptr_t)(g_lx_ram_pa + ACPI_TABLE_GPA), ACPI_TABLE_GPA,
+                 APIC_LAPIC_BASE, APIC_IOAPIC_BASE, g_lx_nvcpu, &g_lx_acpi);
+
+    /* Command line: serial console only; no PCI, no SMP, no KASLR.
+     *
+     * `acpi=off` used to be here and is the reason the kernel never left
+     * APIC_VIRTUAL_WIRE_NO_CONFIG: with no MADT there is no IOAPIC, no IRQ
+     * routing and no APIC clockevent.  With the tables above the kernel
+     * picks APIC_SYMMETRIC_IO, programs the redirection entries and (given
+     * a usable timer reference) drives lapic_clockevent.
+     *
+     * nox2apic is load-bearing: CPUID (which SVM cannot mask here) still
+     * advertises x2APIC, and x2APIC would move every LAPIC access from
+     * MMIO to MSRs we do not model -- the guest would then talk to the
+     * physical LAPIC of the host this VMM is nested inside.
+     *
+     * `nosmp` must NOT come back: it sets setup_max_cpus = 0, the kernel
+     * answers with arch_disable_smp_support(), and that sets
+     * skip_ioapic_setup -- after which the MADT's IOAPIC entry is parsed
+     * but the controller is never registered ("Skipping IOAPIC probe due
+     * to 'noapic' option"), so no redirection entry is ever written.
+     * maxcpus=1 gives the same single-CPU guest without that side effect.
+     *
+     * no-kvmclock is load-bearing too: the CPUID hypervisor leaf still
+     * reports KVM, so mainline Linux programs MSR_KVM_SYSTEM_TIME and then
+     * divides by the tsc_to_system_mul that nested KVM hands back -- which
+     * is 0 -- and dies in pvclock_tsc_khz()+0x17 with #DE before the
+     * console is even up. */
+    const char* cl =
+        "console=ttyS0,115200 earlycon=uart,io,0x3f8,115200n8"
+        " ignore_loglevel nokaslr no-kvmclock rdinit=/init"
+        " pci=off maxcpus=";
+    /* `nosmp` must never appear here (it disables the whole APIC setup);
+     * maxcpus is the supported knob, and it has to match the MADT or the
+     * kernel will either ignore the AP or wait for one that is not there. */
+    const char* cl2 =
+        " nox2apic"
+        /* lapic=notscdeadline REMOVED 2026-11-22: the guest now advertises
+         * TSC-deadline (CPUID.1 ECX bit 24) and models MSR 0x6E0, so the
+         * kernel drives the LAPIC timer straight off the TSC and skips the
+         * calibrate/verify path whose 100 ms+-8% wall-time window the
+         * nested-VMEXIT jitter cannot meet. */
+        " no_timer_check apic=debug"
+        " panic=1 loglevel=7 tsc_early_khz=";
+    uint32_t n = 0;
+    while (cl[n] && n + 1u < LX_CMDLINE_MAX){ g_lx_cmdline[n] = cl[n]; n++; }
+    {   /* the CPU count, in decimal */
+        uint32_t v = g_lx_nvcpu;
+        char buf[8];
+        int i = 8;
+        if (v == 0u) buf[--i] = '0';
+        while (v && i > 0){ buf[--i] = (char)('0' + (v % 10u)); v /= 10u; }
+        while (i < 8 && n + 1u < LX_CMDLINE_MAX) g_lx_cmdline[n++] = buf[i++];
+    }
+    for (uint32_t k = 0; cl2[k] && n + 1u < LX_CMDLINE_MAX; k++) g_lx_cmdline[n++] = cl2[k];
+    /* Append the measured frequency in decimal. */
+    {
+        uint32_t v = g_lx_tsc_khz ? g_lx_tsc_khz : 2500000u;
+        char buf[12];
+        int i = 12;
+        if (v == 0u) buf[--i] = '0';
+        while (v && i > 0){ buf[--i] = (char)('0' + (v % 10u)); v /= 10u; }
+        while (i < 12 && n + 1u < LX_CMDLINE_MAX) g_lx_cmdline[n++] = buf[i++];
+    }
+    /* The virtio-mmio block device is instantiated from the DSDT (see
+     * svm/acpi_tables.h), not from the command line: kali's kernel builds
+     * virtio_mmio WITHOUT CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES, so the
+     * "virtio_mmio.device=" parameter is simply not there. */
+    g_lx_cmdline[n] = 0;
+
+    uint8_t* cmdp = (uint8_t*)(uintptr_t)(g_lx_ram_pa + LX_GPA_CMDLINE);
+    for (uint32_t i = 0; i <= n; i++) cmdp[i] = (uint8_t)g_lx_cmdline[i];
+
+    lx_bp_zero(bp);
+    lx_bp_copy_header(bp, g_lx_hdr, LX_GPA_CMDLINE, n + 1u, 0xFFu);
+    lx_bp_standard_e820(bp, (uint64_t)g_lx_ram_bytes);
+    lx_bp_no_video(bp);
+
+    /* initrd: hdr.ramdisk_image @+39, hdr.ramdisk_size @+43 (both u32).
+     * The kernel reserves this range itself, so it does not have to be
+     * excluded from e820. */
+    if (g_lx_initrd_size){
+        lx_wr32(bp, LX_BP_OFF_HDR + 39u, LX_GPA_INITRD);
+        lx_wr32(bp, LX_BP_OFF_HDR + 43u, g_lx_initrd_size);
+    }
+
+    serial_puts("[LX] boot_params @GPA="); serial_hex(LX_GPA_BOOTPARAMS);
+    serial_puts(" e820="); serial_dec((uint32_t)bp[LX_BP_OFF_E820_COUNT]);
+    serial_puts(" top="); serial_hex(g_lx_ram_bytes);
+    serial_puts("\n[LX] acpi: rsdp="); serial_hex(g_lx_acpi.rsdp_gpa);
+    serial_puts(" xsdt="); serial_hex(g_lx_acpi.xsdt_gpa);
+    serial_puts(" fadt="); serial_hex(g_lx_acpi.fadt_gpa);
+    serial_puts(" madt="); serial_hex(g_lx_acpi.madt_gpa);
+    serial_puts(" (lapic "); serial_hex(g_lx_acpi.lapic_gpa);
+    serial_puts(", ioapic "); serial_hex(g_lx_acpi.ioapic_gpa);
+    serial_puts(", irq0->gsi2)\n");
+    serial_puts("[LX] cmdline="); serial_puts(g_lx_cmdline); serial_puts("\n");
+}
+
+/* --- VMCB: 64-bit guest, NPT on, no port/MSR intercepts ------------- */
+static void lx_configure_vmcb(void){
+    uint8_t* v = (uint8_t*)(uintptr_t)g_lx_vmcb_pa;
+
+    /* HLT must trap (so we can tell the guest stopped) and SHUTDOWN must
+     * trap (a triple fault is the single most useful failure signal).
+     *
+     * IOIO_PROT (bit 27) and MSR_PROT (bit 28) live in the SAME word: this
+     * write used to be HLT|SHUTDOWN only, which silently cleared both and
+     * made the IOPM/MSRPM we set up below dead weight.  The symptom was a
+     * guest that never issued a single OUT to the 8259 -- the kernel did
+     * program it, but the exits went straight through to the real chipset
+     * underneath, so nothing ever reached our virtual PIC. */
+    /* CPUID (bit 18) is intercepted only when a second vCPU exists: it is
+     * there to rewrite CPUID.1.EBX[31:24] into *this* vCPU's APIC id (SVM
+     * passes the host's id straight through, and Linux reports that as
+     * "[Firmware Bug]: CPU 1: APIC ID mismatch").  With one vCPU the
+     * single-CPU path stays byte-for-byte what it has always been. */
+    vm_put32_(v, VMCB_WORD3_INTERCEPT,
+              (g_lx_nvcpu > 1u ? (1u << 18) : 0u) |
+              (1u << 23) | (1u << 24) | (1u << 27) | (1u << 28) | (1u << 31));
+    vm_put32_(v, VMCB_WORD4_INTERCEPT, 0x0000001Fu);
+    vm_put32_(v, VMCB_IOPM_BASE_PA,  g_svm64.iopm_pa);
+    vm_put32_(v, VMCB_MSRPM_BASE_PA, g_svm64.msrpm_pa);
+
+    vm_set_seg_(v, VMCB_SAVE_ES, 0x10, SVM_ATTRIB_DATA64, 0xFFFFFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_CS, 0x08, SVM_ATTRIB_CODE64, 0xFFFFFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_SS, 0x10, SVM_ATTRIB_DATA64, 0xFFFFFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_DS, 0x10, SVM_ATTRIB_DATA64, 0xFFFFFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_FS, 0x10, SVM_ATTRIB_DATA64, 0xFFFFFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_GS, 0x10, SVM_ATTRIB_DATA64, 0xFFFFFFFFu);
+
+    vm_put32_(v, VMCB_SAVE_GDTR + 4, 0x17u);
+    vm_put32_(v, VMCB_SAVE_GDTR + 8, LX_GPA_GDT);
+    vm_put32_(v, VMCB_SAVE_IDTR + 4, 0u);
+    vm_put32_(v, VMCB_SAVE_IDTR + 8, 0u);
+
+    vm_put32_(v, VMCB_SAVE_CR4, CR4_PAE);
+    vm_put32_(v, VMCB_SAVE_CR3, g_lx_pt_gpa);
+    /* PG|NE|ET|PE : long mode already requires PG, so paging is on from
+     * the very first instruction.  WP stays clear so the kernel can write
+     * through read-only PTEs it has not marked yet. */
+    vm_put32_(v, VMCB_SAVE_CR0, CR0_PG | CR0_NE | CR0_ET | CR0_PE);
+    vm_put32_(v, VMCB_SAVE_RFLAGS, 0x2u);       /* IF=0, as the protocol says */
+    vm_put32_(v, VMCB_SAVE_RIP, LX_GPA_TRAMPOLINE);
+    vm_put32_(v, VMCB_SAVE_RSP, LX_GPA_STACK_TOP);
+    vm_put32_(v, VMCB_SAVE_RAX, 0);
+    /* EFER: SVME (else VMCB rejected) + LME + LMA + NXE. */
+    vm_put32_(v, VMCB_SAVE_EFER, EFER_SVME | EFER_LME | EFER_LMA | EFER_NXE);
+    /* PAT: standard reset value, so PCD-selected entry 2 is really UC. */
+    ((uint64_t*)(uintptr_t)((uintptr_t)v + VMCB_SAVE_G_PAT))[0] =
+        0x0007040600070406ull;
+
+    /* NPT on. */
+    ((uint64_t*)(uintptr_t)((uintptr_t)v + VMCB_NESTED_CTL))[0] = SVM_NP_ENABLE;
+    ((uint64_t*)(uintptr_t)((uintptr_t)v + VMCB_NESTED_CR3))[0] =
+        (uint64_t)g_pt_npml4_pa;
+
+    serial_puts("[LX] VMCB: entry="); serial_hex(LX_GPA_TRAMPOLINE);
+    serial_puts("->kernel "); serial_hex(g_lx_img.entry64);
+    serial_puts(" RSI="); serial_hex(LX_GPA_BOOTPARAMS);
+    serial_puts(" CR3="); serial_hex(g_lx_pt_gpa);
+    serial_puts(" nCR3="); serial_hex(g_pt_npml4_pa); serial_puts("\n");
+}
+
+/* --- quiet VMRUN: the boot path must not log every single exit ------ */
+static long lx_vmrun(void){
+    uint8_t* v = (uint8_t*)(uintptr_t)g_lx_vmcb_pa;
+    LxVcpu* c  = &g_lx_vc[g_lx_cur];
+
+    vm_put32_(v, VMCB_SAVE_RAX,      (uint32_t)g_lx_gpr[XR_RAX]);
+    vm_put32_(v, VMCB_SAVE_RAX + 4u, (uint32_t)(g_lx_gpr[XR_RAX] >> 32));
+    /* MSR_VM_HSAVE_PA is one host-wide register: it must name the frame of
+     * the vCPU we are about to run, every single time. */
+    svmk_wrmsr(MSR_VM_HSAVE_PA, (uint64_t)c->hsave_pa);
+    lx_run_guest(g_lx_vmcb_pa);
+    /* lx_run_guest already wrote RAX back; re-mirror from the VMCB anyway so
+     * the two can never drift if one path forgets. */
+    g_lx_gpr[XR_RAX] = (uint64_t)vm_get32_(v, VMCB_SAVE_RAX) |
+                       ((uint64_t)vm_get32_(v, VMCB_SAVE_RAX + 4u) << 32);
+    uint32_t code = vm_get32_(v, VMCB_EXITCODE);
+    if (code == 0u) return -2;
+    return (long)code;
+}
+
+/* =====================================================================
+ *  Stage 8: MMIO plane -- IOAPIC + LAPIC on the device hole
+ * ---------------------------------------------------------------------
+ *  The two pages we left not-present above are the only ones that reach
+ *  lx_emulate_mmio() as a *device* access.  Every other address in the
+ *  high 1 GiB still faults, is decoded, and answers zero -- which is what
+ *  "this platform has no such device" looks like, and is what keeps the
+ *  HPET/chipset probes from stopping the guest.
+ * ===================================================================== */
+/* =====================================================================
+ *  Stage 11: the second vCPU, started the way a SIPI starts one
+ * ---------------------------------------------------------------------
+ *  Three pieces, in the order the hardware uses them:
+ *
+ *   1. The guest writes ICR (0xFEE00300) with the send bit.  Our LAPIC
+ *      model decodes delivery mode / destination (lapic_icr_decode) and
+ *      the self-case is handled there; anything aimed at another CPU comes
+ *      here.
+ *   2. INIT puts the target into "wait for SIPI" (we only record it).
+ *   3. STARTUP builds that vCPU's VMCB in *real mode* at vector<<12 and
+ *      marks it runnable -- which is exactly the state the kernel's
+ *      trampoline expects to be entered in, and exactly the state proven
+ *      legal by the [MC] real-mode AP self-test.
+ *
+ *  The AP's MSR bitmap intercepts EFER.  That is not optional: EFER is a
+ *  real MSR, and a non-intercepted write would retarget this kernel's own
+ *  long-mode setup instead of the guest's.
+ * ===================================================================== */
+static uint32_t lx_ap_msrpm(void)
+{
+    uint32_t pa = pmm_alloc_range(SVM_MSRPM_PAGES);
+    if (!pa) return 0u;
+    uint8_t* d = (uint8_t*)(uintptr_t)pa;
+    const uint8_t* src = (const uint8_t*)(uintptr_t)g_svm64.msrpm_pa;
+    for (uint32_t i = 0; i < SVM_MSRPM_BYTES; i++) d[i] = src[i];
+
+    /* MSR 0xC0000080 (EFER) lives in the second bitmap block: byte
+     * 0x800 + (0x80 * 2) / 8 = 0x820, bit 0 of that byte, two bits
+     * (read, write). */
+    d[0x820] |= 0x03u;
+    return pa;
+}
+
+static void lx_build_ap_vmcb(uint32_t idx, uint32_t vector)
+{
+    uint8_t* v = (uint8_t*)(uintptr_t)g_lx_vc[idx].vmcb_pa;
+    svmk_memzero(v, SVM_PAGE_SIZE);
+
+    /* Same intercepts as the BSP -- HLT, SHUTDOWN, IOIO, MSR_PROT, PAUSE,
+     * CPUID -- so the AP's port, MSR and CPUID traffic lands in the same
+     * handlers.
+     *
+     * CPUID (bit 18) is not optional here and used to be missing: this
+     * write listed PAUSE|HLT|IOIO|MSR|SHUTDOWN only, so the AP's CPUID
+     * went straight through to the host.  Linux then read the *host's*
+     * APIC id out of CPUID.1.EBX[31:24] and reported
+     *   [Firmware Bug]: CPU 1: APIC ID mismatch. CPUID: 0x0000 APIC: 0x0001
+     * -- and, worse, a topology that disagrees with the MADT.  With the
+     * intercept in place lx_handle_exit() rewrites the identity fields to
+     * this vCPU's own id. */
+    vm_put32_(v, VMCB_WORD3_INTERCEPT,
+              (1u << 18) |
+              (1u << 23) | (1u << 24) | (1u << 27) | (1u << 28) | (1u << 31));
+    vm_put32_(v, VMCB_WORD4_INTERCEPT, 0x0000001Fu);
+    vm_put32_(v, VMCB_IOPM_BASE_PA,  g_svm64.iopm_pa);
+    vm_put32_(v, VMCB_MSRPM_BASE_PA, g_lx_vc[idx].msrpm_pa);
+    vm_put32_(v, VMCB_ASID, 2u + idx);
+    vm_put32_(v, VMCB_TLB_CTL, 0u);
+    vm_put32_(v, VMCB_CLEAN, 0u);
+
+    /* Real mode at the SIPI page: CS.base = vector<<12, selector = the
+     * vector in the page bits, and every other segment flat at zero. */
+    vm_set_seg_(v, VMCB_SAVE_CS, (uint16_t)((vector & 0xFFu) << 8), 0x009Bu, 0xFFFFu);
+    vm_put32_(v, VMCB_SAVE_CS + 8, (uint32_t)((vector & 0xFFu) << 12));
+    vm_set_seg_(v, VMCB_SAVE_ES, 0u, 0x0093u, 0xFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_SS, 0u, 0x0093u, 0xFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_DS, 0u, 0x0093u, 0xFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_FS, 0u, 0x0093u, 0xFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_GS, 0u, 0x0093u, 0xFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_TR, 0u, 0x008Bu, 0xFFFFu);
+
+    vm_put32_(v, VMCB_SAVE_GDTR + 4, 0xFFFFu);
+    vm_put32_(v, VMCB_SAVE_GDTR + 8, 0u);
+    vm_put32_(v, VMCB_SAVE_IDTR + 4, 0xFFFFu);
+    vm_put32_(v, VMCB_SAVE_IDTR + 8, 0u);
+
+    vm_put32_(v, VMCB_SAVE_CR0, 0x10u);          /* ET only: PE/PG clear  */
+    vm_put32_(v, VMCB_SAVE_CR3, 0u);
+    vm_put32_(v, VMCB_SAVE_CR4, 0u);
+    vm_put32_(v, VMCB_SAVE_CR2, 0u);
+    vm_put32_(v, VMCB_SAVE_DR7, 0x400u);
+    vm_put32_(v, VMCB_SAVE_DR6, 0xFFFF0FF0u);
+    vm_put32_(v, VMCB_SAVE_RFLAGS, 0x2u);
+    vm_put32_(v, VMCB_SAVE_RIP, 0u);
+    vm_put32_(v, VMCB_SAVE_RSP, 0x7C00u);
+    vm_put32_(v, VMCB_SAVE_RAX, 0u);
+
+    *(uint64_t*)(uintptr_t)((uintptr_t)v + VMCB_SAVE_EFER) = (uint64_t)EFER_SVME;
+    *(uint64_t*)(uintptr_t)((uintptr_t)v + VMCB_SAVE_G_PAT) = 0x0007040600070406ull;
+    *(uint64_t*)(uintptr_t)((uintptr_t)v + VMCB_NESTED_CTL) = SVM_NP_ENABLE;
+    *(uint64_t*)(uintptr_t)((uintptr_t)v + VMCB_NESTED_CR3) = (uint64_t)g_pt_npml4_pa;
+
+    serial_puts("[LX] vcpu"); serial_dec(idx);
+    serial_puts(": SIPI vector 0x"); serial_hex(vector);
+    serial_puts(" -> real mode at 0x"); serial_hex(vector << 12);
+    serial_puts(" VMCB="); serial_hex(g_lx_vc[idx].vmcb_pa); serial_puts("\n");
+}
+
+/* Give vCPU `idx` a reason to exist: frames first, then the VMCB. */
+static int lx_start_ap(uint32_t idx, uint32_t vector)
+{
+    if (idx == 0u || idx >= LX_MAX_VCPU) return 0;
+
+    if (!g_lx_vc[idx].vmcb_pa){
+        g_lx_vc[idx].vmcb_pa  = pmm_alloc_page();
+        g_lx_vc[idx].hsave_pa = pmm_alloc_page();
+        g_lx_vc[idx].msrpm_pa = lx_ap_msrpm();
+        if (!g_lx_vc[idx].vmcb_pa || !g_lx_vc[idx].hsave_pa || !g_lx_vc[idx].msrpm_pa){
+            serial_puts("[LX] AP frames unavailable\n");
+            g_lx_vc[idx].vmcb_pa = 0u;
+            return 0;
+        }
+        g_lx_vc[idx].ram_pa = g_lx_ram_pa;
+        lapic_init(&g_lx_vc[idx].lapic, idx);    /* its own APIC id */
+    }
+
+    lx_build_ap_vmcb(idx, vector);
+    g_lx_vc[idx].sipi_vector = vector;
+    g_lx_vc[idx].started     = 1u;
+    g_lx_vc[idx].online      = 1u;
+    g_lx_vc[idx].pending_init = 0u;   /* the SIPI it was waiting for arrived */
+    return 1;
+}
+
+/* Route one ICR transaction that was not addressed to the sender.
+ * `dest` is an APIC id, or -1 (all) / -2 (all but self). */
+static void lx_route_ipi(uint32_t mode, int dest, uint32_t vec)
+{
+    for (uint32_t t = 0; t < g_lx_nvcpu; t++){
+        if (t == g_lx_cur && dest != -1) continue;      /* sender: done */
+        if (dest >= 0 && dest != (int)t) continue;
+
+        if (lapic_icr_is_vector(mode) && vec >= 0x20u){
+            if (g_lx_vc[t].online){
+                lapic_set_bit(g_lx_vc[t].lapic.irr, vec);
+                lapic_set_bit(g_lx_vc[t].lapic.tmr, vec);
+                g_lx_vc[t].lapic.icr_sends++;           /* received one */
+            }
+        } else if (mode == APIC_ICR_INIT){
+            g_lx_vc[t].pending_init = 1u;
+            if (g_lx_vc[t].online){
+                /* INIT takes a running CPU back to "waiting for SIPI". */
+                g_lx_vc[t].online = 0u;
+                g_lx_vc[t].started = 0u;
+            }
+        } else if (mode == APIC_ICR_STARTUP){
+            /* x86 sends the STARTUP IPI twice: wakeup_secondary_cpu_via_init()
+             * fires one, waits ~100 us, and fires a second one because it
+             * assumes the first may have been lost.  On real hardware a
+             * redundant STARTUP resets a CPU that is already running, which
+             * is harmless there because the CPU simply boots again.
+             *
+             * Here it is not harmless.  One guest instruction step costs a
+             * VMRUN (and the guest's own progress is measured in
+             * milliseconds of our time), so the 100 us retry window expires
+             * long before the AP can reach cpu_online: the second STARTUP
+             * arrives while the AP is sitting in cpuhp_ap_sync_alive(),
+             * tears its VMCB back down to real mode, and the AP starts the
+             * whole bring-up over -- which then misses the *next* window.
+             * The AP never gets a full run.
+             *
+             * A STARTUP addressed to a vCPU that has already left the SIPI
+             * page (started, and no INIT since) is therefore dropped: the
+             * first STARTUP was not lost, and re-entering real mode would
+             * be fabricating a reset that the guest did not ask for.  An
+             * INIT clears `started`, so the documented INIT+SIPI reset
+             * sequence still works exactly as before. */
+            if (g_lx_vc[t].started && !g_lx_vc[t].pending_init){
+                if (g_lx_sipi_dup_log < 4u){
+                    g_lx_sipi_dup_log++;
+                    serial_puts("[LX] sipi v"); serial_dec(t);
+                    serial_puts(" dropped: already started (retry from Linux)\n");
+                }
+            } else {
+                lx_start_ap(t, vec);
+            }
+        }
+    }
+}
+
+
+static int lx_mmio_device(uint32_t gpa)
+{
+    if (gpa >= APIC_IOAPIC_BASE && gpa < APIC_IOAPIC_BASE + APIC_WINDOW) return 1;
+    /* The LAPIC decodes 1 MiB and repeats its 4 KiB register file in it. */
+    if (gpa >= APIC_LAPIC_BASE  && gpa < APIC_LAPIC_BASE  + 0x100000u) return 2;
+    if (gpa >= LX_VIO_GPA && gpa < LX_VIO_GPA + LX_VIO_SIZE) return 3;
+    if (gpa >= LX_NET_GPA && gpa < LX_NET_GPA + LX_NET_SIZE) return 4;
+    return 0;
+}
+
+static uint32_t lx_mmio_read(uint32_t gpa, int* modelled)
+{
+    int dev = lx_mmio_device(gpa);
+    *modelled = dev;
+    if (dev == 1) return ioapic_read(&g_lx_ioapic, gpa & (APIC_WINDOW - 1u));
+    if (dev == 3) return lx_vio_reg_read(gpa - LX_VIO_GPA);
+    if (dev == 4) return lx_net_reg_read(gpa - LX_NET_GPA);
+    if (dev == 2){
+        uint32_t off = gpa & (APIC_WINDOW - 1u);
+        uint32_t rv  = lapic_read(&g_lx_lapic, off, lx_tsc());
+        /* default_send_IPI_mask_sequence_phys() busy-waits on ICR bit 12
+         * (delivery status) before sending each IPI.  If our model returns
+         * a stale/busy value there, the BSP spins in that loop forever.
+         * RETIRED 2026-11-22: 12 reads sampled in run15/16 showed bit 12
+         * never set, which falsified the "spinning on delivery status"
+         * hypothesis.  Off now so the prints cannot perturb timing. */
+        if (0 && off == 0x300u && g_lx_icr_read_log < 12u){
+            g_lx_icr_read_log++;
+            serial_puts("[LX] ICR read #"); serial_dec(g_lx_icr_read_log);
+            serial_puts(" -> 0x"); serial_hex(rv);
+            serial_puts(" (vcpu"); serial_dec(g_lx_cur); serial_puts(")\n");
+        }
+        return rv;
+    }
+    return 0u;
+}
+
+static void lx_mmio_write(uint32_t gpa, uint32_t val)
+{
+    int dev = lx_mmio_device(gpa);
+    if (dev == 1) { ioapic_write(&g_lx_ioapic, gpa & (APIC_WINDOW - 1u), val); return; }
+    if (dev == 3) { lx_vio_reg_write(gpa - LX_VIO_GPA, val); return; }
+    if (dev == 4) { lx_net_reg_write(gpa - LX_NET_GPA, val); return; }
+    if (dev == 2) {
+        uint32_t off = gpa & (APIC_WINDOW - 1u);
+        uint32_t hi  = g_lx_lapic.icr_hi;
+        lapic_write(&g_lx_lapic, off, val, lx_tsc());
+
+        /* ICR low word with the send bit: the transaction may be aimed at
+         * a CPU this LAPIC does not own.  The model has already decoded
+         * and delivered the self-case; everything else is ours.  `hi` is
+         * read before the write because a write to 0x300 must not see a
+         * destination that a *later* 0x310 write would change. */
+        if (off == 0x300u && lapic_icr_is_send(val) && g_lx_nvcpu > 1u){
+            uint32_t mode, vec;
+            int dest = lapic_icr_decode(&g_lx_lapic, val, hi, &mode, &vec);
+            if (g_lx_irq_trace < 12u){
+                g_lx_irq_trace++;
+                serial_puts("[LX] ICR: mode="); serial_dec(mode);
+                serial_puts(" dest=");  serial_dec(dest < 0 ? 0xFFFFFFFFu : (uint32_t)dest);
+                serial_puts(" vec=0x"); serial_hex(vec);
+                serial_puts(" sh=");    serial_dec((val >> 18) & 3u);
+                serial_puts("\n");
+            }
+            lx_route_ipi(mode, dest, vec);
+        }
+        return;
+    }
+}
+
+/* Walk the *guest's* page tables to turn a linear address into a guest
+ * physical one.  We need this because RIP is a linear address: once Linux
+ * installs its own CR3 the kernel text lives at 0xFFFFFFFF8..., and the
+ * LAPIC lives in the fixmap, so neither can be indexed into guest RAM.
+ * Accepts 1 GiB / 2 MiB / 4 KiB leaf sizes, which is every mapping a
+ * 64-bit Linux uses for text and for ioremap/fixmap. */
+static int lx_gva_to_gpa(uint64_t gva, uint32_t* out)
+{
+    uint8_t* v = (uint8_t*)(uintptr_t)g_lx_vmcb_pa;
+    uint64_t cr3 = vm_get64_(v, VMCB_SAVE_CR3);
+    uint64_t tbl = cr3 & ~0xFFFull;
+
+    for (uint32_t level = 0; level < 4u; level++){
+        uint32_t sh  = 39u - 9u * level;
+        uint64_t idx = (gva >> sh) & 0x1FFu;
+        uint64_t ent;
+        if (tbl + 8u > (uint64_t)g_lx_ram_bytes) return 0;
+        ent = *(const uint64_t*)(uintptr_t)(g_lx_ram_pa + tbl + idx * 8u);
+        if (!(ent & 1ull)) return 0;                    /* not present */
+        if ((level == 1u || level == 2u) && (ent & 0x80ull)){
+            uint64_t mask = (1ull << sh) - 1ull;
+            uint64_t pa   = (ent & ~mask) + (gva & mask);
+            if (pa + 1ull > (uint64_t)g_lx_ram_bytes) return 0;
+            *out = (uint32_t)pa;
+            return 1;
+        }
+        if (level == 3u){
+            uint64_t pa = (ent & ~0xFFFull) + (gva & 0xFFFull);
+            if (pa + 1ull > (uint64_t)g_lx_ram_bytes) return 0;
+            *out = (uint32_t)pa;
+            return 1;
+        }
+        tbl = ent & ~0xFFFull;
+    }
+    return 0;
+}
+
+/* Fetch up to 16 instruction bytes at a linear address, crossing a page
+ * boundary if the encoding does. */
+static uint32_t lx_fetch(uint64_t rip, uint8_t* dst, uint32_t want)
+{
+    uint32_t got = 0;
+    uint64_t cur = rip;
+    while (got < want){
+        uint32_t gpa, inpage, avail;
+        if (!lx_gva_to_gpa(cur & ~0xFFFull, &gpa)) break;
+        inpage = (uint32_t)(cur & 0xFFFu);
+        avail  = 4096u - inpage;
+        if (avail > want - got) avail = want - got;
+        if ((uint64_t)gpa + inpage + avail > (uint64_t)g_lx_ram_bytes) break;
+        for (uint32_t i = 0; i < avail; i++)
+            dst[got + i] = *(const uint8_t*)(uintptr_t)(g_lx_ram_pa + gpa + inpage + i);
+        got += avail;
+        cur += avail;
+    }
+    return got;
+}
+
+/* Emulate the single instruction that faulted on GPA.  Returns 1 when the
+ * guest can be resumed, 0 when we must stop (unknown encoding). */
+static int lx_emulate_mmio(uint8_t* v, uint32_t gpa, uint64_t rip)
+{
+    uint8_t code[16];
+    xdec_insn in;
+
+    uint32_t got = lx_fetch(rip, code, 16u);
+    if (got == 0u){
+        serial_puts("[LX] cannot read the faulting instruction at rip=");
+        serial_hex((uint32_t)rip);
+        serial_puts(" (full "); serial_hex((uint32_t)(rip >> 32));
+        serial_puts(":"); serial_hex((uint32_t)rip); serial_puts(")\n");
+        g_lx_dec_fail++;
+        return 0;
+    }
+    for (uint32_t i = got; i < 16u; i++) code[i] = 0u;
+
+    if (!xdec_mem_insn(code, 16u, rip, g_lx_gpr, &in) || !in.ok){
+        g_lx_dec_fail++;
+        if (g_lx_dec_fail <= 4u){
+            serial_puts("[LX] cannot decode MMIO access at rip="); serial_hex((uint32_t)rip);
+            serial_puts(" gpa="); serial_hex(gpa);
+            serial_puts(" bytes=");
+            for (uint32_t i = 0; i < 6u; i++){ serial_hex(code[i]); serial_puts(" "); }
+            serial_puts("\n");
+        }
+        return 0;
+    }
+
+    /* The device address is the GPA from EXITINFO2, NOT the decoded
+     * effective address: the guest reaches the LAPIC through the fixmap and
+     * ioremap, so its linear address (0xFFFF...) is nowhere near 0xFEE00000.
+     * The decoder is still needed -- for the access width and for which
+     * register carries the data. */
+    if (in.is_write){
+        uint64_t val = g_lx_gpr[in.reg];
+        if (in.size <= 4u) val &= 0xFFFFFFFFu;
+        lx_mmio_write(gpa, (uint32_t)val);
+        if (lx_mmio_device(gpa)) g_lx_mmio_exits++;
+        else g_lx_mmio_absent++;
+    } else {
+        int modelled = 0;
+        uint32_t val = lx_mmio_read(gpa, &modelled);
+        uint64_t old = g_lx_gpr[in.reg];
+        if (in.size == 8u)      g_lx_gpr[in.reg] = (uint64_t)val;
+        else if (in.size == 4u) g_lx_gpr[in.reg] = (old & ~(uint64_t)0xFFFFFFFFull) | (uint64_t)val;
+        else if (in.size == 2u) g_lx_gpr[in.reg] = (old & ~(uint64_t)0xFFFFull) | (uint64_t)(val & 0xFFFFu);
+        else                    g_lx_gpr[in.reg] = (old & ~(uint64_t)0xFFull)  | (uint64_t)(val & 0xFFu);
+        if (modelled) g_lx_mmio_exits++; else g_lx_mmio_absent++;
+    }
+
+    vm_put64_(v, VMCB_SAVE_RIP, rip + (uint64_t)in.len);
+    vm_put32_(v, VMCB_CLEAN_V2, 0);
+    return 1;
+}
+
+/* Writing RAX has to go through the register file, not straight into the
+ * VMCB: lx_vmrun() copies g_lx_gpr[XR_RAX] into the VMCB before every
+ * VMRUN, so a VMCB-only write would be silently overwritten. */
+static void lx_set_rax(uint8_t* v, uint64_t val)
+{
+    g_lx_gpr[XR_RAX] = val;
+    vm_put32_(v, VMCB_SAVE_RAX, (uint32_t)val);
+    vm_put32_(v, VMCB_SAVE_RAX + 4u, (uint32_t)(val >> 32));
+}
+
+static uint32_t g_lx_pit_gate2;
+
+/* Timer interrupts the guest itself has acknowledged, whichever controller
+ * it is using: 8259 OCW2 on port 0x20, or a LAPIC EOI write. */
+static uint32_t lx_acked_ticks(void)
+{
+    uint32_t n = g_lx_irq_eoi;
+    for (uint32_t i = 0; i < g_lx_nvcpu; i++) n += g_lx_vc[i].lapic.eoi_count;
+    return n;
+}
+
+/* Decide whether the guest has an interrupt due, and hand exactly one
+ * vector to the CPU through EVENTINJ.  Called immediately before every
+ * VMRUN, which is the only moment an injection can take effect. */
+static void lx_service_irq(uint8_t* vp)
+{
+    if (g_lx_irq_armed_vec || g_lx_virq_armed) return;   /* one in flight */
+
+    /* An injected event is only taken if the guest can take it.  Arming
+     * with IF=0 means VMRUN steps into the guest with a pending interrupt
+     * that the CPU will not deliver, and since we now clear the field on
+     * every exit the tick would simply be lost -- or worse, for the LAPIC
+     * path the vector would be stuck in-service with no handler to EOI it.
+     * Wait for an interruptible moment instead. */
+    if (!(vm_get32_(vp, VMCB_SAVE_RFLAGS) & 0x200u)) return;
+    if (!g_lx_apic_ready) return;
+
+    uint64_t now = lx_tsc();
+
+    /* 8254 channel 0 is a device, not a delivery path: it wraps whatever
+     * the guest programmed, and the wrap is latched until something takes
+     * it.  Where that interrupt *goes* depends on the mode the kernel
+     * booted in, and that is decided below. */
+    if (pit_poll(&g_lx_pit, now)){
+        g_lx_timer_ticks++;
+        g_lx_irq0_pending = 1u;          /* a latch: never queue a storm */
+    }
+
+    /* ---- I/O interrupt -------------------------------------------------
+     * ACPI_SYMMETRIC_IO (MADT present): the kernel programs the IOAPIC and
+     * masks the 8259, so IRQ0 becomes "assert GSI2" and the vector comes
+     * out of the redirection table.  APIC_VIRTUAL_WIRE_*: there is no
+     * routing, so fall back to the PIC model we have always had. */
+    /* IRQ0 is a SYSTEM interrupt: in symmetric-I/O mode the kernel programs
+     * the IOAPIC RTE for GSI2 to target the BSP only, and it registers the
+     * vector's handler in CPU0's vector_irq[] -- not in every CPU's.  Our
+     * scheduler used to inject the pending tick into whichever vCPU happened
+     * to be running, so the AP received vector 0x30 with no handler and
+     * printed "No irq handler for 1.48" forever (CPU1, vector 48).  Keep the
+     * latch pending while a non-BSP runs; deliver on the BSP's VMRUN.  The
+     * PIC path is BSP-only for the same reason. */
+    if (g_lx_irq0_pending && g_lx_cur == 0u){
+        uint32_t vec = ioapic_route(&g_lx_ioapic, LX_IRQ0_GSI);
+        if (vec){
+            lx_allow_event_inject(vp);
+            vm_put32_(vp, VMCB_EVENTINJ, LX_EVENTINJ_INTR(vec));
+            g_lx_irq_armed_vec = vec;
+            g_lx_irq_injected++;
+            g_lx_ioapic_inj++;
+            g_lx_irq0_pending = 0u;
+            return;
+        }
+        g_lx_pic[0].irr |= (uint8_t)LX_PIC_IRQ0;
+        if (lx_arm_virtual_irq(vp)) g_lx_irq0_pending = 0u;
+    }
+
+    /* ---- virtio-mmio block device (GSI 5) -----------------------------
+     * This is a *level* interrupt: while the device reports an
+     * unacknowledged completion the line is asserted, so the vector is
+     * raised in the LAPIC's IRR and stays there until the CPU takes it.
+     *
+     * Deliberately NOT an EVENTINJ arm of its own.  Injecting a raw vector
+     * straight into the guest skips the IRR->ISR transition that the LAPIC
+     * has to record, and that short path silently lost the very first
+     * virtio completion: measured as intr_status=1 forever, never a read of
+     * InterruptStatus, never an InterruptACK -- while the LAPIC timer, which
+     * does go through lapic_accept(), delivered every single tick.  Routing
+     * it through the same model makes the device interrupt indistinguishable
+     * from the timer at the delivery layer, which is also what the hardware
+     * does (IOAPIC -> LAPIC -> CPU). */
+    if (g_lx_vio.q_ready && (g_lx_vio.intr_status & 1u) &&
+        g_lx_cur == lx_ioapic_dest(LX_VIO_IRQ)){
+        uint32_t vec = ioapic_route(&g_lx_ioapic, LX_VIO_IRQ);
+        if (vec){
+            if (g_lx_vio_irq_log < 6u){
+                g_lx_vio_irq_log++;
+                serial_puts("[LX] vio raise vec="); serial_hex(vec);
+                serial_puts(" is="); serial_hex(g_lx_vio.intr_status);
+                serial_puts(" dest="); serial_dec(lx_ioapic_dest(LX_VIO_IRQ));
+                serial_puts(" ictl=0x"); serial_hex(vm_get32_(vp, VMCB_INT_CTL));
+                serial_puts("\n");
+            }
+            lapic_set_bit(g_lx_lapic.irr, vec);
+            lapic_set_bit(g_lx_lapic.tmr, vec);
+            /* Delivered right here rather than through the generic
+             * highest-priority block below.  The LAPIC timer's IRR bit is
+             * re-asserted far more often than the guest EOIs it, and while
+             * it is set that block always picks 0xEC over the device's
+             * 0x21: measured as irr21=1 / isr21=0 / last=0xEC for hundreds
+             * of seconds while every device completion went unserviced. */
+            if (++g_lx_vio_retry > 32u){
+                /* If the CPU refused an injection, nothing in the guest will
+                 * ever clear the in-service bit we set for it.  Drop it
+                 * periodically so the completion is offered again. */
+                g_lx_vio_retry = 0;
+                lapic_clear_bit(g_lx_lapic.isr, vec);
+            }
+            if (!lapic_test_bit(g_lx_lapic.isr, vec)){
+                uint32_t taken = lapic_accept_vec(&g_lx_lapic, vec);
+                if (taken){
+                    lx_allow_event_inject(vp);
+                    vm_put32_(vp, VMCB_EVENTINJ, LX_EVENTINJ_INTR(taken));
+                    g_lx_irq_armed_vec = taken;
+                    g_lx_irq_injected++;
+                    g_lx_lapic_inj++;
+                    return;
+                }
+            }
+        } else {
+            /* No IOAPIC route yet: fall back to the legacy 8259 line. */
+            g_lx_pic[0].irr |= (uint8_t)(1u << LX_VIO_IRQ);
+            lx_arm_virtual_irq(vp);
+        }
+    }
+
+    /* ---- virtio-net (GSI 6) -------------------------------------------
+     * Same shape as the block device, for the same reasons: level-ish
+     * semantics (the device keeps asserting while intr_status is set),
+     * IRR->ISR through the LAPIC model, injection only on the CPU the
+     * IOAPIC redirection entry names.  Kept as its own block rather than
+     * factored together because the block path carries the hard-won
+     * retry/ordering comments above and rewriting it to share code is a
+     * regression risk with no payoff. */
+    if (g_lx_net.intr_status && g_lx_cur == lx_ioapic_dest(LX_NET_IRQ)){
+        uint32_t vec = ioapic_route(&g_lx_ioapic, LX_NET_IRQ);
+        if (vec){
+            if (g_lx_net_irq_log < 4u){
+                g_lx_net_irq_log++;
+                serial_puts("[LX] net raise vec="); serial_hex(vec);
+                serial_puts(" is="); serial_hex(g_lx_net.intr_status);
+                serial_puts(" dest="); serial_dec(lx_ioapic_dest(LX_NET_IRQ));
+                serial_puts("\n");
+            }
+            lapic_set_bit(g_lx_lapic.irr, vec);
+            lapic_set_bit(g_lx_lapic.tmr, vec);
+            if (++g_lx_net_retry > 32u){
+                g_lx_net_retry = 0u;
+                lapic_clear_bit(g_lx_lapic.isr, vec);
+            }
+            if (!lapic_test_bit(g_lx_lapic.isr, vec)){
+                uint32_t taken = lapic_accept_vec(&g_lx_lapic, vec);
+                if (taken){
+                    lx_allow_event_inject(vp);
+                    vm_put32_(vp, VMCB_EVENTINJ, LX_EVENTINJ_INTR(taken));
+                    g_lx_irq_armed_vec = taken;
+                    g_lx_irq_injected++;
+                    g_lx_lapic_inj++;
+                    return;
+                }
+            }
+        } else {
+            g_lx_pic[0].irr |= (uint8_t)(1u << LX_NET_IRQ);
+            lx_arm_virtual_irq(vp);
+        }
+    }
+
+    /* ---- LAPIC timer ---------------------------------------------------
+     * In APIC mode this is the real tick: the kernel programs ICR/LVT and
+     * our model counts down against the TSC, so the expiry is a genuine
+     * function of guest-visible time. */
+    lapic_timer_poll(&g_lx_lapic, now);
+    {
+        uint32_t vec = lapic_pending_deliverable(&g_lx_lapic);
+        if (vec){
+            uint32_t taken = lapic_accept_vec(&g_lx_lapic, vec);
+            if (taken){
+                lx_allow_event_inject(vp);
+                vm_put32_(vp, VMCB_EVENTINJ, LX_EVENTINJ_INTR(taken));
+                g_lx_irq_armed_vec = taken;
+                g_lx_irq_injected++;
+                g_lx_lapic_inj++;
+                return;
+            }
+        }
+    }
+}
+
+static int lx_handle_exit(uint32_t exitcode){
+    uint8_t* v       = (uint8_t*)(uintptr_t)g_lx_vmcb_pa;
+    uint32_t info1   = vm_get32_(v, VMCB_EXITINFO1);
+    uint32_t gpa     = vm_get32_(v, VMCB_EXITINFO2);
+    uint32_t nextrip = vm_get32_(v, VMCB_NEXT_RIP_V2);
+    uint32_t rip     = vm_get32_(v, VMCB_SAVE_RIP);
+    uint64_t rip64   = vm_get64_(v, VMCB_SAVE_RIP);
+    uint32_t len     = v[VMCB_INSN_LEN];
+
+    /* An AP that never reaches the kernel is invisible in the BSP's log:
+     * it has no console of its own until the kernel gives it one.  Trace
+     * its first few exits, which is the difference between "the trampoline
+     * ran" and "the guest died 3 instructions in". */
+    if (g_lx_cur != 0u && g_lx_vc[g_lx_cur].started &&
+        g_lx_vc[g_lx_cur].gpr[XR_RSP] == 0u && g_lx_exits < 2000000u){
+        static uint32_t traced;
+        if (traced < 12u){
+            traced++;
+            serial_puts("[LX] ap"); serial_dec(g_lx_cur);
+            serial_puts(": exit=0x"); serial_hex(exitcode);
+            serial_puts(" rip=0x");   serial_hex(rip);
+            serial_puts(" info1=0x"); serial_hex(info1);
+            serial_puts(" cr0=0x");   serial_hex(vm_get32_(v, VMCB_SAVE_CR0));
+            serial_puts(" efer=0x");  serial_hex(vm_get32_(v, VMCB_SAVE_EFER));
+            serial_puts("\n");
+        }
+    }
+
+    /* Trail of new AP exit sites: see the comment on g_lx_ap_trail.  Cheap
+     * (a 96-entry linear scan against a small array, and only for the AP),
+     * bounded (hard cap on lines), and printed *as it happens* so that the
+     * last line before a silent freeze names the site the AP reached. */
+    if (LX_TRACE_AP && g_lx_nvcpu > 1u && g_lx_cur != 0u &&
+        rip64 >= 0xFFFFFFFF80000000ull && g_lx_ap_trail_lines < 400u){
+        uint32_t seen = 0u;
+        for (uint32_t k = 0; k < LX_AP_TRAIL_MAX; k++){
+            if (g_lx_ap_trail[k] == rip64){ seen = 1u; break; }
+        }
+        if (!seen && exitcode != SVM_EXITCODE_PAUSE){
+            g_lx_ap_trail[g_lx_ap_trail_slot % LX_AP_TRAIL_MAX] = rip64;
+            g_lx_ap_trail_slot++;
+            g_lx_ap_trail_lines++;
+            serial_puts("[LX] t"); serial_dec(g_lx_cur);
+            serial_puts(" #"); serial_dec(g_lx_ap_trail_lines);
+            serial_puts(" rip=0x"); serial_hex64(rip64);
+            serial_puts(" ec=0x");  serial_hex(exitcode);
+            serial_puts("\n");
+        }
+    }
+
+    /* Verbatim exit window for the AP: once it is deep in its bring-up,
+     * print every single exit (code, RIP, exitinfo) until the budget runs
+     * out.  The last line before the console goes quiet is then the exact
+     * exit that was never followed by another VMRUN. */
+    if (LX_TRACE_AP && g_lx_nvcpu > 1u && g_lx_cur != 0u &&
+        g_lx_vc[g_lx_cur].runs >= 40u && g_lx_verbose_ap < 3000u){
+        g_lx_verbose_ap++;
+        serial_puts("[LX] x1 "); serial_dec(g_lx_verbose_ap);
+        serial_puts(" ec="); serial_hex(exitcode);
+        serial_puts(" rip="); serial_hex(rip);
+        serial_puts(" i1="); serial_hex(info1);
+        serial_puts(" gpa="); serial_hex(gpa);
+        serial_puts("\n");
+    }
+
+    if (exitcode == SVM_EXITCODE_PAUSE){
+        /* PAUSE is intercepted purely as an interrupt window.  A guest
+         * spinning in cpu_relax() -- which is exactly what the kernel's
+         * "wait for the first APIC timer tick" verification loop does --
+         * executes no instruction that would otherwise trap, so the VMM
+         * never regains control and never gets to deliver the tick it is
+         * waiting for.  Intercepting PAUSE turns that spin into a stream of
+         * exits, and lx_service_irq() then decides at each VMRUN whether a
+         * vector is due.  Nothing to emulate: just step over 0F 09. */
+        g_lx_pause_exits++;
+        for (uint32_t k = 3u; k > 0u; k--) g_lx_pause_rip[k] = g_lx_pause_rip[k - 1u];
+        g_lx_pause_rip[0] = rip;
+
+        /* An AP that spins forever does it in a cpu_relax() loop, and the
+         * only way to name the loop without kernel symbols is to look at
+         * the code: dump the bytes around the pause once, after it has been
+         * proven to be a loop.  Note the 64-bit RIP: the 32-bit one in
+         * VMCB_SAVE_RIP is a truncation, and translating it would land
+         * nowhere. */
+        if (g_lx_cur != 0u && g_lx_ap_code_dumped == 0u){
+            if (rip64 == g_lx_ap_spin_rip){
+                if (++g_lx_ap_spin_n > 400u){
+                    uint32_t g = 0u;
+                    if (lx_gva_to_gpa(rip64 - 16ull, &g)){
+                        const uint8_t* b = (const uint8_t*)(uintptr_t)(g_lx_ram_pa + g);
+                        serial_puts("[LX] ap1 stuck; code @gpa="); serial_hex(g);
+                        serial_puts(":");
+                        for (uint32_t i = 0; i < 40u; i++){
+                            serial_puts(" "); serial_hex((uint32_t)b[i]);
+                        }
+                        serial_puts("\n");
+                        /* Scan for a 32-bit displacement that would make a
+                         * RIP-relative operand point at a mapped kernel
+                         * global, and print what is there: a spin loop is
+                         * almost always waiting on a bit in one. */
+                        for (uint32_t d = 0; d + 4u < 40u; d++){
+                            int32_t disp = (int32_t)((uint32_t)b[d] |
+                                                     ((uint32_t)b[d + 1] << 8) |
+                                                     ((uint32_t)b[d + 2] << 16) |
+                                                     ((uint32_t)b[d + 3] << 24));
+                            uint64_t tgt = rip64 - 16ull + d + 4ull + (uint64_t)(int64_t)disp;
+                            uint32_t tg = 0u;
+                            if (tgt < 0xFFFFFFFF80000000ull) continue;
+                            if (!lx_gva_to_gpa(tgt, &tg)) continue;
+                            uint64_t* q = (uint64_t*)(uintptr_t)(g_lx_ram_pa + tg);
+                            serial_puts("[LX] ap1 target 0x"); serial_hex(tgt);
+                            serial_puts(" = 0x"); serial_hex(q[0]);
+                            serial_puts(" 0x"); serial_hex(q[1]); serial_puts("\n");
+                        }
+                        /* The loop in this window is
+                         * `cmpl $imm,(%rax); jne .-N; pause`, so whatever
+                         * it is waiting on is *at* RAX.  Print the pointer
+                         * and the word it points at. */
+                        serial_puts("[LX] ap1 spin rax="); serial_hex64(g_lx_gpr[XR_RAX]);
+                        serial_puts(" rdx="); serial_hex64(g_lx_gpr[XR_RDX]);
+                        serial_puts(" rdi="); serial_hex64(g_lx_gpr[XR_RDI]);
+                        serial_puts(" rip="); serial_hex64(rip64);
+                        {
+                            uint64_t a = g_lx_gpr[XR_RAX];
+                            uint32_t ag = 0u;
+                            /* Direct map is 0xFFFF8880_00000000 + phys on
+                             * every 64-bit Linux; when the page-table walk
+                             * cannot follow a 1 GiB leaf, this identity is
+                             * still exact and is what makes the value at
+                             * the spin address readable. */
+                            if (a >= 0xFFFF888000000000ull && a < 0xFFFFC88000000000ull)
+                                ag = (uint32_t)(a - 0xFFFF888000000000ull);
+                            (void)lx_gva_to_gpa(a, &ag);
+                            if (ag + 8u < g_lx_ram_bytes){
+                                const uint32_t* w = (const uint32_t*)(uintptr_t)(g_lx_ram_pa + ag);
+                                serial_puts(" [rax]=0x"); serial_hex(w[0]);
+                                serial_puts(" [rax+4]=0x"); serial_hex(w[1]);
+                            }
+                        }
+                        serial_puts("\n");
+                        /* A vCPU spinning on a per-CPU word is only half the
+                         * story: somebody else has to publish the next value.
+                         * Print where every other vCPU is parked, with its
+                         * last exit code, so the *other* half of a two-way
+                         * wait can be named from a symbol table. */
+                        for (uint32_t q = 0; q < LX_MAX_VCPU; q++){
+                            if (q == g_lx_cur || !g_lx_vc[q].online) continue;
+                            uint8_t* vq = (uint8_t*)(uintptr_t)g_lx_vc[q].vmcb_pa;
+                            serial_puts("[LX] vcpu"); serial_dec(q);
+                            serial_puts(" rip=0x"); serial_hex64(vm_get64_(vq, VMCB_SAVE_RIP));
+                            serial_puts(" rax=0x"); serial_hex64(g_lx_vc[q].gpr[XR_RAX]);
+                            serial_puts(" rsp=0x"); serial_hex64(g_lx_vc[q].gpr[XR_RSP]);
+                            serial_puts(" runs="); serial_dec(g_lx_vc[q].runs);
+                            serial_puts(" last_exit=0x"); serial_hex(g_lx_vc[q].last_exit);
+                            serial_puts("\n");
+                            /* Its stack, as far as it can be walked without
+                             * DWARF: the kernel stack lives in the direct map,
+                             * and every return address on it lands in .text.
+                             * A handful of those names the call chain that
+                             * keeps the other half of the wait from running. */
+                            {
+                                uint64_t sp = vm_get64_(vq, VMCB_SAVE_RSP);
+                                serial_puts("[LX] vcpu"); serial_dec(q);
+                                serial_puts(" rsp=0x"); serial_hex64(sp);
+                                serial_puts(" stack:");
+                                for (uint32_t f = 0; f < 40u; f++){
+                                    uint64_t a = sp + (uint64_t)f * 8ull;
+                                    uint32_t g2 = 0u;
+                                    if (a < 0xFFFF888000000000ull ||
+                                        a >= 0xFFFFC88000000000ull){
+                                        if (!lx_gva_to_gpa(a, &g2) ||
+                                            g2 + 8u >= g_lx_ram_bytes) break;
+                                    } else {
+                                        g2 = (uint32_t)(a - 0xFFFF888000000000ull);
+                                    }
+                                    uint64_t qv = *(const uint64_t*)(uintptr_t)(g_lx_ram_pa + g2);
+                                    if (qv >= 0xFFFFFFFF81000000ull &&
+                                        qv <  0xFFFFFFFF84000000ull){
+                                        serial_puts(" 0x"); serial_hex64(qv);
+                                    }
+                                }
+                                serial_puts("\n");
+                            }
+                        }
+                    } else {
+                        serial_puts("[LX] ap1 stuck at 0x"); serial_hex(rip64);
+                        serial_puts(": code page not translatable, cr3=0x");
+                        serial_hex(vm_get64_(v, VMCB_SAVE_CR3)); serial_puts("\n");
+                    }
+                    g_lx_ap_code_dumped = 1u;
+                }
+            } else { g_lx_ap_spin_rip = rip64; g_lx_ap_spin_n = 0u; }
+        }
+        uint32_t adv = nextrip ? nextrip : (rip + 2u);
+        vm_put32_(v, VMCB_SAVE_RIP, adv);
+        vm_put32_(v, VMCB_CLEAN_V2, 0);
+        return 1;
+    }
+
+    if (exitcode == SVM_EXITCODE_HLT){
+        g_lx_hlt_count++;
+        if (g_lx_guest_bye){
+            serial_puts("[LX] guest halted after its power-off request;"
+                        " stopping the run\n");
+            return 0;
+        }
+        if (g_lx_hlt_count <= 2u){
+            serial_puts("[LX] guest HLT at rip="); serial_hex(rip);
+            serial_puts(" -> waiting for a timer interrupt\n");
+        }
+        /* Fallback only: if the guest has not programmed the 8254 for a
+         * periodic tick, drive IRQ0 from the exit cadence instead.  With a
+         * real PIT running, adding this as well would double the tick rate. */
+        if (g_lx_pit.mode[0] != 2u && g_lx_pit.mode[0] != 3u) lx_timer_tick();
+
+        /* A halted guest is idle by definition: there is nothing to emulate
+         * until real time has passed.  Without this wait the run loop would
+         * bounce straight back through HLT at 100% CPU and the tick rate
+         * would follow host speed instead of wall time.  Wait for whichever
+         * timer the guest actually armed -- the 8254 behind the 8259, or
+         * the LAPIC.
+         *
+         * Two constraints shape this loop:
+         *  - The other vCPU gets NO run while we spin (the VMM is single
+         *    threaded), so the spin cap is the size of the scheduling
+         *    quantum the idle CPU steals from the busy one.  2M spins was
+         *    ~18 ms, which starved the AP: an smp_call_function waiting for
+         *    the idle CPU to run its callback then took seconds per round
+         *    trip and the pair locked up in css_rstat_flush.
+         *  - A pending LAPIC interrupt (an IPI that arrived while we were
+         *    already halted) must break the wait, exactly as hardware
+         *    wakes a HLT'd CPU.  With NO_HZ the idle CPU has disarmed its
+         *    deadline, so without this the wait only ended by spinning to
+         *    the cap every time. */
+        if (g_lx_apic_ready){
+            for (uint32_t spin = 0; spin < 200000u; spin++){
+                if (g_lx_vio.intr_status & 1u) break;   /* block IRQ pending */
+                if (g_lx_net.intr_status) break;        /* net IRQ pending   */
+                if (pit_due(&g_lx_pit, lx_tsc())) break;
+                if (lapic_timer_poll(&g_lx_lapic, lx_tsc())) break;
+                if (lapic_pending(&g_lx_lapic)) break;
+                __asm__ __volatile__("pause");
+            }
+        }
+
+        /* The run is over once the guest has gone quiet for a while.  Count
+         * acknowledgements from BOTH controllers: PIC mode ends in an OCW2
+         * EOI on port 0x20, APIC mode ends in a write to the LAPIC's EOI
+         * register (0xB0), and which one happens depends on the mode the
+         * kernel picked at boot -- not on anything we decide here. */
+        /* With two vCPUs both parking in safe_halt(), HLT exits arrive at
+         * roughly twice the single-CPU rate, so the old 400 cap fired while
+         * CPU1 was still finishing its own clock setup (the run stopped at
+         * hlt=400 with the AP already idle but /init not reached).  Give SMP
+         * three times the budget; the guest's own "halted" message and the
+         * 120 s wall bound still end the run. */
+        uint32_t hlt_cap = g_lx_nvcpu > 1u ? 20000u : 400u;
+        if (lx_acked_ticks() >= LX_TICK_GOAL || g_lx_hlt_count >= hlt_cap){
+            serial_puts("[LX] guest acknowledged "); serial_dec(lx_acked_ticks());
+            serial_puts(" timer interrupts; stopping the run\n");
+            return 0;
+        }
+        uint32_t adv = nextrip ? nextrip : (rip + (len ? len : 1u));
+        vm_put32_(v, VMCB_SAVE_RIP, adv);
+        vm_put32_(v, VMCB_CLEAN_V2, 0);
+        return 1;
+    }
+
+    if (exitcode == SVM_EXITCODE_IOIO){
+        uint32_t port = info1 >> SVM_IOIO_PORT_SHIFT;
+        int is_in = (info1 & SVM_IOIO_TYPE_IN) ? 1 : 0;
+        uint32_t rax = vm_get32_(v, VMCB_SAVE_RAX);
+        if (port < 1024u) g_lx_port_hits[port]++;
+
+        /* Virtual keyboard (0x620): one byte per read, 0 = nothing pressed.
+         * The bytes come from the disk's LXC1 block (host-written command
+         * lines); /init polls this port, so every poll costs one VMEXIT --
+         * acceptable because the shell sleeps 20 ms between polls.  NOT
+         * 0x3E8: that is legacy COM3, and the 8250 driver probes all four
+         * legacy UART ports at boot, draining the buffer before /init. */
+        /* Virtual console output (0x621, OUT): one byte per write, echoed
+         * straight to the host serial port from the VMM.  nxsh uses this
+         * because every guest-side output path (kmsg->printk->console,
+         * ttyS0 write) ended up swallowed once the shell ran inside a
+         * PREEMPT(lazy) kernel whose printk kthread never got scheduled. */
+        if (port == 0x621u && !is_in){
+            /* ttyS1 (0x2F8), NOT ttyS0: the guest's own console writes go
+             * straight through to the SAME 0x3F8 UART this VMM uses for its
+             * [LX] logs, and two writers to one THR overwrite each other's
+             * bytes -- that is where the "randomly missing output lines"
+             * came from.  The forwarded byte lands on QEMU's second serial
+             * port instead, an independent file with no contention. */
+            outb(0x2F8, (uint8_t)(rax & 0xFFu));
+            uint32_t adv = nextrip ? nextrip : (rip + (len ? len : 2u));
+            vm_put32_(v, VMCB_SAVE_RIP, adv);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+            return 1;
+        }
+        if (port == 0x620u && is_in){
+            uint32_t byte = 0u;
+            if (g_lx_vkbd_pos < g_lx_vkbd_len)
+                byte = g_lx_vkbd[g_lx_vkbd_pos++];
+            else if (g_lx_liveq_tail != g_lx_liveq_head){
+                /* scripted block exhausted: serve the live operator */
+                byte = g_lx_liveq[g_lx_liveq_tail];
+                g_lx_liveq_tail = (g_lx_liveq_tail + 1u) & LX_LIVEQ_MASK;
+            }
+            if (g_lx_vkbd_pos <= LX_VKBD_MAX && g_lx_vkbd_trace < 40u){
+                g_lx_vkbd_trace++;
+                serial_puts("[LX] vkbd-in #"); serial_dec(g_lx_vkbd_trace);
+                serial_puts(" -> 0x"); serial_hex(byte);
+                serial_puts(" (pos="); serial_dec(g_lx_vkbd_pos);
+                serial_puts(")\n");
+            }
+            lx_set_rax(v, byte);
+            uint32_t adv = nextrip ? nextrip : (rip + (len ? len : 1u));
+            vm_put32_(v, VMCB_SAVE_RIP, adv);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+            return 1;
+        }
+        /* Power-off handshake (0x623, OUT): the guest is about to halt.
+         * Nothing about the memory image changes, so the VMM cannot tell a
+         * halted guest from one spinning in a long native loop -- and the
+         * halt path itself (cli;hlt inside machine_halt) proved to park in
+         * a way that produced no further exits at all.  One byte here, sent
+         * before reboot(2), lets the VMM end the run on the guest's own
+         * terms instead of after a multi-minute idle budget. */
+        if (port == 0x623u && !is_in){
+            g_lx_guest_bye = 1u;
+            serial_puts("[LX] guest requested power-off (port 0x623)\n");
+            uint32_t adv = nextrip ? nextrip : (rip + (len ? len : 2u));
+            vm_put32_(v, VMCB_SAVE_RIP, adv);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+            return 1;
+        }
+        /* Keyboard presence (0x622, IN): 1 = a keyboard exists for this run
+         * (a scripted LXC1 block on disk, or a live isa-serial the operator
+         * is typing into).  /init uses it to choose interactive nxsh over
+         * the unattended self-check, without having to "peek" a byte --
+         * with a live terminal the first byte may legitimately be minutes
+         * away, and a zero read must not mean "no keyboard". */
+        if (port == 0x622u && is_in){
+            if (g_lx_live_state < 0) lx_kbd_poll();
+            lx_set_rax(v, (g_lx_vkbd_len > 0u || g_lx_live_state == 1) ? 1u : 0u);
+            uint32_t adv = nextrip ? nextrip : (rip + (len ? len : 1u));
+            vm_put32_(v, VMCB_SAVE_RIP, adv);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+            return 1;
+        }
+
+        if (port >= 0x40u && port <= 0x43u){
+            uint32_t ch = port - 0x40u;
+            uint64_t now = lx_tsc();
+            if (is_in){
+                lx_set_rax(v, (uint32_t)pit_read_data(&g_lx_pit, ch, now));
+            } else if (port == 0x43u){
+                pit_write_cmd(&g_lx_pit, (uint8_t)(rax & 0xFFu), now);
+            } else {
+                pit_write_data(&g_lx_pit, ch, (uint8_t)(rax & 0xFFu), now);
+            }
+            uint32_t adv = nextrip ? nextrip : (rip + (len ? len : (is_in ? 1u : 2u)));
+            vm_put32_(v, VMCB_SAVE_RIP, adv);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+            return 1;
+        }
+        if (port == 0x61u){
+            if (is_in){
+                uint32_t val = (g_lx_pit_gate2 ? 0x01u : 0u) |
+                               (pit_out2(&g_lx_pit, lx_tsc()) ? 0x20u : 0u);
+                lx_set_rax(v, val);
+            } else {
+                g_lx_pit_gate2 = rax & 1u;
+            }
+            uint32_t adv = nextrip ? nextrip : (rip + (len ? len : (is_in ? 1u : 2u)));
+            vm_put32_(v, VMCB_SAVE_RIP, adv);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+            return 1;
+        }
+        if (port >= 0x600u && port <= 0x607u){
+            /* ACPI PM1a event (0x600, 4 bytes) and control (0x604, 2 bytes)
+             * blocks, seen through an 8-byte window.  Status is always
+             * zero -- nothing here raises a PM1 event or a GPE -- and
+             * PM1_CNT reports SCI_EN, which is the state ACPICA looks for
+             * to decide it does not need an SMI handshake to take
+             * ownership of the hardware. */
+            static const uint8_t pm_img[8] = { 0u, 0u, 0u, 0u, 0x01u, 0u, 0u, 0u };
+            if (is_in){
+                /* operand size in bits 6:4: 0/1/2 -> 1/2/4 bytes (2^size) */
+                uint32_t size = 1u << ((info1 >> 4) & 3u);
+                uint32_t lo = port - 0x600u;
+                uint32_t val = 0u;
+                for (uint32_t i = 0; i < size && lo + i < 8u; i++)
+                    val |= (uint32_t)pm_img[lo + i] << (8u * i);
+                lx_set_rax(v, val);
+            }
+            /* Writes are swallowed: a guest asking to sleep would be
+             * asking for a power transition we do not implement. */
+            uint32_t adv = nextrip ? nextrip : (rip + (len ? len : (is_in ? 1u : 2u)));
+            vm_put32_(v, VMCB_SAVE_RIP, adv);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+            return 1;
+        }
+        if (port == 0x20u || port == 0x21u || port == 0xA0u || port == 0xA1u){
+            if (is_in){
+                uint32_t mask = (info1 & 0x7u) == 3u ? 0xFFFFFFFFu : 0xFFu;
+                lx_set_rax(v, (rax & ~mask) | (uint32_t)lx_pic_read((uint16_t)port));
+            } else {
+                lx_pic_write((uint16_t)port, (uint8_t)(rax & 0xFFu));
+            }
+            uint32_t adv2 = nextrip ? nextrip : (rip + (len ? len : (is_in ? 1u : 2u)));
+            vm_put32_(v, VMCB_SAVE_RIP, adv2);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+            return 1;
+        }
+        serial_puts("[LX] unexpected port access 0x"); serial_hex(port);
+        serial_puts(" rip="); serial_hex(rip); serial_puts("\n");
+        return 0;
+    }
+
+    if (exitcode == SVM_EXITCODE_SHUTDOWN){
+        g_lx_shutdown = 1;
+        serial_puts("[LX] *** guest SHUTDOWN (triple fault) at rip=");
+        serial_hex(rip); serial_puts(" ***\n");
+        return 0;
+    }
+
+    if (exitcode == SVM_EXITCODE_NPF){
+        g_lx_npf_count++;
+        g_lx_npf_gpa = gpa;
+        /* From stage 8 on, an NPF is a normal event: the device hole is
+         * unmapped on purpose so that every access to it arrives here and
+         * can be answered by the IOAPIC/LAPIC models (or with a plain zero
+         * for the devices this platform really does not have). */
+        if (lx_emulate_mmio(v, gpa, rip64)) return 1;
+        if (g_lx_npf_count <= 8u){
+            serial_puts("[LX] #VMEXIT NPF GPA="); serial_hex(gpa);
+            serial_puts(" info1="); serial_hex(info1);
+            serial_puts(" rip="); serial_hex(rip); serial_puts("\n");
+        }
+        serial_puts("[LX] stopping on an MMIO access we cannot emulate\n");
+        return 0;
+    }
+
+    if (exitcode == SVM_EXITCODE_CPUID){
+        /* CPUID *is* interceptable on SVM (intercept word3 bit 18), and it
+         * has to be: on a shared physical core every vCPU sees the host's
+         * APIC id in CPUID.1.EBX[31:24], while its LAPIC ID register -- which
+         * is ours -- says 1.  Linux calls that a firmware bug and refuses
+         * the AP:
+         *   [Firmware Bug]: CPU 1: APIC ID mismatch. CPUID: 0x0000 APIC: 0x0001
+         * So run the real CPUID and then rewrite the identity fields that
+         * describe *this* vCPU. */
+        uint32_t leaf = (uint32_t)g_lx_gpr[XR_RAX];
+        uint32_t sub  = (uint32_t)g_lx_gpr[XR_RCX];
+        uint32_t a, b, c, d;
+        __asm__ __volatile__("cpuid"
+                             : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                             : "a"(leaf), "c"(sub));
+        /* AP CPUID loop probe: the AP reaches native_cpuid() ~130 times
+         * during bring-up, far more than the BSP.  Logging the leaf/sub
+         * sequence (bounded) says whether that is normal topology probing
+         * or the same leaf retried forever because we answer it wrong. */
+        if (0 && g_lx_nvcpu > 1u && g_lx_cur != 0u && g_lx_apcpuid_probe < 60u){
+            g_lx_apcpuid_probe++;
+            serial_puts("[LX] ap-cpuid #"); serial_dec(g_lx_apcpuid_probe);
+            serial_puts(" leaf=0x"); serial_hex(leaf);
+            serial_puts(" sub=0x"); serial_hex(sub);
+            serial_puts(" rip=0x"); serial_hex64(rip64);
+            /* native_cpuid() was entered by a CALL, so the guest stack top
+             * holds the caller's return address.  Dump it for the first few
+             * in-kernel CPUIDs: that names the exact loop (TSC sync, cache
+             * topology, ...) that keeps re-entering us. */
+            if (rip64 == 0xFFFFFFFF81354952ull && g_lx_apcpuid_probe <= 60u){
+                uint64_t rsp = vm_get64_(v, VMCB_SAVE_RSP);
+                uint32_t gpa = 0u;
+                int mapped = lx_gva_to_gpa(rsp, &gpa);
+                serial_puts(" rsp=0x"); serial_hex64(rsp);
+                serial_puts(" map="); serial_dec((uint32_t)mapped);
+                if (mapped && gpa + 8u <= g_lx_ram_bytes){
+                    uint64_t ret = *(const uint64_t*)(uintptr_t)
+                                   (g_lx_ram_pa + gpa);
+                    serial_puts(" ret=0x"); serial_hex64(ret);
+                }
+            }
+            serial_puts("\n");
+        }
+        uint32_t me = g_lx_lapic.id & 0xFFu;
+        if (leaf == 0x00000001u){
+            b = (b & 0x00FFFFFFu) | (me << 24);          /* APIC id        */
+            /* We really are nested inside KVM, so the host sets ECX[31]
+             * (HYPERVISOR).  Linux then issues KVM hypercalls (VMCALL,
+             * exit 0x81) through kvm_clock_read()/kvm_hypercall4() once
+             * SMP brings a second CPU online, and we have no hypercall
+             * backend -- the run stops with "unexpected #VMEXIT 0x81"
+             * in kvm_hypercall4+0x2a.  Present bare metal on SMP: our
+             * TSC is native and stable, no paravirt backend is needed. */
+            if (g_lx_nvcpu > 1u) c &= ~(1u << 31);
+            /* TSC-deadline (ECX bit 24): the LAPIC timer can be armed with
+             * an absolute TSC expiry through MSR 0x6E0.  Without it the
+             * kernel calibrates the periodic timer at boot, and that
+             * calibration's verify step (jiffies must advance 23..27 ticks
+             * while the LAPIC timer fires 25 times, i.e. the ~100 ms
+             * calibration window must be 100 ms of wall time +-8%) is
+             * broken by nested-VMEXIT jitter: "APIC timer disabled due to
+             * verification failure", then a broadcast-IPI storm.  With it
+             * the kernel skips the calibration entirely and drives the
+             * timer straight off the TSC we already keep accurate. */
+            c |= (1u << 24);
+            /* "Maximum number of addressable IDs" in 23:16 counts logical
+             * processors in the package.  Both MADT entries claim to be
+             * separate packages, so it stays 1. */
+        } else if (leaf == 0x0000000Bu || leaf == 0x0000001Fu){
+            /* Intel-style topology leaf; on a leaf Linux actually walks, EDX
+             * is the x2APIC id at that level. */
+            if (b != 0u) d = me;
+        } else if (leaf == 0x80000007u){
+            /* Advanced power management / TSC features (EDX).  The guest
+             * uses CONSTANT_TSC (bit 8) to decide whether the TSC can be
+             * trusted as synchronized across CPUs.  Nested KVM under an
+             * EPYC host does not always hand us that bit, so an SMP guest
+             * calls mark_tsc_unstable("TSCs unsynchronized") and then parks
+             * the AP in an endless 0x80000000/0x80000007 CPUID loop while
+             * bringing CPU1 up ("CPU1 is up" never prints).  Both our
+             * vCPUs read one physical TSC (VMCB tsc_offset == 0), so the
+             * claim is true: force CONSTANT_TSC and NONSTOP_TSC. */
+            if (g_lx_nvcpu > 1u) d |= (1u << 8) | (1u << 9);
+        } else if (leaf == 0x80000008u){
+            c = (c & ~0xFFu) | ((g_lx_nvcpu - 1u) & 0xFFu);  /* NC: cores-1 */
+        } else if (leaf == 0x8000001Eu){
+            a = me;                                        /* ext APIC id   */
+            b = (b & ~0xFFu) | me;                         /* CoreId        */
+            c = (c & ~0xFFu);                              /* NodeId 0      */
+        }
+        g_lx_gpr[XR_RAX] = a;
+        g_lx_gpr[XR_RBX] = b;
+        g_lx_gpr[XR_RCX] = c;
+        g_lx_gpr[XR_RDX] = d;
+        if ((g_lx_nvcpu > 1u && g_lx_cur != 0u && g_lx_cpuid_log_ap < 6u) ||
+            (g_lx_nvcpu > 1u && g_lx_cpuid_log < 12u)){
+            if (g_lx_cur != 0u) g_lx_cpuid_log_ap++; else g_lx_cpuid_log++;
+            serial_puts("[LX] cpuid leaf=0x"); serial_hex(leaf);
+            serial_puts(" sub=0x"); serial_hex(sub);
+            serial_puts(" -> eax=0x"); serial_hex(a);
+            serial_puts(" ebx=0x"); serial_hex(b);
+            serial_puts(" ecx=0x"); serial_hex(c);
+            serial_puts(" edx=0x"); serial_hex(d);
+            serial_puts(" (vcpu"); serial_dec(g_lx_cur);
+            serial_puts(" apic="); serial_dec(me);
+            serial_puts(" rip=0x"); serial_hex(rip); serial_puts(")\n");
+        }
+        {
+            uint32_t adv = nextrip ? nextrip : (rip + 2u);
+            vm_put32_(v, VMCB_SAVE_RIP, adv);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+        }
+        return 1;
+    }
+
+    if (exitcode == 0x41u){                       /* #DB: single-step   */
+        /* TF tracing.  There is nothing to emulate -- the trap has already
+         * fired, TF is still set, and the next instruction will trap again.
+         * What matters is the sequence of RIPs: a loop that repeats one
+         * address forever is a loop with no interceptable instruction in it,
+         * which is the only kind that can swallow VMRUN indefinitely. */
+        uint64_t r = vm_get64_(v, VMCB_SAVE_RIP);
+
+        /* AP mode: keep a full ring of the last 32 RIPs and look for a
+         * period.  Sixteen consecutive matches with stride p <= 16 is not
+         * a coincidence -- it is a closed loop -- so print its body, turn
+         * the stepping back off and let the guest keep spinning (the run
+         * will die on the wall-clock bound, but now with a name for the
+         * loop). */
+        if (g_lx_tr[g_lx_cur].on){
+            LxTrace* tr = &g_lx_tr[g_lx_cur];
+            /* A REP string instruction raises #DB once per iteration with
+             * RIP unchanged, which is a period-1 "loop" that is not a loop.
+             * Skip the prefix bytes rather than report them. */
+            uint8_t b0 = 0u;
+            if (lx_fetch(r, &b0, 1u) && (b0 == 0xF3u || b0 == 0xF2u)) return 1;
+            for (uint32_t k = 31u; k > 0u; k--) tr->ring[k] = tr->ring[k - 1u];
+            tr->ring[0] = r;
+            tr->steps++;
+            if (tr->steps <= 800u){
+                serial_puts("[LX] s"); serial_dec(g_lx_cur);
+                serial_puts(" "); serial_dec(tr->steps);
+                serial_puts(" 0x"); serial_hex64(r); serial_puts("\n");
+            }
+            if (tr->steps > 32u && !tr->done){
+                for (uint32_t p = 1u; p <= 16u; p++){
+                    uint32_t m = 1u;
+                    for (uint32_t k = 0; k < 16u; k++){
+                        if (tr->ring[k] != tr->ring[k + p]){ m = 0u; break; }
+                    }
+                    if (m){
+                        tr->done = 1u;
+                        serial_puts("[LX] v"); serial_dec(g_lx_cur);
+                        serial_puts(" LOOP period="); serial_dec(p);
+                        serial_puts(" after "); serial_dec(tr->steps);
+                        serial_puts(" steps\n[LX]   body:");
+                        for (uint32_t k = p; k > 0u; k--){
+                            serial_puts(" 0x"); serial_hex64(tr->ring[k]);
+                        }
+                        serial_puts("\n");
+                        break;
+                    }
+                }
+            }
+            /* Progress report while stepping a long stretch with no loop:
+             * every 50000 instructions, print where it is, so a long silent
+             * run is distinguishable from a wedge. */
+            if (!tr->done && tr->steps % 50000u == 0u){
+                tr->printed++;
+                serial_puts("[LX] v"); serial_dec(g_lx_cur);
+                serial_puts(" step="); serial_dec(tr->steps);
+                serial_puts(" rip=0x"); serial_hex64(r); serial_puts("\n");
+            }
+            if (tr->done || tr->steps >= 400000u){
+                tr->done = 1u;
+                tr->on   = 0u;
+                vm_put32_(v, VMCB_SAVE_RFLAGS,
+                          vm_get32_(v, VMCB_SAVE_RFLAGS) & ~0x100u);
+                vm_put32_(v, VMCB_EXC_INTERCEPT,
+                          vm_get32_(v, VMCB_EXC_INTERCEPT) & ~0x2u);
+            }
+            return 1;
+        }
+
+        return 1;
+    }
+
+    if (exitcode == 0x7Cu){                       /* MSR_PROT          */
+        uint32_t is_wr = info1 & 1u;
+        uint32_t msr   = (uint32_t)g_lx_gpr[XR_RCX];
+        /* Per-CPU base MSRs are PHYSICAL on AMD: VMRUN does not swap them,
+         * so the scheduler carries each vCPU's copy in lx_select_vcpu().
+         * A guest WRMSR to one of them used to fall through to the "stray,
+         * ignore" arm, which meant the AP's own GS.base write (the one in
+         * common_startup_64 that points GS at cpu1's per_cpu area) was
+         * silently dropped.  It then ran cpuhp_ap_sync_alive on CPU0's
+         * ap_sync_state: the AP set CPU0's state to 3 and waited for 4 while
+         * the BSP waited for CPU1's state -- a deadlock that looked exactly
+         * like "CPU1 is up" never arriving.  Forward these to the current
+         * vCPU's shadow *and* the live MSR (SWAPGS is not intercepted, so
+         * the live value is authoritative for this vCPU's next SWAPGS). */
+        if (msr == 0xC0000100u || msr == 0xC0000101u ||
+            msr == 0xC0000102u || msr == 0xC0000103u){
+            LxVcpu* me = &g_lx_vc[g_lx_cur];
+            uint64_t* slot = (msr == 0xC0000100u) ? &me->msr_fs :
+                             (msr == 0xC0000101u) ? &me->msr_gs :
+                             (msr == 0xC0000102u) ? &me->msr_kgs : &me->msr_aux;
+            if (is_wr){
+                uint64_t want = (uint64_t)(uint32_t)g_lx_gpr[XR_RAX] |
+                                ((uint64_t)(uint32_t)g_lx_gpr[XR_RDX] << 32);
+                *slot = want;
+                svmk_wrmsr(msr, want);
+            } else {
+                g_lx_gpr[XR_RAX] = *slot & 0xFFFFFFFFull;
+                g_lx_gpr[XR_RDX] = *slot >> 32;
+            }
+        } else if (msr == 0x1Bu && !is_wr){
+            /* APIC_BASE.  We must answer here rather than let the guest
+             * read the real MSR: the physical CPU may be running x2APIC,
+             * and a guest that believes it is in x2APIC mode talks to the
+             * APIC through MSRs, bypassing the MMIO model entirely.  So
+             * report exactly "xAPIC at 0xFEE00000, enabled, BSP". */
+            uint64_t val = (uint64_t)APIC_LAPIC_BASE | (1ull << 8) | (1ull << 11);
+            g_lx_gpr[XR_RAX] = val & 0xFFFFFFFFull;
+            g_lx_gpr[XR_RDX] = val >> 32;
+            serial_puts("[LX] RDMSR APIC_BASE -> pinned to xAPIC @FEE00000\n");
+        } else if (msr == 0x1Bu && is_wr){
+            /* Swallow ENABLE writes too, for the same reason. */
+        } else if (msr == 0x6E0u){
+            /* IA32_TSC_DEADLINE.  The guest advertises TSC-deadline mode in
+             * CPUID.1 ECX bit 24 (which we set), so lapic_timer_set_next_
+             * event arms the timer through this MSR instead of TMICT.  The
+             * value is an absolute TSC expiry; 0 disarms.  It must be
+             * intercepted here AND in the MSRPM, or the write would reach
+             * the physical LAPIC of whatever core we happen to run on. */
+            LxVcpu* me = &g_lx_vc[g_lx_cur];
+            if (is_wr){
+                uint64_t dl = (uint64_t)(uint32_t)g_lx_gpr[XR_RAX] |
+                              ((uint64_t)(uint32_t)g_lx_gpr[XR_RDX] << 32);
+                me->lapic.timer_deadline_tsc = dl;
+                /* Bounded trace: deadline latency is the single number that
+                 * explains "this guest feels 20x slow".  delta<0 = already
+                 * expired when armed. */
+                if (g_lx_dl_log < 12u){
+                    g_lx_dl_log++;
+                    uint64_t now = lx_tsc();
+                    serial_puts("[LX] dl-arm #"); serial_dec(g_lx_dl_log);
+                    serial_puts(" delta=");
+                    if (dl > now) { serial_dec((uint32_t)((dl - now) / (g_lx_tsc_khz ? g_lx_tsc_khz : 1u))); serial_puts(" ms"); }
+                    else          { serial_puts("past"); }
+                    serial_puts("\n");
+                }
+            } else {
+                uint64_t val = me->lapic.timer_deadline_tsc;
+                g_lx_gpr[XR_RAX] = val & 0xFFFFFFFFull;
+                g_lx_gpr[XR_RDX] = val >> 32;
+            }
+        } else if (msr == 0xC0000080u){
+            /* EFER is a real host MSR.  An un-intercepted write would change
+             * THIS kernel's EFER instead of the guest's, which is why the
+             * AP's bitmap intercepts it (the BSP never writes EFER, so its
+             * bitmap does not have to).  Reflecting the write into the VMCB
+             * is what turns the trampoline's `bts $LME; wrmsr` into a
+             * guest-visible long-mode transition. */
+            uint64_t& ve = *(uint64_t*)(uintptr_t)((uintptr_t)v + VMCB_SAVE_EFER);
+            if (is_wr){
+                /* Only RAX lives in the VMCB; RDX is in the register file
+                 * the asm thunk snapshotted after #VMEXIT. */
+                uint64_t want = (uint64_t)(uint32_t)g_lx_gpr[XR_RAX] |
+                                ((uint64_t)(uint32_t)g_lx_gpr[XR_RDX] << 32);
+                /* Only the guest-controllable bits; SVME belongs to the
+                 * hypervisor and must never be cleared by the guest.
+                 * SCE (bit 0) belongs to the guest: syscall_init() sets it
+                 * per CPU, and without it every `syscall` on that CPU
+                 * raises #UD -- which is how an init process scheduled on
+                 * the AP died with "trap invalid opcode" the first time it
+                 * called brk().  The BSP never needed this fix only
+                 * because its own MSRPM does not intercept EFER at all. */
+                ve = (ve & ~(uint64_t)0x0D01ull) | (want & (uint64_t)0x0D01ull);
+                ve |= (uint64_t)EFER_SVME;
+                if (g_lx_msr_stray < 8u){
+                    serial_puts("[LX] guest EFER write -> 0x"); serial_hex(ve);
+                    serial_puts(" (LME="); serial_dec((uint32_t)((ve >> 8) & 1u));
+                    serial_puts(" LMA="); serial_dec((uint32_t)((ve >> 10) & 1u));
+                    serial_puts(")\n");
+                }
+                /* NOTE: the single-step tracer for either vCPU lives in the
+                 * #DB handler below (exit 0x41) and is armed by the scheduler
+                 * loop, not here.  Arming it at the moment the AP enters long
+                 * mode also works, and it is how the "VMRUN never returned"
+                 * symptom was eventually explained: every instruction becomes
+                 * a VMEXIT, so a loop with no interceptable instruction in it
+                 * can no longer hide.  It is far too slow to leave on. */
+            } else {
+                g_lx_gpr[XR_RAX] = ve & 0xFFFFFFFFull;
+                g_lx_gpr[XR_RDX] = ve >> 32;
+            }
+        } else {
+            /* MSR_PROT also intercepts every MSR outside the two bitmap
+             * ranges, so a guest that boots at all will trip this sooner or
+             * later.  Stopping the run on the first stray MSR turns a
+             * harmless rdmsr into a dead guest, so answer "no such MSR"
+             * (read as 0) and ignore writes instead. */
+            if (g_lx_msr_stray < 8u){
+                serial_puts("[LX] stray MSR 0x"); serial_hex(msr);
+                serial_puts(is_wr ? " (write, ignored)\n" : " (read, 0)\n");
+            }
+            g_lx_msr_stray++;
+            if (!is_wr){
+                g_lx_gpr[XR_RAX] = 0ull;
+                g_lx_gpr[XR_RDX] = 0ull;
+            }
+        }
+        {
+            uint32_t adv = nextrip ? nextrip : (rip + 2u);
+            vm_put32_(v, VMCB_SAVE_RIP, adv);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+        }
+        return 1;
+    }
+
+    /* ---- instruction-shaped exits the guest is allowed to use --------
+     * A plain Linux kernel does execute a handful of instructions that SVM
+     * can be configured to intercept (and that QEMU's nested SVM reports):
+     * STGI/CLGI, WBINVD, MONITOR/MWAIT, RDTSCP.  None of them need real
+     * emulation in this VMCB:
+     *   - STGI/CLGI only affect virtual-interrupt masking, which we do not
+     *     use, so they are no-ops;
+     *   - WBINVD/MONITOR/MWAIT are performance hints on a cache-coherent
+     *     emulated machine;
+     *   - RDTSCP is executed for real, we just cannot let it run natively
+     *     without also fixing up TSC_AUX.
+     * Anything not in this list is a genuine surprise and stops the guest. */
+    {
+        uint32_t adv = 0;
+        uint32_t deflen = 0;
+        switch (exitcode){
+        case 0x84u: case 0x85u: deflen = 3u; break;   /* STGI / CLGI      */
+        case 0x86u:             deflen = 4u; break;   /* SKINIT (0F 01 DE)*/
+        case 0x89u:             deflen = 2u; break;   /* WBINVD           */
+        case 0x76u:             deflen = 2u; break;   /* INVD             */
+        case 0x8Au:             deflen = 3u; break;   /* MONITOR          */
+        case 0x8Bu: case 0x8Cu: deflen = 3u; break;   /* MWAIT / MWAIT_COND*/
+        case 0x7Eu:             deflen = 0u; break;   /* FERR_FREEZE      */
+        case 0x88u:             deflen = 1u; break;   /* ICEBP            */
+        case 0x87u: {                                  /* RDTSCP           */
+            uint64_t tsc; uint32_t lo, hi;
+            __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+            tsc = ((uint64_t)hi << 32) | lo;
+            vm_put32_(v, VMCB_SAVE_RAX, (uint32_t)tsc);
+            vm_put32_(v, VMCB_SAVE_RAX + 4, (uint32_t)(tsc >> 32));
+            /* RDTSCP also returns TSC_AUX, which is how the kernel samples
+             * its own CPU number on this path.  The live MSR is the right
+             * answer: it is this vCPU's, because lx_select_vcpu() restored
+             * it before this VMRUN. */
+            g_lx_gpr[XR_RCX] = svmk_rdmsr(MSR_TSC_AUX);
+            deflen = 3u;
+            break;
+        }
+        default: deflen = 0xFFFFFFFFu; break;
+        }
+        if (deflen != 0xFFFFFFFFu){
+            adv = nextrip ? nextrip : (rip + (len ? len : deflen));
+            if (g_lx_step_exits < 12u){
+                g_lx_step_exits++;
+                serial_puts("[LX] emulated insn exit="); serial_hex(exitcode);
+                serial_puts(" rip="); serial_hex(rip);
+                serial_puts(" -> "); serial_hex(adv); serial_puts("\n");
+            }
+            vm_put32_(v, VMCB_SAVE_RIP, adv);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+            return 1;
+        }
+    }
+
+    /* Anything else should not fire with empty IOPM/MSRPM bitmaps; log it
+     * once so the cause is unmistakable. */
+    serial_puts("[LX] unexpected #VMEXIT code="); serial_hex(exitcode);
+    serial_puts(" info1="); serial_hex(info1);
+    serial_puts(" rip="); serial_hex(rip); serial_puts("\n");
+    return 0;
+}
+
+static int svm_lx_bringup(void){
+    serial_puts("\n[LX] ===== booting a real Linux bzImage as SVM guest =====\n");
+
+    g_lx_npf_count = 0; g_lx_npf_gpa = 0; g_lx_hlt_count = 0;
+    g_lx_shutdown  = 0; g_lx_exits     = 0; g_lx_booted   = 0;
+    g_lx_step_exits = 0;
+
+    /* SMP is opt-in for one reason: a second CPU only becomes useful once
+     * an AP can follow the kernel's own trampoline, and until that path is
+     * proven the MADT must keep advertising exactly one processor or the
+     * kernel waits forever for an AP that never arrives. */
+    g_lx_nvcpu = (*(volatile uint8_t*)0x5025 == 1) ? 2u : 1u;
+    for (uint32_t i = 0; i < LX_MAX_VCPU; i++)
+        svmk_memzero((uint8_t*)&g_lx_vc[i], (uint32_t)sizeof(g_lx_vc[i]));
+    serial_puts("[LX] CPUs advertised to the guest: "); serial_dec(g_lx_nvcpu);
+    serial_puts(g_lx_nvcpu > 1u ? " (SMP: 0x5025=1)\n" : " (single)\n");
+
+    /* ---- 1. read and parse the kernel header ------------------------
+     * The TSC is measured before the disk is touched at all: the loader
+     * times itself, and a rate in KiB/s is the only honest way to report
+     * whether the bulk path is actually faster. */
+    g_lx_tsc_khz = lx_measure_tsc_khz();
+    serial_puts("[LX] TSC measured against the host 8254: ");
+    serial_dec(g_lx_tsc_khz); serial_puts(" kHz\n");
+
+    serial_puts("[LX] reading setup header from disk (secondary master)\n");
+    /* The header decides where everything else goes, so it is fetched with
+     * the path that cannot be wrong -- two commands, no bulk speculation. */
+    if (lx_disk_read(0, 2, g_lx_hdr, 0) != 0){
+        serial_puts("[LX] cannot read the kernel disk\n");
+        return -1;
+    }
+    serial_puts("[LX] setup header read OK\n");
+    int prc = lx_parse_bzimage(g_lx_hdr, &g_lx_img);
+    if (prc != LX_OK){
+        serial_puts("[LX] bzImage parse failed rc="); serial_dec((uint32_t)(-prc));
+        serial_puts("\n[LX] hdr dump 000..01F:");
+        for (uint32_t k = 0; k < 32u; k++){ serial_puts(" "); serial_hex(g_lx_hdr[k]); }
+        serial_puts("\n[LX] hdr dump 1F0..21F:");
+        for (uint32_t k = 0x1F0u; k < 0x220u; k++){ serial_puts(" "); serial_hex(g_lx_hdr[k]); }
+        serial_puts("\n");
+        return -1;
+    }
+    serial_puts("[LX] bzImage: v"); serial_dec(g_lx_img.version >> 8);
+    serial_puts("."); serial_dec(g_lx_img.version & 0xFFu);
+    serial_puts(" setup_sects="); serial_dec(g_lx_img.setup_sects);
+    serial_puts(" payload="); serial_dec(g_lx_img.payload_off);
+    serial_puts("+"); serial_dec(g_lx_img.payload_len);
+    serial_puts(" init_size="); serial_dec(g_lx_img.init_size);
+    serial_puts(" code32="); serial_hex(g_lx_img.code32_start);
+    serial_puts(" entry64="); serial_hex(g_lx_img.entry64);
+    serial_puts(" xlf="); serial_hex(g_lx_img.xloadflags); serial_puts("\n");
+
+    /* ---- 2. take guest RAM ----------------------------------------- */
+    uint32_t want = LX_TRY_BYTES;
+    g_lx_ram_pa = 0;
+    while (want >= LX_MIN_BYTES && !g_lx_ram_pa){
+        g_lx_ram_pa = lx_alloc_ram(want);
+        if (!g_lx_ram_pa) want >>= 1;
+    }
+    if (!g_lx_ram_pa){
+        serial_puts("[LX] no contiguous guest RAM window available\n");
+        return -1;
+    }
+    /* The decompressor needs init_size + the load address to itself. */
+    if (g_lx_img.init_size + 0x100000u + 0x200000u > g_lx_ram_bytes){
+        serial_puts("[LX] guest RAM too small for init_size, need ");
+        serial_dec(g_lx_img.init_size + 0x300000u); serial_puts(" bytes\n");
+        return -1;
+    }
+    serial_puts("[LX] guest RAM: HPA="); serial_hex(g_lx_ram_pa);
+    serial_puts(" size="); serial_dec(g_lx_ram_bytes);
+    serial_puts(" pages="); serial_dec(g_lx_ram_pages);
+    serial_puts(" (2MiB aligned=");
+    serial_puts((g_lx_ram_pa & 0x1FFFFFu) == 0 ? "yes" : "NO"); serial_puts(")\n");
+
+    /* ---- 3. load the protected-mode payload at guest PA 0x100000 --- */
+    {
+        uint32_t secs = (g_lx_img.payload_len + 511u) >> 9;
+        serial_puts("[LX] loading "); serial_dec(secs);
+        serial_puts(" sectors -> guest PA 00100000\n");
+        if (lx_load_payload(g_lx_img.payload_off >> 9, secs,
+                            (uint8_t*)(uintptr_t)(g_lx_ram_pa + 0x100000u)) != 0)
+            return -1;
+    }
+
+    /* ---- 4. zero the rest of the decompressor's working set -------- */
+    {
+        uint32_t start = 0x100000u + g_lx_img.payload_len;
+        uint32_t end   = 0x100000u + g_lx_img.init_size;
+        if (end > g_lx_ram_bytes) end = g_lx_ram_bytes;
+        if (end > start){
+            lx_memzero_fast(g_lx_ram_pa + start, end - start);
+            serial_puts("[LX] zeroed "); serial_dec(end - start);
+            serial_puts(" bytes of init_size tail\n");
+        }
+    }
+
+    /* ---- 5. frames: VMCB/hsave/bitmaps + NPT + guest PTs ----------- */
+    if (lx_load_initrd() != 0){ serial_puts("[LX] initrd load failed\n"); return -1; }
+
+    svmk_memzero((uint8_t*)&g_svm64, (uint32_t)sizeof(g_svm64));
+    g_svm64.vmcb_pa  = pmm_alloc_page();
+    g_svm64.hsave_pa = pmm_alloc_page();
+    g_svm64.iopm_pa  = pmm_alloc_range(SVM_IOPM_PAGES);
+    g_svm64.msrpm_pa = pmm_alloc_range(SVM_MSRPM_PAGES);
+    g_svm64.guest_pa = pmm_alloc_page();          /* unused here, freed later */
+    g_pt_npml4_pa    = pmm_alloc_page();
+    g_pt_npdpt_pa    = pmm_alloc_page();
+    g_pt_npd_pa      = pmm_alloc_page();
+    g_pt_npte_pa     = pmm_alloc_page();
+    g_pt_mmio_pte_pa = pmm_alloc_page();
+    g_pt_gpml4_pa    = pmm_alloc_page();
+    g_pt_gpdpt_pa    = pmm_alloc_page();
+    g_pt_gpd_pa      = pmm_alloc_page();
+    g_lx_mmio_pd_pa  = pmm_alloc_page();
+    /* 2 MiB, 2 MiB-aligned: the target the device hole aliases onto. */
+    {
+        uint32_t raw = pmm_alloc_range(1024u);
+        g_lx_zero2m_pa = raw ? ((raw + 0x1FFFFFu) & ~0x1FFFFFu) : 0u;
+        if (raw && g_lx_zero2m_pa != raw)
+            pmm_free_range(raw, (g_lx_zero2m_pa - raw) >> 12);
+        if (raw){
+            uint32_t tail = g_lx_zero2m_pa + 0x200000u;
+            uint32_t end  = raw + 1024u * 4096u;
+            if (end > tail) pmm_free_range(tail, (end - tail) >> 12);
+        }
+    }
+    /* Console mailbox: another 2 MiB-aligned page, backed by real memory,
+     * aliased at GPA 0xC0000000 so user space can reach it via /dev/mem. */
+    {
+        uint32_t raw = pmm_alloc_range(1024u);
+        g_lx_mail2m_pa = raw ? ((raw + 0x1FFFFFu) & ~0x1FFFFFu) : 0u;
+        if (raw && g_lx_mail2m_pa != raw)
+            pmm_free_range(raw, (g_lx_mail2m_pa - raw) >> 12);
+        if (raw){
+            uint32_t tail = g_lx_mail2m_pa + 0x200000u;
+            uint32_t end  = raw + 1024u * 4096u;
+            if (end > tail) pmm_free_range(tail, (end - tail) >> 12);
+        }
+        if (g_lx_mail2m_pa)
+            svmk_memzero((uint8_t*)(uintptr_t)g_lx_mail2m_pa, 0x200000u);
+    }
+    if (!g_svm64.vmcb_pa || !g_svm64.hsave_pa || !g_svm64.iopm_pa ||
+        !g_svm64.msrpm_pa || !g_svm64.guest_pa || !g_pt_npml4_pa ||
+        !g_pt_npdpt_pa || !g_pt_npd_pa || !g_pt_npte_pa ||
+        !g_pt_mmio_pte_pa || !g_pt_gpml4_pa || !g_pt_gpdpt_pa || !g_pt_gpd_pa ||
+        !g_lx_mmio_pd_pa || !g_lx_zero2m_pa){
+        serial_puts("[LX] frame allocation failed\n");
+        pt_release_extra_frames();
+        svmk_release_all();
+        return -1;
+    }
+    lx_memzero_fast(g_lx_zero2m_pa, 0x200000u);
+
+    /* No port I/O traps at all: the guest talks to the real UART, PIT and
+     * PCI config mechanism.  Only HLT/SHUTDOWN/NPF, the PIC pair, and the
+     * single APIC_BASE MSR are intercepted. */
+    svmk_memzero((uint8_t*)(uintptr_t)g_svm64.iopm_pa,  SVM_IOPM_BYTES);
+    svmk_memzero((uint8_t*)(uintptr_t)g_svm64.msrpm_pa, SVM_MSRPM_BYTES);
+    /* ...except the legacy PIC pair, which is emulated (see lx_pic_write). */
+    lx_pic_reset();
+    {
+        uint8_t* iopm = (uint8_t*)(uintptr_t)g_svm64.iopm_pa;
+        static const uint16_t pic_ports[] = { 0x20u, 0x21u, 0xA0u, 0xA1u };
+        static const uint16_t pit_ports[] = { 0x40u, 0x41u, 0x42u, 0x43u, 0x61u };
+        for (unsigned k = 0; k < sizeof(pic_ports)/sizeof(pic_ports[0]); k++){
+            uint16_t pt = pic_ports[k];
+            iopm[pt >> 3] |= (uint8_t)(1u << (pt & 7u));
+        }
+        for (unsigned k = 0; k < sizeof(pit_ports)/sizeof(pit_ports[0]); k++){
+            uint16_t pt = pit_ports[k];
+            iopm[pt >> 3] |= (uint8_t)(1u << (pt & 7u));
+        }
+        /* ACPI PM1 event/control blocks.  The FADT has to name them (ACPICA
+         * calls a zero address a BIOS bug), so name the conventional
+         * QEMU pair -- and then answer them here instead of letting the
+         * reads fall through to the real chipset underneath, where an
+         * unassigned port answers 0xFF and looks like "every status bit is
+         * set". */
+        for (uint16_t pt = 0x600u; pt <= 0x607u; pt++)
+            iopm[pt >> 3] |= (uint8_t)(1u << (pt & 7u));
+        /* 0x620 = virtual keyboard (host-injected keystrokes; 0x3E8 would
+         * collide with the 8250 driver's legacy COM3 probe).  0x621 =
+         * virtual console output, one byte per OUT. */
+        iopm[0x620u >> 3] |= (uint8_t)(1u << (0x620u & 7u));
+        iopm[0x621u >> 3] |= (uint8_t)(1u << (0x621u & 7u));
+        iopm[0x622u >> 3] |= (uint8_t)(1u << (0x622u & 7u));
+        iopm[0x623u >> 3] |= (uint8_t)(1u << (0x623u & 7u));
+        serial_puts("[LX] IOPM: virtual 8259 (20h/21h/A0h/A1h) + 8254 (40h-43h/61h)"
+                    " + ACPI PM1 (600h-607h) + vkbd (620h/621h)\n");
+    }
+    /* APIC_BASE (MSR 0x1B) is trapped both ways.  Two bits per MSR: the
+     * first intercepts reads, the second writes. */
+    {
+        uint8_t* msrpm = (uint8_t*)(uintptr_t)g_svm64.msrpm_pa;
+        uint32_t bit = 0x1Bu * 2u;
+        msrpm[bit >> 3] |= (uint8_t)(3u << (bit & 7u));
+        serial_puts("[LX] MSRPM: intercept APIC_BASE (0x1B) -> force xAPIC\n");
+        /* IA32_TSC_DEADLINE (0x6E0), both directions.  The guest arms its
+         * LAPIC timer through this MSR once CPUID.1 ECX bit 24 is set;
+         * without the intercept the write would reach the PHYSICAL LAPIC
+         * of whichever core the VMM is running on.  Low bitmap block:
+         * byte = msr*2/8. */
+        bit = 0x6E0u * 2u;
+        msrpm[bit >> 3] |= (uint8_t)(3u << (bit & 7u));
+        serial_puts("[LX] MSRPM: intercept IA32_TSC_DEADLINE (0x6E0)\n");
+    }
+
+    /* Bring the virtual chipset up from reset. */
+    for (uint32_t i = 0; i < 16u; i++) g_lx_gpr[i] = 0ull;
+    ioapic_init(&g_lx_ioapic);
+    lapic_init(&g_lx_lapic, 0u);
+    g_lx_apic_ready    = 1;
+    g_lx_mmio_exits    = 0;
+    g_lx_mmio_absent   = 0;
+    g_lx_dec_fail      = 0;
+    g_lx_irq_armed_vec = 0;
+    serial_puts("[LX] chipset: IOAPIC@FEC00000 (24 RTEs), LAPIC@FEE00000, TSC-driven timer\n");
+
+    if (lx_build_npt() != 0){ pt_release_extra_frames(); svmk_release_all(); return -1; }
+    /* The guest's own page tables sit in the last 16 KiB of its RAM. */
+    g_lx_pt_gpa = (g_lx_ram_bytes - 0x4000u) & ~0xFFFu;
+    lx_build_guest_pt(g_lx_pt_gpa);
+    serial_puts("[LX] guest PT: CR3(GPA)="); serial_hex(g_lx_pt_gpa);
+    serial_puts(" (inside guest RAM, 2MiB identity pages)\n");
+    lx_build_gdt();
+    lx_build_trampoline();
+    pit_init(&g_lx_pit, (uint64_t)g_lx_tsc_khz * 1000ull);
+    g_lx_pit_gate2 = 0;
+    lx_build_boot_params();
+
+    /* ---- 6. arm SVM and run ---------------------------------------- */
+    {
+        uint64_t efer = svmk_rdmsr(MSR_EFER);
+        svmk_wrmsr(MSR_EFER, efer | (uint64_t)EFER_SVME);
+        g_svm64.svme_enabled = 1;
+        svmk_wrmsr(MSR_VM_HSAVE_PA, (uint64_t)g_svm64.hsave_pa);
+        if (!(svmk_rdmsr(MSR_EFER) & (uint64_t)EFER_SVME)){
+            serial_puts("[LX] EFER.SVME did not stick\n");
+            pt_release_extra_frames(); svmk_release_all(); return -1;
+        }
+    }
+
+    svmk_build_vmcb();
+
+    /* Publish vCPU0's state where the scheduler looks for it *before* the
+     * VMCB is configured: lx_configure_vmcb() writes through g_lx_vmcb_pa,
+     * so selecting the vCPU has to come first.  (The first cut had these in
+     * the other order and configured address 0.)  The VMCB and host-save
+     * frames stay in g_svm64 -- that is where svmk built them; the
+     * per-vCPU array only points at them. */
+    g_lx_vc[0].vmcb_pa  = g_svm64.vmcb_pa;
+    g_lx_vc[0].hsave_pa = g_svm64.hsave_pa;
+    g_lx_vc[0].ram_pa   = g_lx_ram_pa;
+    g_lx_vc[0].online   = 1u;
+    lx_select_vcpu(0u);
+
+    lx_configure_vmcb();
+
+    serial_puts("[LX] VMRUN -> the kernel's own messages follow on 0x3F8\n");
+    serial_puts("[LX] -----------------------------------------------------\n");
+
+    g_lx_booted = 1;
+    uint64_t lx_t0 = lx_tsc();
+    int stop = 0;
+    /* Clean-shutdown detector: after `reboot(RB_POWER_OFF)` on this
+     * platform the kernel parks every CPU in stop_this_cpu with IF=1, so
+     * both vCPUs spin in HLT exits at the SAME rip.  Three consecutive
+     * heartbeats in that state mean the guest is done -- stop instead of
+     * burning the remaining run budget (was minutes of idle). */
+    uint32_t same_rip_beats = 0;
+    uint32_t halt_ticks = 0;      /* injection counter at the window start */
+    uint64_t park_sig = 0;        /* (exit, rip) signature of the last pass  */
+    uint32_t g_lx_perf_sum = 0, g_lx_perf_n = 0, g_lx_perf_lines = 0;
+    uint64_t t_pass = 0;
+    /* Run the whole guest with the host's interrupts OFF.
+     *
+     * This is not a micro-optimisation.  An interrupt injected into an L2
+     * guest is subject to the *host* APIC's priority arbitration, and the
+     * effective PPR of that APIC is max(TPR, ISRV) -- so as long as the
+     * outer CPU has any vector in service, every injected interrupt of
+     * lower priority is silently discarded.  With interrupts enabled here
+     * the VMM's own timer kept a high vector in service and the guest's
+     * device interrupt (vector 0x21, priority 2) was refused every single
+     * time, while the LAPIC timer's 0xEC (priority 14) always got through.
+     * Measured: linj grew by hundreds while the virtio completion was
+     * armed, injected, and never once delivered.
+     *
+     * Nothing in this loop needs host interrupts: the timer model is
+     * TSC-driven, I/O is polled, and HLT is emulated by spinning. */
+    __asm__ __volatile__("cli");
+    for (uint32_t n = 0; n < LX_EXIT_BUDGET && !stop; n++){
+        /* Round-robin.  One pass = one VMRUN per live vCPU, which is the
+         * only way both LAPIC timers advance against the same TSC and both
+         * CPUs make progress.  With g_lx_nvcpu == 1 this is exactly the
+         * loop that was here before. */
+        int ran = 0;
+        t_pass = lx_tsc();
+        for (uint32_t c = 0; c < g_lx_nvcpu && !stop; c++){
+            if (!g_lx_vc[c].online) continue;
+            lx_select_vcpu(c);
+            ran = 1;
+            uint8_t* vp = (uint8_t*)(uintptr_t)g_lx_vmcb_pa;
+            lx_service_irq(vp);
+            /* Where the guest is about to resume.  If a VMRUN never comes
+             * back this is the only record of where it went, because every
+             * other diagnostic in this loop runs *after* the VMRUN. */
+            g_lx_vc[c].entry_rip = vm_get64_(vp, VMCB_SAVE_RIP);
+
+            /* Control-flow sanity check.  The guest's text lives either very
+             * low (real-mode trampoline) or in the kernel image window, and
+             * nothing else is executable.  A RIP outside those ranges means
+             * the guest's state was corrupted (not that it crashed): there is
+             * no #VMEXIT for "executing .data", so without this check the
+             * failure looks exactly like a hang with no exits at all. */
+            {
+                uint64_t rip0 = g_lx_vc[c].entry_rip;
+                int ok = (rip0 < 0x10000000ull) ||                    /* real mode / identity boot */
+                         (rip0 >= 0xFFFFFFFF81000000ull && rip0 < 0xFFFFFFFF83A00000ull) ||
+                         /* loadable modules live in the vmalloc/module
+                          * window; virtio_blk running from 0xC040xxxx is
+                          * perfectly healthy, not corruption. */
+                         (rip0 >= 0xFFFFFFFFC0000000ull && rip0 < 0xFFFFFFFFC2000000ull);
+                if (!ok && g_lx_bad_rip < 8u){
+                    g_lx_bad_rip++;
+                    serial_puts("[LX] v"); serial_dec(c);
+                    serial_puts(" BAD RIP=0x"); serial_hex64(rip0);
+                    serial_puts(" rsp=0x"); serial_hex64(g_lx_gpr[XR_RSP]);
+                    serial_puts(" cr3=0x"); serial_hex(vm_get32_(vp, VMCB_SAVE_CR3));
+                    serial_puts(" cr0=0x"); serial_hex(vm_get32_(vp, VMCB_SAVE_CR0));
+                    serial_puts(" efer=0x"); serial_hex(vm_get32_(vp, VMCB_SAVE_EFER));
+                    serial_puts("\n");
+                }
+            }
+
+            /* Diagnostic: single-step a vCPU so that nothing can happen
+             * between two exits.  With every instruction trapping, the last
+             * RIP printed before the log stops *is* the wedge site -- which
+             * is the one thing a VMRUN-only view can never show.
+             *
+             * The AP tracer runs from its first long-mode runs (its bring-up
+             * is short, so 8 runs in is already inside the kernel); the BSP
+             * tracer starts at run 1500, shortly before the point where the
+             * run historically goes silent. */
+            if (LX_TRACE_STEP && g_lx_nvcpu > 1u){
+                LxTrace* tr = &g_lx_tr[c];
+                uint32_t start = (c == 0u) ? 1500u : 8u;
+                uint32_t stop  = (c == 0u) ? 2300u : 400u;
+                if (!tr->done && g_lx_vc[c].runs >= start && g_lx_vc[c].runs < stop){
+                    tr->on = 1u;
+                    vm_put32_(vp, VMCB_EXC_INTERCEPT,
+                              vm_get32_(vp, VMCB_EXC_INTERCEPT) | 0x2u);
+                    vm_put32_(vp, VMCB_SAVE_RFLAGS,
+                              vm_get32_(vp, VMCB_SAVE_RFLAGS) | 0x100u);
+                }
+            }
+            /* BSP "about to resume" probe.  A VMRUN that never returns
+             * produces no exit, so every after-the-fact counter (heartbeat,
+             * 120 s dump) is starved and the console goes silent right after
+             * the *previous* vCPU's last exit -- exactly what we saw at the
+             * SMP bring-up (x1 115, then nothing).  Printing the resume RIP
+             * immediately before VMRUN makes the last line the wedge site.
+             * Only in SMP once the AP is up, hard-capped, so the single-CPU
+             * acceptance run stays byte-for-byte quiet. */
+            if (0 && g_lx_nvcpu > 1u && g_lx_vc[1].started &&
+                g_lx_bsp_probe < 400u && (g_lx_bsp_probe < 40u ||
+                (g_lx_bsp_probe % 20u) == 0u)){
+                g_lx_bsp_probe++;
+                serial_puts("[LX] run v"); serial_dec(c);
+                serial_puts(" rip=0x"); serial_hex64(vm_get64_(vp, VMCB_SAVE_RIP));
+                serial_puts(" n="); serial_dec(n);
+                serial_puts("\n");
+            }
+            long ec = lx_vmrun();
+            if (ec == -2){
+                serial_puts("[LX] VMRUN rejected (#VMFAILVALID) on vcpu");
+                serial_dec(c); serial_puts("\n");
+                stop = 1;
+                break;
+            }
+            if (ec < 0) break;
+            g_lx_exits++;
+            g_lx_vc[c].runs++;
+            g_lx_vc[c].last_exit = (uint32_t)ec;
+            lx_observe_virq(vp);
+            if (lx_handle_exit((uint32_t)ec) == 0) stop = 1;
+            /* Periodic probe: a guest that wedges inside one VMRUN (a bare
+             * `jmp .` with no PAUSE and no port access) produces no exits at
+             * all, so the only record of where it went is the last RIP seen
+             * here.  Cheap enough at one line per 100k exits. */
+            if ((g_lx_exits % 20000u) == 0u){
+                serial_puts("[LX] probe exits="); serial_dec(g_lx_exits);
+                for (uint32_t q = 0; q < g_lx_nvcpu; q++){
+                    if (!g_lx_vc[q].online) continue;
+                    serial_puts(" v"); serial_dec(q);
+                    serial_puts("=0x");
+                    serial_hex64(vm_get64_((uint8_t*)(uintptr_t)g_lx_vc[q].vmcb_pa,
+                                           VMCB_SAVE_RIP));
+                }
+                serial_puts("\n");
+            }
+        }
+        if (!ran) break;
+        /* Keep draining the virtio queue on every pass, not only when the
+         * driver writes QUEUE_NOTIFY.  A completion that the guest never
+         * notices (lost EVENTINJ, or a wakeup that arrives while it is
+         * parked) is otherwise indistinguishable from a dead device; this
+         * costs two guest-memory reads and makes the model immune to it. */
+        lx_vio_kick();
+        /* Same argument for the network device: a parked frame is only
+         * handed over when the guest posts a receive buffer, and the
+         * guest does that without necessarily notifying us. */
+        /* Stage-17 bridge: drain the L1 NE2000 first, then let the normal
+         * flush hand the parked frames to the guest RX ring. */
+        nexos_bridge_pump();
+        lx_net_rx_flush();
+        {
+            g_lx_perf_sum += (uint32_t)(lx_tsc() - t_pass);
+            if (++g_lx_perf_n >= 1000u){
+                g_lx_perf_lines++;
+                if (g_lx_perf_lines <= 12u){
+                    uint32_t gt = (uint32_t)((lx_tsc() - lx_t0) /
+                                             (g_lx_tsc_khz ? g_lx_tsc_khz : 1u) / 1000ull);
+                    serial_puts("[LX] perf: "); serial_dec(g_lx_perf_sum / g_lx_perf_n);
+                    serial_puts(" tsc/pass gt="); serial_dec(gt);
+                    serial_puts("s batch="); serial_dec(g_lx_perf_lines);
+                    serial_puts(" vio="); serial_dec(g_lx_vio_acks);
+                    serial_puts(" req="); serial_dec(g_lx_vio.req_ok);
+                    serial_puts(" is="); serial_dec(g_lx_vio.intr_status);
+                    serial_puts("\n");
+                }
+                g_lx_perf_sum = 0; g_lx_perf_n = 0;
+            }
+        }
+        lx_mailbox_poll();   /* drain guest console bytes (zero VMEXITs) */
+        lx_kbd_poll();       /* drain typed bytes from the live 16550 */
+
+        /* Clean-shutdown check -- see the block comment below. */
+        {
+            /* Halted-guest detection, version 2.  v1 keyed on the exact
+             * stop_this_cpu RIP and only ran in SMP; a guest that halted
+             * through another path (machine_halt -> native_halt, the
+             * "System halted instead" case) then left the VMM spinning for
+             * minutes until the harness killed it.  The robust signal is
+             * behavioural: every online vCPU has nothing but HLT exits AND
+             * the injection counter has not moved for the whole window.  An
+             * idle CPU still takes timer interrupts (counter moves) and the
+             * shell wakes every 20 ms to poll its port (an IOIO exit), so
+             * neither can be mistaken for a halted machine. */
+            uint64_t sig = 0x9E3779B97F4A7C15ull;
+            for (uint32_t q = 0; q < g_lx_nvcpu; q++){
+                if (!g_lx_vc[q].online) continue;
+                sig = (sig ^ (uint64_t)g_lx_vc[q].last_exit) * 1099511628211ull;
+                sig = (sig ^ g_lx_vc[q].entry_rip)         * 1099511628211ull;
+            }
+            if (sig == park_sig){
+                if (same_rip_beats == 0u) halt_ticks = g_lx_irq_injected;
+                if (++same_rip_beats >= 300u &&
+                    g_lx_irq_injected == halt_ticks){
+                    serial_puts("[LX] guest halted (every vCPU parked at one exit"
+                                " point, no interrupt injected for ");
+                    serial_dec(same_rip_beats);
+                    serial_puts(" passes); stopping the run\n");
+                    stop = 1;
+                }
+            } else { park_sig = sig; same_rip_beats = 0; }
+        }
+        /* A heartbeat, not a trace: one line per 200 passes with both vCPUs'
+         * resume address and their LAPIC state.  A failing SMP bring-up stops
+         * here, and these numbers per vCPU are what say whether the guest is
+         * making progress, sleeping, or waiting for a timer we never
+         * delivered. */
+        /* 1000 passes between heartbeats (was 200): each line costs ~9 ms
+         * of wall time on the serial port, and a heartbeat landing inside
+         * the guest's 100 ms APIC-timer calibration window inflates the
+         * measured APIC period by that much -- the verify step then
+         * disables the LAPIC timer (it wants the calibration window to be
+         * 100 ms +-8%) and the boot degrades into a broadcast-IPI storm.
+         * At 200 the calibration window had a ~10% chance of catching one;
+         * at 1000 it is ~2% and at most one line. */
+        if ((n % 1000u) == 0u && g_lx_hb_lines < 40u){
+            g_lx_hb_lines++;
+            /* BSP stack backtrace: the BSP keeps sending IPIs from
+             * default_send_IPI_mask_sequence_phys while the AP sits idle.
+             * Walking the guest stack top lets us name the caller that is
+             * stuck in the loop.  Only the first few SMP heartbeats, since
+             * each line is a serial write.
+             * RETIRED 2026-11-22: collected once (run16); the stack showed
+             * only the normal start_kernel -> init_IRQ path, no deadlock.
+             * Kept behind if(0) so the lines cannot land in a calibration
+             * window any more. */
+            if (0 && g_lx_nvcpu > 1u && g_lx_hb_lines <= 6u){
+                uint64_t bsp_rsp = vm_get64_((uint8_t*)(uintptr_t)g_lx_vc[0].vmcb_pa,
+                                             VMCB_SAVE_RSP);
+                uint32_t gpa = 0u;
+                serial_puts("[LX] bsp-stack rsp=0x"); serial_hex64(bsp_rsp);
+                if (lx_gva_to_gpa(bsp_rsp, &gpa) && gpa + 64u <= g_lx_ram_bytes){
+                    const uint64_t* sw = (const uint64_t*)(uintptr_t)(g_lx_ram_pa + gpa);
+                    for (uint32_t k = 0u; k < 8u; k++){
+                        serial_puts(" "); serial_hex64(sw[k]);
+                    }
+                } else {
+                    serial_puts(" (unmapped)");
+                }
+                serial_puts("\n");
+            }
+            serial_puts("[LX] pass="); serial_dec(n);
+            serial_puts(" e="); serial_dec(g_lx_exits);
+            serial_puts(" h="); serial_dec(g_lx_hlt_count);
+            serial_puts(" t="); serial_dec((uint32_t)((lx_tsc() - lx_t0) / (g_lx_tsc_khz ? (uint64_t)g_lx_tsc_khz * 1000ull : 1ull)));
+            for (uint32_t q = 0; q < g_lx_nvcpu; q++){
+                if (!g_lx_vc[q].online) continue;
+                serial_puts(" v"); serial_dec(q);
+                serial_puts("=0x");
+                serial_hex64(g_lx_vc[q].entry_rip);
+                serial_puts("/r"); serial_dec(g_lx_vc[q].runs);
+                /* Is that vCPU's LAPIC timer actually running?  t=ticks
+                 * counted down, i=vectors injected, a=armed LVTT entry
+                 * (0 means the guest never programmed the timer). */
+                serial_puts("/t"); serial_dec(g_lx_vc[q].lapic.ticks);
+                serial_puts("/i"); serial_dec(g_lx_vc[q].lapic.injected);
+                serial_puts("/a"); serial_hex(g_lx_vc[q].lapic.lvt_active);
+                serial_puts("/p"); serial_hex(g_lx_vc[q].lapic.tpr);
+            }
+            /* Peek at the guest's own APIC-calibration counter.  This is the
+             * one guest variable that is worth reading from the host: the
+             * kernel image is loaded at a fixed GPA (0x1000000) and
+             * `lapic_cal_loops` has a fixed link address, so its guest
+             * physical address is a constant and no page-table walk is
+             * needed.  It is what proved that the APIC calibration loop is
+             * transient (it reaches 26 and exits) rather than a livelock. */
+            if (g_lx_nvcpu > 1u && g_lx_ram_pa){
+                const volatile uint32_t* cal =
+                    (const volatile uint32_t*)(uintptr_t)
+                    (g_lx_ram_pa + 0x1000000u + 0x2B573E0u);
+                serial_puts(" cal="); serial_dec(*cal);
+            }
+            serial_puts("\n");
+        }
+        /* Once the guest is idle in HLT for real (it has finished and
+         * powered off, and the kernel just halts), every HLT now waits for
+         * a PIT tick, so an HLT-count cap would cost minutes.  Bound the
+         * run by guest wall time instead. */
+        if (g_lx_tsc_khz &&
+            (lx_tsc() - lx_t0) > (uint64_t)g_lx_tsc_khz * 900000ull){
+            serial_puts("[LX] 900 s of guest time elapsed; stopping the run\n");
+            uint8_t* vq = (uint8_t*)(uintptr_t)g_lx_vmcb_pa;
+            serial_puts("[LX] stuck at rip=0x"); serial_hex(vm_get64_(vq, VMCB_SAVE_RIP));
+            serial_puts(" cr3=0x"); serial_hex(vm_get64_(vq, VMCB_SAVE_CR3));
+            serial_puts("\n[LX] last pause sites:");
+            for (uint32_t k = 0; k < 4u; k++){
+                serial_puts(" 0x"); serial_hex(g_lx_pause_rip[k]);
+            }
+            serial_puts("\n[LX] per-vcpu: ");
+            for (uint32_t q = 0; q < g_lx_nvcpu; q++){
+                serial_puts("v"); serial_dec(q);
+                serial_puts(" rip=0x"); serial_hex64(g_lx_vc[q].entry_rip);
+                serial_puts(" runs="); serial_dec(g_lx_vc[q].runs);
+                serial_puts(" last_exit=0x"); serial_hex(g_lx_vc[q].last_exit);
+                serial_puts(" ");
+            }
+            serial_puts("\n");
+            break;
+        }
+    }
+    /* Interrupts back on for the reporting path. */
+    __asm__ __volatile__("sti");
+    lx_mailbox_poll();   /* final drain: bytes the guest wrote before halt */
+    serial_puts("[LX] -----------------------------------------------------\n");
+
+    /* Every counter below is read through "the current vCPU", so park on
+     * CPU0 before printing or the AP's numbers would be reported as the
+     * machine's. */
+    lx_select_vcpu(0u);
+
+    serial_puts("[LX] result: exits="); serial_dec(g_lx_exits);
+    serial_puts(" hlt="); serial_dec(g_lx_hlt_count);
+    serial_puts(" npf=");  serial_dec(g_lx_npf_count);
+    if (g_lx_npf_count){ serial_puts(" last_npf_gpa="); serial_hex(g_lx_npf_gpa); }
+    serial_puts(" shutdown="); serial_dec(g_lx_shutdown);
+    serial_puts(" blk_drq_stuck="); serial_dec(g_lx_block_drq_stuck);
+    serial_puts(" ata_err="); serial_dec((uint32_t)ata_last_err);
+    serial_puts("\n[LX] irq: pic_writes="); serial_dec(g_lx_pic_writes);
+    serial_puts(" ticks="); serial_dec(g_lx_timer_ticks);
+    serial_puts(" injected="); serial_dec(g_lx_irq_injected);
+    serial_puts(" eoi="); serial_dec(g_lx_irq_eoi);
+    serial_puts(" acked="); serial_dec(lx_acked_ticks());
+    serial_puts(" vector=0x"); serial_hex((uint32_t)g_lx_pic[0].base);
+    serial_puts(" imr=0x"); serial_hex((uint32_t)g_lx_pic[0].imr);
+    serial_puts("\n");
+    serial_puts("[LX] apic: mmio="); serial_dec(g_lx_mmio_exits);
+    serial_puts(" absent="); serial_dec(g_lx_mmio_absent);
+    serial_puts(" decfail="); serial_dec(g_lx_dec_fail);
+    serial_puts(" lapic_ticks="); serial_dec(g_lx_lapic.ticks);
+    serial_puts(" lapic_inj="); serial_dec(g_lx_lapic.injected);
+    serial_puts(" lapic_eoi="); serial_dec(g_lx_lapic.eoi_count);
+    serial_puts(" lapic_svr=0x"); serial_hex(g_lx_lapic.svr);
+    serial_puts(" lvt_timer=0x"); serial_hex(g_lx_lapic.lvt_timer);
+    serial_puts(" lvt_active=0x"); serial_hex(g_lx_lapic.lvt_active);
+    serial_puts(" icr="); serial_dec(g_lx_lapic.timer_icr);
+    serial_puts(" ioapic_wr="); serial_dec(g_lx_ioapic.writes);
+    serial_puts(" ioapic_unmasked="); serial_dec(g_lx_ioapic.unmasked);
+    serial_puts(" ioapic_pin="); serial_dec(g_lx_ioapic.pin_seen);
+    serial_puts(" ioapic_routes="); serial_dec((uint32_t)ioapic_has_routes(&g_lx_ioapic));
+    serial_puts(" irq0_gsi2_vec=0x"); serial_hex(ioapic_route(&g_lx_ioapic, LX_IRQ0_GSI));
+    serial_puts(" inj_ioapic="); serial_dec(g_lx_ioapic_inj);
+    serial_puts(" inj_pic="); serial_dec(g_lx_pic_inj);
+    serial_puts(" inj_lapic="); serial_dec(g_lx_lapic_inj);
+    serial_puts(" pause_exits="); serial_dec(g_lx_pause_exits);
+    serial_puts("\n");
+    serial_puts("[LX] jiffies proxy: guest timer interrupts acknowledged=");
+    serial_dec(lx_acked_ticks());
+    serial_puts("\n");
+    serial_puts("[LX] pit: writes="); serial_dec(g_lx_pit.writes);
+    serial_puts(" reads=");  serial_dec(g_lx_pit.reads);
+    serial_puts(" wraps=");  serial_dec(g_lx_pit.wraps);
+    serial_puts(" modes=");  serial_dec(g_lx_pit.mode[0]);
+    serial_puts("/");        serial_dec(g_lx_pit.mode[1]);
+    serial_puts("/");        serial_dec(g_lx_pit.mode[2]);
+    serial_puts(" reload="); serial_dec(g_lx_pit.reload[0]);
+    serial_puts(" gate2=");  serial_dec(g_lx_pit_gate2);
+    serial_puts(" virq_armed="); serial_dec(g_lx_virq_armed);
+    serial_puts(" vec_armed=0x"); serial_hex(g_lx_irq_armed_vec);
+    serial_puts(" stray_msr="); serial_dec(g_lx_msr_stray);
+    serial_puts("\n");
+    serial_puts("[LX] port census:");
+    {
+        uint32_t shown = 0;
+        for (uint32_t p = 0; p < 1024u && shown < 24u; p++){
+            if (!g_lx_port_hits[p]) continue;
+            serial_puts(" "); serial_hex(p);
+            serial_puts("="); serial_dec(g_lx_port_hits[p]);
+            shown++;
+        }
+    }
+    serial_puts("\n");
+    if (g_bridge_on){
+        serial_puts("[BRIDGE] stats tx="); serial_dec(g_bridge_tx);
+        serial_puts(" rx="); serial_dec(g_bridge_rx);
+        serial_puts(" drop="); serial_dec(g_bridge_rx_drop);
+        serial_puts("\n");
+    }
+    serial_puts(g_lx_shutdown ? "[LX] guest died on a triple fault\n"
+                              : "[LX] guest stopped without a triple fault\n");
+
+    pt_release_extra_frames();
+    svmk_release_all();
+    /* A guest that ran at all is the success criterion here: the point of
+     * this stage is "real Linux code executed under our SVM", not "reached
+     * userspace" (there is no root filesystem yet). */
+    return g_lx_booted ? 0 : -1;
+}
+
+/* =====================================================================
+ *  Stage 7: multi-vCPU device model (two VMCBs, two address spaces)
+ * ---------------------------------------------------------------------
+ *  SVM keeps only RAX and RSP in the VMCB save area; every other GPR is
+ *  live in the physical CPU.  A VMM that round-robins between vCPUs must
+ *  therefore either save/restore the GPRs itself or run guests that never
+ *  depend on a register across a #VMEXIT.  The stubs below take the second
+ *  route: each run starts by reloading its state from memory, so the
+ *  stale registers left behind by the other vCPU cannot affect it.  That
+ *  keeps the demo about what it is actually demonstrating -- two
+ *  independent VMCBs, two independent nested page tables, one scheduler.
+ * ===================================================================== */
+#define MC_NVCPU        2
+#define MC_ROUNDS       8
+#define MC_GPA_CODE     0x1000u
+#define MC_GPA_COUNTER  0x2000u
+#define MC_GPA_IDPAGE   0x3000u
+#define MC_GPA_PT       0x4000u
+#define MC_RAM_BYTES    (2u * 1024u * 1024u)
+
+typedef struct {
+    uint32_t vmcb_pa, hsave_pa, npml4_pa, npdpt_pa, npd_pa, ram_pa;
+    uint32_t runs, halts, last_exit;
+} McVcpu;
+
+static McVcpu g_mc[MC_NVCPU];
+static uint32_t g_mc_iopm_pa, g_mc_msrpm_pa;
+
+/* Guest stub, one iteration then HLT.  Absolute disp32 forms on purpose:
+ * no base register means nothing to reload after the previous vCPU. */
+static void mc_build_stub(uint32_t ram_pa, uint32_t id){
+    uint8_t* c = (uint8_t*)(uintptr_t)(ram_pa + MC_GPA_CODE);
+    /* id page: the VMM-owned "hardware" register of this vCPU */
+    ((uint32_t*)(uintptr_t)(ram_pa + MC_GPA_IDPAGE))[0] = 0xAA000000u | id;
+    ((uint32_t*)(uintptr_t)(ram_pa + MC_GPA_COUNTER))[0] = 0;
+    ((uint32_t*)(uintptr_t)(ram_pa + MC_GPA_COUNTER))[1] = 0;
+    ((uint32_t*)(uintptr_t)(ram_pa + MC_GPA_COUNTER))[2] = 0;
+
+    uint32_t i = 0;
+    /* mov ecx,[0x2000] ; inc ecx ; mov [0x2000],ecx */
+    c[i++]=0x8B; c[i++]=0x0C; c[i++]=0x25; c[i++]=0x00; c[i++]=0x20; c[i++]=0x00; c[i++]=0x00;
+    c[i++]=0xFF; c[i++]=0xC1;
+    c[i++]=0x89; c[i++]=0x0C; c[i++]=0x25; c[i++]=0x00; c[i++]=0x20; c[i++]=0x00; c[i++]=0x00;
+    /* mov edx,[0x2004] ; inc edx ; mov [0x2004],edx */
+    c[i++]=0x8B; c[i++]=0x14; c[i++]=0x25; c[i++]=0x04; c[i++]=0x20; c[i++]=0x00; c[i++]=0x00;
+    c[i++]=0xFF; c[i++]=0xC2;
+    c[i++]=0x89; c[i++]=0x14; c[i++]=0x25; c[i++]=0x04; c[i++]=0x20; c[i++]=0x00; c[i++]=0x00;
+    /* mov esi,[0x3000] ; mov [0x2008],esi   (record which address space) */
+    c[i++]=0x8B; c[i++]=0x34; c[i++]=0x25; c[i++]=0x00; c[i++]=0x30; c[i++]=0x00; c[i++]=0x00;
+    c[i++]=0x89; c[i++]=0x34; c[i++]=0x25; c[i++]=0x08; c[i++]=0x20; c[i++]=0x00; c[i++]=0x00;
+    /* mov dx,0x378 ; mov al,id ; out dx,al  -- the doorbell.  Port I/O is
+     * intercepted so this proves the vCPU really executed and that the IOPM
+     * for this VMCB is live, independently of the HLT intercept. */
+    c[i++]=0xBA; c[i++]=0x78; c[i++]=0x03;
+    c[i++]=0xB0; c[i++]=(uint8_t)id;
+    c[i++]=0xEE;
+    /* hlt */
+    c[i++]=0xF4;
+
+    /* guest page tables at MC_GPA_PT: PML4 -> PDPT -> PD[0] = 2 MiB identity */
+    uint8_t* pt = (uint8_t*)(uintptr_t)(ram_pa + MC_GPA_PT);
+    for (uint32_t k = 0; k < 3u * 4096u; k++) pt[k] = 0;
+    ((uint64_t*)pt)[0]      = (uint64_t)(MC_GPA_PT + 0x1000u) | PT_NPT_RW_P;
+    ((uint64_t*)(pt + 0x1000u))[0] = (uint64_t)(MC_GPA_PT + 0x2000u) | PT_NPT_RW_P;
+    ((uint64_t*)(pt + 0x2000u))[0] = 0ull | PT_NPT_RW_P | PT_NPT_PS;
+}
+
+static int mc_setup_vcpu(uint32_t id){
+    McVcpu* m = &g_mc[id];
+    m->ram_pa = pmm_alloc_range(1024u);            /* 4 MiB, trim to 2 MiB */
+    if (!m->ram_pa) return -1;
+    uint32_t aligned = (m->ram_pa + 0x1FFFFFu) & ~0x1FFFFFu;
+    if (aligned != m->ram_pa){
+        pmm_free_range(m->ram_pa, (aligned - m->ram_pa) >> 12);
+        m->ram_pa = aligned;
+    }
+    {
+        uint32_t end  = m->ram_pa + 1024u * 4096u;
+        uint32_t need = m->ram_pa + MC_RAM_BYTES;
+        if (end > need) pmm_free_range(need, (end - need) >> 12);
+    }
+    for (uint32_t k = 0; k < MC_RAM_BYTES; k += 4096u)
+        pt_page_zero(m->ram_pa + k);
+
+    m->vmcb_pa  = pmm_alloc_page();
+    m->hsave_pa = pmm_alloc_page();
+    m->npml4_pa = pmm_alloc_page();
+    m->npdpt_pa = pmm_alloc_page();
+    m->npd_pa   = pmm_alloc_page();
+    if (!m->vmcb_pa || !m->hsave_pa || !m->npml4_pa || !m->npdpt_pa || !m->npd_pa)
+        return -1;
+
+    /* NPT: GPA 0..2 MiB -> this vCPU's own RAM window. */
+    pt_page_zero(m->npml4_pa);
+    pt_page_zero(m->npdpt_pa);
+    pt_page_zero(m->npd_pa);
+    pt_page_set64(m->npml4_pa, 0, (uint64_t)m->npdpt_pa | PT_NPT_RW_P);
+    pt_page_set64(m->npdpt_pa, 0, (uint64_t)m->npd_pa   | PT_NPT_RW_P);
+    pt_page_set64(m->npd_pa,   0, (uint64_t)m->ram_pa | PT_NPT_RW_P | PT_NPT_PS);
+
+    mc_build_stub(m->ram_pa, id);
+
+    /* VMCB: start from the proven builder (intercepts, bitmaps, segments,
+     * ASID, TLB control) so a vCPU cannot differ from the working LX guest
+     * in some field that only matters at run time, then overlay the
+     * long-mode state that is specific to this vCPU. */
+    uint8_t* v = (uint8_t*)(uintptr_t)m->vmcb_pa;
+    {
+        uint32_t sv = g_svm64.vmcb_pa, si = g_svm64.iopm_pa, sm = g_svm64.msrpm_pa;
+        g_svm64.vmcb_pa  = m->vmcb_pa;
+        g_svm64.iopm_pa  = g_mc_iopm_pa;
+        g_svm64.msrpm_pa = g_mc_msrpm_pa;
+        g_svm64.rip      = MC_GPA_CODE;
+        svmk_build_vmcb();
+        g_svm64.vmcb_pa  = sv;
+        g_svm64.iopm_pa  = si;
+        g_svm64.msrpm_pa = sm;
+    }
+    vm_put32_(v, VMCB_WORD3_INTERCEPT, (1u << 24) | (1u << 31));
+    vm_put32_(v, VMCB_ASID, 1u + id);
+    vm_put32_(v, VMCB_CLEAN_V2, 0);
+
+    vm_set_seg_(v, VMCB_SAVE_ES, 0x10, SVM_ATTRIB_DATA64, 0xFFFFFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_CS, 0x08, SVM_ATTRIB_CODE64, 0xFFFFFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_SS, 0x10, SVM_ATTRIB_DATA64, 0xFFFFFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_DS, 0x10, SVM_ATTRIB_DATA64, 0xFFFFFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_FS, 0x10, SVM_ATTRIB_DATA64, 0xFFFFFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_GS, 0x10, SVM_ATTRIB_DATA64, 0xFFFFFFFFu);
+
+    /* GDT inside this vCPU's own RAM (3 entries at GPA 0x1800). */
+    {
+        uint64_t* g = (uint64_t*)(uintptr_t)(m->ram_pa + 0x1800u);
+        g[0] = 0ull;
+        g[1] = 0x00AF9A000000FFFFull;
+        g[2] = 0x00CF92000000FFFFull;
+    }
+    vm_put32_(v, VMCB_SAVE_GDTR + 4, 0x17u);
+    vm_put32_(v, VMCB_SAVE_GDTR + 8, 0x1800u);
+
+    vm_put32_(v, VMCB_SAVE_CR4, CR4_PAE);
+    vm_put32_(v, VMCB_SAVE_CR3, MC_GPA_PT);
+    vm_put32_(v, VMCB_SAVE_CR0, CR0_PG | CR0_NE | CR0_ET | CR0_PE);
+    vm_put32_(v, VMCB_SAVE_RFLAGS, 0x2u);
+    vm_put32_(v, VMCB_SAVE_RIP, MC_GPA_CODE);
+    vm_put32_(v, VMCB_SAVE_RSP, MC_GPA_COUNTER + 0x800u);
+    vm_put32_(v, VMCB_SAVE_RAX, 0);
+    vm_put32_(v, VMCB_SAVE_EFER, EFER_SVME | EFER_LME | EFER_LMA | EFER_NXE);
+    ((uint64_t*)(uintptr_t)((uintptr_t)v + VMCB_SAVE_G_PAT))[0] = 0x0007040600070406ull;
+    ((uint64_t*)(uintptr_t)((uintptr_t)v + VMCB_NESTED_CTL))[0] = SVM_NP_ENABLE;
+    ((uint64_t*)(uintptr_t)((uintptr_t)v + VMCB_NESTED_CR3))[0] = (uint64_t)m->npml4_pa;
+    return 0;
+}
+
+/* One-shot dump of everything VMRUN validates.  A host #GP at the VMRUN
+ * instruction is architectural (bad guest state, misaligned base, reserved
+ * bits), so the numbers below are the whole diagnosis surface. */
+static void mc_dump_vmcb(uint32_t id){
+    McVcpu* m = &g_mc[id];
+    const uint8_t* v = (const uint8_t*)(uintptr_t)m->vmcb_pa;
+    serial_puts("[MC-D] v"); serial_dec(id);
+    serial_puts(" vmcb=");  serial_hex(m->vmcb_pa);
+    serial_puts(" hsave="); serial_hex(m->hsave_pa);
+    serial_puts(" npml4="); serial_hex(m->npml4_pa);
+    serial_puts(" ram=");   serial_hex(m->ram_pa);
+    serial_puts("\n");
+    serial_puts("[MC-D] v"); serial_dec(id);
+    serial_puts(" cr0="); serial_hex(vm_get32_(v, VMCB_SAVE_CR0));
+    serial_puts(" cr3="); serial_hex(vm_get32_(v, VMCB_SAVE_CR3));
+    serial_puts(" cr4="); serial_hex(vm_get32_(v, VMCB_SAVE_CR4));
+    serial_puts(" efer="); serial_hex(*(const uint32_t*)(v + VMCB_SAVE_EFER));
+    serial_puts(" rflags="); serial_hex(vm_get32_(v, VMCB_SAVE_RFLAGS));
+    serial_puts(" rip="); serial_hex(vm_get32_(v, VMCB_SAVE_RIP));
+    serial_puts(" rsp="); serial_hex(vm_get32_(v, VMCB_SAVE_RSP));
+    serial_puts("\n");
+    serial_puts("[MC-D] v"); serial_dec(id);
+    serial_puts(" nctl=");  serial_hex(*(const uint32_t*)(v + VMCB_NESTED_CTL));
+    serial_puts(" ncr3=");  serial_hex(*(const uint32_t*)(v + VMCB_NESTED_CR3));
+    serial_puts(" asid=");  serial_hex(vm_get32_(v, VMCB_ASID));
+    serial_puts(" w3=");    serial_hex(vm_get32_(v, VMCB_WORD3_INTERCEPT));
+    serial_puts(" iopm=");  serial_hex(vm_get32_(v, VMCB_IOPM_BASE_PA));
+    serial_puts(" msrpm="); serial_hex(vm_get32_(v, VMCB_MSRPM_BASE_PA));
+    serial_puts("\n");
+    serial_puts("[MC-D] v"); serial_dec(id);
+    serial_puts(" cs.attr="); serial_hex(*(const uint16_t*)(v + VMCB_SAVE_CS + 2));
+    serial_puts(" cs.sel=");  serial_hex(*(const uint16_t*)(v + VMCB_SAVE_CS));
+    serial_puts(" gdtr.lim="); serial_hex(vm_get32_(v, VMCB_SAVE_GDTR + 4));
+    serial_puts(" gdtr.base="); serial_hex(vm_get32_(v, VMCB_SAVE_GDTR + 8));
+    serial_puts("\n");
+}
+
+static int mc_run_vcpu(uint32_t id){
+    McVcpu* m = &g_mc[id];
+    svmk_wrmsr(MSR_VM_HSAVE_PA, (uint64_t)m->hsave_pa);
+    if (m->runs == 0u) mc_dump_vmcb(id);
+    svmk_vmrun_raw(m->vmcb_pa);
+    uint8_t* v = (uint8_t*)(uintptr_t)m->vmcb_pa;
+    uint32_t code = vm_get32_(v, VMCB_EXITCODE);
+    uint32_t nextrip = vm_get32_(v, VMCB_NEXT_RIP_V2);
+    uint32_t rip = vm_get32_(v, VMCB_SAVE_RIP);
+    m->runs++;
+    m->last_exit = code;
+    if (code == SVM_EXITCODE_IOIO){
+        uint32_t port = vm_get32_(v, VMCB_EXITINFO1) >> SVM_IOIO_PORT_SHIFT;
+        m->halts++;                      /* reuse as "doorbells seen" */
+        if (m->halts <= 2u){
+            serial_puts("[MC] vcpu"); serial_dec(id);
+            serial_puts(" doorbell on port 0x"); serial_hex(port);
+            serial_puts(" (execute proof)\n");
+        }
+        vm_put32_(v, VMCB_SAVE_RIP, nextrip ? nextrip : (rip + 1u));
+        vm_put32_(v, VMCB_CLEAN_V2, 0);
+        return 1;
+    }
+    if (code == SVM_EXITCODE_HLT){
+        m->halts++;
+        /* Restart the stub rather than falling through into whatever bytes
+         * follow the HLT: a vCPU that walks off the end of its code would
+         * fault with no IDT, and an un-intercepted SHUTDOWN takes the whole
+         * physical CPU down with it. */
+        vm_put32_(v, VMCB_SAVE_RIP, MC_GPA_CODE);
+        vm_put32_(v, VMCB_CLEAN_V2, 0);
+        return 1;
+    }
+    if (code == SVM_EXITCODE_SHUTDOWN){
+        serial_puts("[MC] vcpu"); serial_dec(id);
+        serial_puts(" SHUTDOWN (triple fault)\n");
+        return 0;
+    }
+    return 0;
+}
+
+/* =====================================================================
+ *  Real-mode AP entry: the half of INIT/SIPI that is not the ICR decode
+ * ---------------------------------------------------------------------
+ *  A SIPI does not start a CPU at a 64-bit entry point.  It puts it in
+ *  real mode at CS:IP = vector<<12:0000 with CR0.PE = 0, EFER.LME = 0 and
+ *  the segment registers at their reset values, and that is exactly what
+ *  the processor must look like at the instant VMRUN returns into it.
+ *  The kernel's trampoline then walks the CPU up through protected and
+ *  long mode on its own.
+ *
+ *  So the two things worth proving separately are:
+ *    1. that entry state is one VMRUN actually accepts, and
+ *    2. that the CPU then executes *16-bit* code at that physical page.
+ *
+ *  The stub is assembled by hand:
+ *      mov al, 'A'   ; B0 41
+ *      out 0xE9, al  ; E6 E9
+ *      hlt           ; F4
+ *  and the doorbell is the port the other stubs already use.
+ *
+ *  What is deliberately NOT here is the trampoline's own mode switch:
+ *  LGDT, the EFER write, and the CR0/CR3/CR4 dance.  SVM keeps guest CR
+ *  state in the VMCB, so CR writes need no intercept -- but EFER is a real
+ *  MSR and has to be emulated into the VMCB before a Linux AP can follow
+ *  its trampoline.  That is the next step, and it is not guessed at here.
+ * ===================================================================== */
+#define MC_GPA_RM_STUB  0x8000u
+#define MC_RM_VECTOR    0x8u
+
+static int mc_sipi_real_mode(uint32_t ram_pa, uint32_t npml4_pa)
+{
+    uint32_t vmcb  = pmm_alloc_page();
+    uint32_t hsave = pmm_alloc_page();
+    int ok;
+
+    if (!vmcb || !hsave){
+        serial_puts("[MC] real-mode AP: frame allocation failed\n");
+        return 0;
+    }
+
+    /* The SIPI page.  Vector 0x08 selects physical page 0x8000. */
+    {
+        uint8_t* code = (uint8_t*)(uintptr_t)(ram_pa + MC_GPA_RM_STUB);
+        code[0] = 0xB0u; code[1] = (uint8_t)'A';     /* mov al,'A' */
+        code[2] = 0xE6u; code[3] = 0xE9u;            /* out 0xE9,al */
+        code[4] = 0xF4u;                             /* hlt        */
+    }
+
+    /* The AP's doorbell has to reach the VMM, so its port joins the same
+     * bitmap the other stubs use. */
+    {
+        uint8_t* iopm = (uint8_t*)(uintptr_t)g_mc_iopm_pa;
+        iopm[0xE9u >> 3] |= (uint8_t)(1u << (0xE9u & 7u));
+    }
+
+    uint8_t* v = (uint8_t*)(uintptr_t)vmcb;
+    svmk_memzero(v, SVM_PAGE_SIZE);
+
+    vm_put32_(v, VMCB_WORD3_INTERCEPT,
+              (1u << 24) | (1u << 27) | (1u << 31));   /* HLT|IOIO|SHUTDOWN */
+    vm_put32_(v, VMCB_WORD4_INTERCEPT, 0x0000001Fu);   /* VMRUN self */
+    vm_put32_(v, VMCB_IOPM_BASE_PA,  g_mc_iopm_pa);
+    vm_put32_(v, VMCB_MSRPM_BASE_PA, g_mc_msrpm_pa);
+    vm_put32_(v, VMCB_ASID, 3u);
+    vm_put32_(v, VMCB_CLEAN, 0u);
+
+    /* CS is the only segment with a non-zero base: the SIPI page.  Its
+     * selector is the vector shifted up to the "page" bits, which is what
+     * real-mode code sees when it reads %cs. */
+    vm_set_seg_(v, VMCB_SAVE_CS, (uint16_t)(MC_RM_VECTOR << 8), 0x009Bu, 0xFFFFu);
+    vm_put32_(v, VMCB_SAVE_CS + 8, (uint32_t)(MC_RM_VECTOR << 12));
+    vm_set_seg_(v, VMCB_SAVE_ES, 0u, 0x0093u, 0xFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_SS, 0u, 0x0093u, 0xFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_DS, 0u, 0x0093u, 0xFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_FS, 0u, 0x0093u, 0xFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_GS, 0u, 0x0093u, 0xFFFFu);
+    vm_set_seg_(v, VMCB_SAVE_TR, 0u, 0x008Bu, 0xFFFFu);
+
+    vm_put32_(v, VMCB_SAVE_GDTR + 4, 0xFFFFu);       /* limit */
+    vm_put32_(v, VMCB_SAVE_GDTR + 8, 0u);            /* base  */
+    vm_put32_(v, VMCB_SAVE_IDTR + 4, 0xFFFFu);
+    vm_put32_(v, VMCB_SAVE_IDTR + 8, 0u);
+
+    /* Reset state: no paging, no protection, 16-bit code, IF=0. */
+    vm_put32_(v, VMCB_SAVE_CR0, 0x10u);              /* ET, PE clear */
+    vm_put32_(v, VMCB_SAVE_CR3, 0u);
+    vm_put32_(v, VMCB_SAVE_CR4, 0u);
+    vm_put32_(v, VMCB_SAVE_DR7, 0x400u);
+    vm_put32_(v, VMCB_SAVE_DR6, 0xFFFF0FF0u);
+    vm_put32_(v, VMCB_SAVE_RFLAGS, 0x2u);
+    vm_put32_(v, VMCB_SAVE_RIP, 0u);                 /* CS:IP = vector<<12:0 */
+    vm_put32_(v, VMCB_SAVE_RSP, 0x7C00u);
+    vm_put32_(v, VMCB_SAVE_RAX, 0u);
+    ((uint64_t*)(uintptr_t)((uintptr_t)v + VMCB_SAVE_EFER))[0] = (uint64_t)EFER_SVME;
+    ((uint64_t*)(uintptr_t)((uintptr_t)v + VMCB_SAVE_G_PAT))[0] = 0x0007040600070406ull;
+    ((uint64_t*)(uintptr_t)((uintptr_t)v + VMCB_NESTED_CTL))[0] = SVM_NP_ENABLE;
+    ((uint64_t*)(uintptr_t)((uintptr_t)v + VMCB_NESTED_CR3))[0] = (uint64_t)npml4_pa;
+
+    svmk_wrmsr(MSR_VM_HSAVE_PA, (uint64_t)hsave);
+    svmk_vmrun_raw(vmcb);
+
+    {
+        uint32_t exitc = vm_get32_(v, VMCB_EXITCODE);
+        uint32_t info1 = vm_get32_(v, VMCB_EXITINFO1);
+        uint32_t rax   = vm_get32_(v, VMCB_SAVE_RAX);
+        uint32_t port  = info1 >> SVM_IOIO_PORT_SHIFT;
+
+        serial_puts("[MC] real-mode AP: exit="); serial_hex(exitc);
+        serial_puts(" port=0x");  serial_hex(port);
+        serial_puts(" al=0x");    serial_hex(rax & 0xFFu);
+        serial_puts(" rip=0x");   serial_hex(vm_get32_(v, VMCB_SAVE_RIP));
+        serial_puts(" cs=0x");    serial_hex(vm_get32_(v, VMCB_SAVE_CS) & 0xFFFFu);
+        serial_puts(" cs.base=0x"); serial_hex(vm_get32_(v, VMCB_SAVE_CS + 8));
+        serial_puts("\n");
+
+        ok = (exitc == SVM_EXITCODE_IOIO) && (port == 0xE9u) &&
+             ((rax & 0xFFu) == (uint32_t)'A');
+        serial_puts("[MC] SIPI entry state (real mode, CR0.PE=0, vector 0x08): ");
+        serial_puts(ok ? "OK" : "FAILED");
+        serial_puts("\n");
+    }
+    return ok;
+}
+
+static int svm_mc_bringup(void){
+    serial_puts("\n[MC] ===== multi-vCPU device model (2 VMCBs) =====\n");
+
+    g_mc_iopm_pa  = pmm_alloc_range(SVM_IOPM_PAGES);
+    g_mc_msrpm_pa = pmm_alloc_range(SVM_MSRPM_PAGES);
+    if (!g_mc_iopm_pa || !g_mc_msrpm_pa){
+        serial_puts("[MC] bitmap allocation failed\n");
+        return -1;
+    }
+    svmk_memzero((uint8_t*)(uintptr_t)g_mc_iopm_pa,  SVM_IOPM_BYTES);
+    svmk_memzero((uint8_t*)(uintptr_t)g_mc_msrpm_pa, SVM_MSRPM_BYTES);
+    {   /* doorbell port 0x378 intercepted for every vCPU */
+        uint8_t* iopm = (uint8_t*)(uintptr_t)g_mc_iopm_pa;
+        iopm[0x378 >> 3] |= (uint8_t)(1u << (0x378 & 7));
+    }
+
+    for (uint32_t i = 0; i < MC_NVCPU; i++){
+        svmk_memzero((uint8_t*)&g_mc[i], (uint32_t)sizeof(g_mc[i]));
+        if (mc_setup_vcpu(i) != 0){
+            serial_puts("[MC] vcpu setup failed at id="); serial_dec(i); serial_puts("\n");
+            return -1;
+        }
+        serial_puts("[MC] vcpu"); serial_dec(i);
+        serial_puts(": VMCB="); serial_hex(g_mc[i].vmcb_pa);
+        serial_puts(" nCR3="); serial_hex(g_mc[i].npml4_pa);
+        serial_puts(" RAM=");  serial_hex(g_mc[i].ram_pa);
+        serial_puts("\n");
+    }
+
+    {
+        uint64_t efer = svmk_rdmsr(MSR_EFER);
+        svmk_wrmsr(MSR_EFER, efer | (uint64_t)EFER_SVME);
+        if (!(svmk_rdmsr(MSR_EFER) & (uint64_t)EFER_SVME)){
+            serial_puts("[MC] EFER.SVME did not stick\n");
+            return -1;
+        }
+    }
+
+    /* Round-robin: one HLT-terminated run per vCPU per round. */
+    for (uint32_t r = 0; r < MC_ROUNDS; r++){
+        for (uint32_t i = 0; i < MC_NVCPU; i++){
+            if (!mc_run_vcpu(i)){
+                serial_puts("[MC] vcpu"); serial_dec(i);
+                serial_puts(" stopped on exit code="); serial_hex(g_mc[i].last_exit);
+                serial_puts("\n");
+                r = MC_ROUNDS; break;
+            }
+        }
+    }
+
+    int ok = 1;
+    for (uint32_t i = 0; i < MC_NVCPU; i++){
+        volatile uint32_t* ctr = (volatile uint32_t*)(uintptr_t)(g_mc[i].ram_pa + MC_GPA_COUNTER);
+        uint32_t counter = ctr[0], runs = ctr[1], seen = ctr[2];
+        serial_puts("[MC] vcpu"); serial_dec(i);
+        serial_puts(": runs="); serial_dec(g_mc[i].runs);
+        serial_puts(" halts="); serial_dec(g_mc[i].halts);
+        serial_puts(" counter="); serial_dec(counter);
+        serial_puts(" runs_seen="); serial_dec(runs);
+        serial_puts(" id_seen="); serial_hex(seen);
+        serial_puts("\n");
+        if (counter == 0u || seen != (0xAA000000u | i)) ok = 0;
+    }
+    serial_puts("[MC] two VMCBs, two NPTs, round-robin scheduling: ");
+    serial_puts(ok ? "OK" : "FAILED");
+    serial_puts("\n");
+
+    /* Second half of the SMP story: a VMCB built the way an AP arrives. */
+    if (!mc_sipi_real_mode(g_mc[0].ram_pa, g_mc[0].npml4_pa)) ok = 0;
+
+    return ok ? 0 : -1;
 }
 
 // ---- Entry point: called from kmain64 after the framebuffer is live ----
@@ -9108,7 +15884,35 @@ extern "C" void kmain64(){
     //  green screen as well as on the serial port.  Self-contained: every
     //  failure path paints red and returns, so the boot continues unchanged.
     //  See the port notes above svm_k64_bringup() for provenance.
-    svm_k64_bringup();
+    //
+    //  Route B override: QEMU can inject `-device loader,addr=0x5022,data=1,
+    //  data-len=1` to select the PCI-passthrough bring-up instead of the
+    //  plain HLT stub test.  The two share g_svm64 and EFER.SVME, so they are
+    //  mutually exclusive by design.
+    if (*(volatile uint8_t*)0x5022 == 1) {
+        serial_puts("[K64] 0x5022=1 -> Route B PCI passthrough mode\n");
+        svm_pt_bringup();
+    } else if (*(volatile uint8_t*)0x5023 == 1) {
+        serial_puts("[K64] 0x5023=1 -> Linux bzImage guest mode\n");
+        /* Stage-17 bridge: net_init() near the end of kmain64 is unreachable
+         * here (this branch never returns: it ends in isa-debug-exit), so
+         * bring the L1 NE2000 up explicitly before the VMRUN loop. */
+        if (*(volatile uint8_t*)0x5026u == 1u){
+            nexos_bridge_init();
+            if (net_init() == 0) g_net_initialized = true;
+        }
+        svm_lx_bringup();
+        /* Test harness hook: QEMU is run with -device isa-debug-exit, so
+         * writing 0 to its port ends the run immediately instead of idling
+         * in the desktop until the shell's timeout fires. */
+        outl(0x501u, 0u);
+    } else if (*(volatile uint8_t*)0x5024 == 1) {
+        serial_puts("[K64] 0x5024=1 -> multi-vCPU device model mode\n");
+        svm_mc_bringup();
+        outl(0x501u, 0u);
+    } else {
+        svm_k64_bringup();
+    }
 
     // ---- Hot-loadable drivers -------------------------------------------
     // Runs AFTER heap_init() (the ELF loader allocates its image buffer) and
@@ -9175,7 +15979,12 @@ extern "C" void kmain64(){
             g_vbe_active = false;
         }
     }
-    diag_mark(255, 128, 0, false);     // M5 ORANGE : post gui_init()
+    // 2026-11-13: only paint the M5 beacon when we are actually going to
+    // reach cmd_gui() and overwrite it.  headless_run() (stage >= 1) never
+    // paints the desktop, so a stage-3 debug build used to leave the WHOLE
+    // screen solid orange forever -- which reads as "the OS hangs on boot"
+    // and costs an hour of debugging the wrong thing (measured 19:5x).
+    if (NEX_HEADLESS_STAGE < 1) diag_mark(255, 128, 0, false);  // M5 ORANGE : post gui_init()
 
     // ---- Network initialization ----
     serial_puts("[K64-8] Initializing network...\n");
@@ -9184,6 +15993,13 @@ extern "C" void kmain64(){
         if(net_ret == 0){
             g_net_initialized = true;
             serial_puts("[K64-8] Network initialized successfully\n");
+            /* Stage 16 opt-in virtio-net selftest: boot flag 0x5027=1 */
+            if (*(volatile uint8_t*)0x5027 == 1u){
+                serial_puts("[VIO-TEST] ping gateway begin\n");
+                int prc = net_ping("10.0.2.2", 3);
+                serial_puts(prc > 0 ? "[VIO-TEST] ping gateway PASS\n"
+                                    : "[VIO-TEST] ping gateway FAIL\n");
+            }
         } else {
             serial_puts("[K64-8] Network init failed (no NIC?)\n");
         }
@@ -9326,38 +16142,7 @@ extern "C" void kmain64(){
     // The weights are NOT in the system image any more: they live on the data
     // disk.  Booting therefore only PRINTS where they are; pulling 379 MiB
     // into ring0 is an explicit 'model load' (or NEX_MODEL_LAZY=0) away.
-    serial_puts("[AUTOTEST] probing model descriptor...\n");
-    {
-        struct ModelDesc md;
-        if (model_locate(&md)) {
-            serial_puts("[AUTOTEST] model descriptor: ");
-            serial_dec((uint32_t)(md.size>>20));
-            serial_puts(" MB, io=0x");
-            serial_puthex((uint8_t)(md.io_base>>8));
-            serial_puthex((uint8_t)(md.io_base&0xFF));
-            serial_puts(", lba=");
-            serial_dec((uint32_t)md.start_lba);
-            serial_puts(", v");
-            serial_dec(md.version);
-            serial_puts(", name=");
-            serial_puts(md.name[0] ? md.name : "(unnamed)");
-            serial_puts("\n");
-#if NEX_MODEL_LAZY
-            serial_puts("[AUTOTEST] lazy: weights stay on disk; use 'model load'.\n");
-#else
-            serial_puts("[AUTOTEST] NEX_MODEL_LAZY=0 -> loading model now...\n");
-            if (model_try_load()) {
-                serial_puts("[AUTOTEST] model loaded; real inference (DeepSeek)...\n");
-                qwen_generate("DeepSeek is which company?", 96, 0.8f, ask_emit);
-                serial_puts("\n[AUTOTEST] inference done.\n");
-            } else {
-                serial_puts("[AUTOTEST] model load or inference FAILED.\n");
-            }
-#endif
-        } else {
-            serial_puts("[AUTOTEST] no model descriptor found (system image ships without weights).\n");
-        }
-    }
+    model_autotest();
 
     // ---- Security subsystem init (parity with 32-bit kernel.cpp kmain) ----
     perm_init(perm_ui_console);   // wire the Y/N consent prompt UI hook

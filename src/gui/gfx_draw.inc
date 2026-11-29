@@ -26,7 +26,7 @@
 //   untouched, or every translucent element would change too).
 // ---------------------------------------------------------------------
 #if defined(__x86_64__)
-static int s_text_gamma_sel = 2;   /* 0 off / 1..3 presets; internal on purpose */
+static int s_text_gamma_sel = 1;   /* 0 off / 1..3 presets; internal on purpose */
 
 static const uint8_t k_cov_lut[4][256] = {
     {   // 0: off (identity, reserved)
@@ -877,10 +877,25 @@ inline void Graphics::fill_rounded_rect(int x, int y, int w, int h, int r, Color
         if (x1 <= x0 || y1 <= y0) return;
         int hw = w / 2, hh = h / 2;
         int cx = x + w / 2, cy = y + h / 2;
+        // PERF: the central core [x+r, x+w-r) x [y+r, y+h-r) is guaranteed
+        // opaque -- qx==0 && qy==0 for every pixel there.  The old loop still
+        // evaluated the SDF (including gfx_isqrt) for all w*h pixels, so a
+        // 400x400 window cost ~160k isqrt calls PER FILL.  Fill the core with
+        // the tight row loop (or the SVGA device fill) and keep the AA loop
+        // only for the ~2r*(w+h) border pixels where it actually matters.
+        int kx0 = x + r, ky0 = y + r, kx1 = x + w - r, ky1 = y + h - r;
+        if (kx0 < x0) kx0 = x0;
+        if (ky0 < y0) ky0 = y0;
+        if (kx1 > x1) kx1 = x1;
+        if (ky1 > y1) ky1 = y1;
+        if (kx1 > kx0 && ky1 > ky0)
+            fill_rect(kx0, ky0, kx1 - kx0, ky1 - ky0, c);
         for (int py = y0; py < y1; py++) {
             int ay = ((py < cy) ? (cy - py) : (py - cy)) - (hh - r);
             int qy = (ay > 0) ? ay : 0;
+            bool in_core_rows = (py >= ky0 && py < ky1);
             for (int px = x0; px < x1; px++) {
+                if (in_core_rows && px >= kx0 && px < kx1) continue;
                 int ax = ((px < cx) ? (cx - px) : (px - cx)) - (hw - r);
                 int qx = (ax > 0) ? ax : 0;
                 if (qx == 0 && qy == 0) {            // deep inside: opaque
@@ -909,20 +924,34 @@ inline void Graphics::draw_rounded_rect(int x, int y, int w, int h, int r, Color
         if (y1 > height) y1 = height;
         if (x1 <= x0 || y1 <= y0) return;
         int hw = w / 2, hh = h / 2, cx = x + w / 2, cy = y + h / 2;
+        // A true 1px ANTI-ALIASED stroke.
+        //
+        // The old formula "cov = 256 - dist*256" was wrong twice over:
+        // dist = |isqrt(q2) - r| is an INTEGER, so the only surviving value
+        // was cov=256 (no half-covered ring at all, i.e. a hard binary edge),
+        // and 256 is out of blend_pixel()'s 0..255 contract, so a bright
+        // stroke on a dark backdrop wrote illegal 0x01RRGGBB pixels.
+        // Use the same half-pixel offset as fill_rounded_rect ("128 - d*256")
+        // so the boundary pixel becomes a genuine ~50% blend.
+        //
+        // Equivalence fast reject: isqrt(q2) == r  <=>  r*r <= q2 < (r+1)^2.
+        // A stroke only ever touches that thin band, so every other pixel is
+        // skipped with one multiply instead of a 16-iteration gfx_isqrt().
+        // This matters now that every widget draws a real outline per frame.
+        const int r2lo = r * r, r2hi = (r + 1) * (r + 1);
         for (int py = y0; py < y1; py++) {
             int ay0 = (py < cy) ? (cy - py) : (py - cy);
             int ay  = ay0 - (hh - r);
             int qy  = (ay > 0) ? ay : 0;
+            int qy2 = qy * qy;
+            if (qy2 >= r2hi) continue;
             for (int px = x0; px < x1; px++) {
                 int ax0 = (px < cx) ? (cx - px) : (px - cx);
                 int ax  = ax0 - (hw - r);
                 int qx  = (ax > 0) ? ax : 0;
-                int d   = (qx == 0 && qy == 0) ? -r : gfx_isqrt(qx * qx + qy * qy) - r;
-                int dist = (d < 0) ? -d : d;          // |signed distance to boundary|
-                int cov = 256 - dist * 256;            // 1px stroke: centre full, edge half
-                if (cov <= 0) continue;
-                if (cov > 256) cov = 256;
-                blend_pixel(px, py, c, cov);
+                int q2  = qx * qx + qy2;
+                if (q2 < r2lo || q2 >= r2hi) continue;   // not on the 1px ring
+                blend_pixel(px, py, c, 128);              // half-covered AA edge
             }
         }
 }
@@ -1082,36 +1111,39 @@ inline void Graphics::draw_text_transparent(int x, int y, const char* s, Color f
         }
 }
 
+// These four effects used to call the ASCII-only draw_text_transparent() /
+// draw_text() byte loop.  A UTF-8 CJK glyph was then interpreted as three
+// bogus Latin bytes, so every bold/shadow Chinese title lost its characters
+// (Gfx.TextBold / Gfx.TextShadow looked broken while Gfx.Text was fine).
+// Route all offset passes through the UTF-8 aware rasterisers instead.
+// PERF: a five-pass "bold" (four offsets + centre) rasterised every CJK glyph
+// FIVE times.  Two horizontal passes keep the faux-bold weight while cutting
+// text cost by 60% -- important because every window title used to pay it on
+// every single frame.  Both variants stay UTF-8 aware (see the CJK fix).
 inline void Graphics::draw_text_bold(int x, int y, const char* s, Color fg) {
 
-        draw_text_transparent(x - 1, y, s, fg);
-        draw_text_transparent(x + 1, y, s, fg);
-        draw_text_transparent(x, y - 1, s, fg);
-        draw_text_transparent(x, y + 1, s, fg);
-        draw_text_transparent(x, y, s, fg);
+        draw_text_utf8_transparent(x, y, s, fg);
+        draw_text_utf8_transparent(x + 1, y, s, fg);
 }
 
 inline void Graphics::draw_text_bold_bg(int x, int y, const char* s, Color fg, Color bg) {
 
-        draw_text(x - 1, y, s, fg, bg);
-        draw_text(x + 1, y, s, fg, bg);
-        draw_text(x, y - 1, s, fg, bg);
-        draw_text(x, y + 1, s, fg, bg);
-        draw_text(x, y, s, fg, bg);
+        draw_text_utf8(x, y, s, fg, bg);
+        draw_text_utf8(x + 1, y, s, fg, bg);
 }
 
 inline void Graphics::draw_text_shadow(int x, int y, const char* s, Color fg,
                           Color sh, int so) {
 
-        draw_text_transparent(x + so, y + so, s, sh);
-        draw_text_transparent(x, y, s, fg);
+        draw_text_utf8_transparent(x + so, y + so, s, sh);
+        draw_text_utf8_transparent(x, y, s, fg);
 }
 
 inline void Graphics::draw_text_shadow_bg(int x, int y, const char* s, Color fg, Color bg,
                              Color sh, int so) {
 
-        draw_text(x + so, y + so, s, sh, bg);
-        draw_text(x, y, s, fg, bg);
+        draw_text_utf8(x + so, y + so, s, sh, bg);
+        draw_text_utf8(x, y, s, fg, bg);
 }
 
 inline int Graphics::zfont_find_unicode(uint32_t cp) {
@@ -1176,6 +1208,66 @@ inline void Graphics::draw_text_utf8_transparent(int x, int y, const char* s, Co
                               ((unsigned char)s[2] & 0x3F);
                 s += 3;
                 cx += draw_cjk_transparent(cx, y, cp, fg);
+            } else if ((c & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) {
+                s += 2;
+            } else s++;
+        }
+}
+
+// ---- weighted text: clean faux-bold via coverage-domain swell ----------
+// The old draw_text_bold() rasterised the whole string twice (x and x+1),
+// which stacks alpha twice on every edge -> muddy/dirty fringes.  Here each
+// glyph is rasterised ONCE and its coverage bitmap is dilated horizontally
+// (max with the left neighbour) before a single blend, so the edge stays a
+// clean single-coverage AA ramp while the stroke gains weight.  weight 2
+// also adds 1px tracking for a fuller, less cramped look.
+// CJK is deliberately NOT dilated: at 16px the strokes sit ~1px apart and any
+// dilation floods the counters into an unreadable blob (BUG-N2).  Vector CJK
+// already has clean AA, so it is drawn at true coverage -> Chinese never
+// turns to blocks even with weight>0.
+inline int Graphics::draw_char_weighted(int x, int y, char ch, Color fg, int weight) {
+        uint8_t c = (uint8_t)ch;
+        if (weight <= 0) return draw_char(x, y, ch, fg, (Color)-1);
+        if (g_font_mode != 0 && vec_ready()) {
+            int w = 0, h = 0, xo = 0, yo = 0;
+            const uint8_t* g = gc_get(c, g_font_px, &w, &h, &xo, &yo);
+            if (!g) {
+                g = vec_glyph(c, g_font_px, &w, &h, &xo, &yo);
+                if (g) { const uint8_t* cp = gc_put(c, g_font_px, w, h, xo, yo, g); if (cp) g = cp; }
+            }
+            if (g) {
+                int gx = x + xo, gy = y;
+                for (int row = 0; row < h; row++) {
+                    const uint8_t* src = g + (size_t)row * w;
+                    for (int col = 0; col < w; col++) {
+                        int a = src[col];
+                        if (col > 0 && src[col - 1] > a) a = src[col - 1];  // swell left
+                        if (a > 4) blend_pixel_lin(gx + col, gy + row, fg, gfx_cov_a(a));
+                    }
+                }
+                int adv = vec_advance(c, g_font_px);
+                if (adv <= 0) adv = w + 1;
+                return adv + (weight >= 2 ? 1 : 0);   // optional tracking
+            }
+        }
+        return draw_char(x, y, ch, fg, (Color)-1);   // non-vector fallback
+}
+
+inline void Graphics::draw_text_weighted(int x, int y, const char* s, Color fg, int weight) {
+        int cx = x;
+        while (*s) {
+            unsigned char c = (unsigned char)*s;
+            if (c < 0x80) {
+                if (c == '\n') { cx = x; y += g_font_h; }
+                else { cx += draw_char_weighted(cx, y, (char)c, fg, weight); }
+                s++;
+            } else if ((c & 0xF0) == 0xE0 &&
+                       (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+                uint32_t cp = ((c & 0x0F) << 12) |
+                              (((unsigned char)s[1] & 0x3F) << 6) |
+                              ((unsigned char)s[2] & 0x3F);
+                s += 3;
+                cx += draw_cjk_transparent(cx, y, cp, fg);  // no dilation (BUG-N2)
             } else if ((c & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) {
                 s += 2;
             } else s++;
@@ -1260,15 +1352,24 @@ inline void Graphics::fill_circle(int cx, int cy, int r, Color c) {
         if (x1 > width)  x1 = width;
         if (y1 > height) y1 = height;
         if (x1 <= x0 || y1 <= y0) return;
+        // Coverage from the SQUARED distance (exact integers, no isqrt): the
+        // old "128 - isqrt(q2)*256" quantised distance to whole pixels, so
+        // the rim wobbled +-1 px with direction and discs looked lumpy.
+        // r2i ~ (r-0.5)^2, r2o ~ (r+0.5)^2, ramp width 2r ~= 1 radial px.
+        const long r2o = (long)r * r + r;
+        const long r2i = (long)r * r - r;
+        const long den = (2L * r > 0) ? 2L * r : 1;
         for (int py = y0; py < y1; py++) {
-            int dy = py - cy;
+            long dy = py - cy;
+            long dy2 = dy * dy;
+            if (dy2 >= r2o) continue;
             for (int px = x0; px < x1; px++) {
-                int dx   = px - cx;
-                int dist = gfx_isqrt(dx * dx + dy * dy);
-                int ds   = dist - r;                 // <0 inside, >0 outside
-                int cov  = 128 - ds * 256;           // inside -> clamp 256, edge 128, 0.5px AA out
+                long dx = px - cx;
+                long d2 = dx * dx + dy2;
+                if (d2 >= r2o) continue;
+                int cov = 255;
+                if (d2 > r2i) cov = (int)((r2o - d2) * 255 / den);
                 if (cov <= 0) continue;
-                if (cov > 256) cov = 256;
                 blend_pixel(px, py, c, cov);
             }
         }
@@ -1283,16 +1384,26 @@ inline void Graphics::draw_circle(int cx, int cy, int r, Color c) {
         if (x1 > width)  x1 = width;
         if (y1 > height) y1 = height;
         if (x1 <= x0 || y1 <= y0) return;
+        // 1-px AA stroke centred on radius r, coverage from the SQUARED
+        // distance: coverage peaks at 255 on the centreline and falls
+        // linearly to 0 across (r-0.5)²..(r+0.5)², so the stroke does not
+        // look like a flat translucent ring (the old "always 128" version
+        // rendered as a washed-out band).
+        const long lo = (long)r * r - r;    // ~ (r-0.5)^2
+        const long hi = (long)r * r + r;    // ~ (r+0.5)^2
+        const long mid = (long)r * r;
+        const long den = (2L * r > 0) ? 2L * r : 1;
         for (int py = y0; py < y1; py++) {
-            int dy = py - cy;
+            long dy = py - cy;
+            long dy2 = dy * dy;
+            if (dy2 >= hi) continue;
             for (int px = x0; px < x1; px++) {
-                int dx   = px - cx;
-                int dist = gfx_isqrt(dx * dx + dy * dy);
-                int ds   = dist - r;
-                int ad   = (ds < 0) ? -ds : ds;       // |distance to boundary|
-                int cov  = 256 - ad * 256;            // 1px stroke: centre full, edge half
+                long dx = px - cx;
+                long q2 = dx * dx + dy2;
+                if (q2 <= lo || q2 >= hi) continue;
+                int cov = (q2 <= mid) ? (int)((q2 - lo) * 255 / den)
+                                      : (int)((hi - q2) * 255 / den);
                 if (cov <= 0) continue;
-                if (cov > 256) cov = 256;
                 blend_pixel(px, py, c, cov);
             }
         }

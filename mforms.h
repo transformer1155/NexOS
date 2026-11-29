@@ -49,8 +49,39 @@ struct MFormsHost {
     // desktop halo).  Drives h.glow -> mh_glow(); matches the gui.cpp native
     // drawer mh_glow(int cx,int cy,int rx,int ry,uint32_t,int).
     void (*glow)        (int cx, int cy, int rx, int ry, uint32_t color, int alpha);
+    // ---- extended UI primitives (UI API layer) ------------------------
+    // Alpha-composite a solid rect / an AA rounded rect over whatever is
+    // already in the backbuffer: shadows, tinted scrims, hover fades.
+    void (*blend_rect)  (int x, int y, int w, int h, uint32_t c, int alpha);
+    void (*blend_round) (int x, int y, int w, int h, int r, uint32_t c, int alpha);
+    // Direct pixel access, SCREEN space (Graphics bounds-checks both).
+    void (*put_pixel)   (int x, int y, uint32_t c);
+    uint32_t (*get_pixel)(int x, int y);
+    // Faux-bold and soft-shadow UTF-8 text at the default glyph height.
+    void (*text_bold)   (int x, int y, const char* s, uint32_t fg);
+    void (*text_shadow) (int x, int y, const char* s, uint32_t fg,
+                         uint32_t sh, int so);
     // UTF-8 text at an explicit glyph height `px` (default Gfx.Text uses 16).
     void (*text_px)     (int x, int y, const char* s, uint32_t fg, int px);
+    // Weighted UTF-8 text: explicit glyph height + faux-bold weight rendered
+    // via coverage-domain swell (clean single-blend edges, CJK undilated).
+    // weight 0=normal 1=bold 2=bold+tracking.
+    void (*text_w)      (int x, int y, const char* s, uint32_t fg, int px,
+                         int weight);
+    // Hardened TrueType engine (ttf_render.c): draws UTF-8 text via the
+    // validated/lru-cached render_text_ttf() path.  NULL on the 32-bit kernel.
+    void (*text_ttf)    (int x, int y, const char* s, uint32_t fg, int px);
+    // Coverage-AA annular arc (thick ring segment) with feathered end caps:
+    // (cx, cy, r, a0, a1, thickness, color), angles in degrees 0=E 90=S.
+    void (*ring_aa)     (int cx, int cy, int r, int a0, int a1, int w,
+                         uint32_t c);
+    // ---- full-screen STATIC-layer cache (frame-rate optimisation) ------
+    // The managed UI paints its expensive, unchanging backdrop exactly once
+    // and captures the resulting backbuffer here.  Every later frame restores
+    // it with row copies (~3 MB memcpy) and re-runs only the cheap dynamic
+    // paint.  Host.WallInvalid() drops the cache (theme / wallpaper change).
+    void (*cache_capture)(void);
+    void (*cache_restore)(void);
     // Pixel width of a UTF-8 string at glyph height `px` (for centring).
     int  (*measure_px)  (const char* s, int px);
     int  (*measure)     (const char* s);      // pixel width of a UTF-8 string
@@ -191,6 +222,18 @@ int  mforms_start(void);
 
 // True once mforms_start() has succeeded.
 int  mforms_ready(void);
+
+// Non-zero in a "Demo-only" kernel build: shell.mex is NOT loaded at all,
+// Demo.mex owns the full screen and receives every desktop-level input
+// event.  Defined in mforms.cpp and queried at RUNTIME by gui_legacy.cpp, so
+// only ONE translation unit needs the NEX_DEMO_ONLY macro (mforms64.o) --
+// putting it in CXX64FLAGS would silently mix staged objects again.
+int  mforms_demo_only(void);
+
+// Static-layer cache handshake (gui_legacy.cpp -> mforms.cpp).  1 == the host
+// holds a valid cached backdrop, so demo_fullscreen_paint() restores it and
+// runs only the dynamic managed paint; 0 == rebuild via App.Main::PaintStatic.
+void mforms_demo_cache_set(int hit);
 
 // Human-readable reason the last operation failed.
 const char* mforms_report(void);

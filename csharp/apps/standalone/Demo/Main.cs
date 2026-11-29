@@ -6,31 +6,60 @@ namespace App
 {
     public static class Main
     {
-        static NexOS.Forms.App app;
+        // Concrete type, not the App base: the two-stage paint and the
+        // window-drag entry points are specific to the UI-API desktop.
+        static NexOS.Forms.DemoApp app;
 
         public static void Init()
         {
+            // Persistent UI state is created BEFORE the DemoApp ctor: the
+            // ctor configures the three text fields (hint / mode / limit).
+            // Paint() rewinds the frame heap, so these arrays must live on
+            // the persistent side.  All three Init() calls are idempotent --
+            // App.Main::Init() is re-entered on every Paint/Click/Key.
+            NexOS.Forms.Anim.Init();
+            NexOS.Forms.UiBuf.Init();
+            // NOTE: Input.* is owned by the Editor app now (it has its own
+            // managed heap).  The desktop only manages window chrome, the
+            // taskbar, the Start menu and the shared look.
+            NexOS.Forms.Desk.Init();
             if (app == null)
             {
                 app = new NexOS.Forms.DemoApp();
                 app.id = 0;
                 app.KindId = 11;
             }
-            // W.* controls register their hit rects on App.Current.  The
-            // desktop shell normally sets this before Paint; a standalone
-            // slot has to do it itself.
+            // W.* / Wx.* controls register their hit rects on App.Current.
+            // A standalone slot has to do this itself (no desktop shell).
             NexOS.Forms.App.Current = app;
-            // Anim's tween pool must live in the PERSISTENT part of this
-            // slot's managed heap: Paint() rewinds the frame heap.
-            NexOS.Forms.Anim.Init();
         }
 
+        // STAGE 1 of the frame-rate optimisation: called ONLY when the host's
+        // cached static backdrop has been invalidated (theme / wallpaper /
+        // resolution change).  Everything drawn here must be state-independent.
+        public static int PaintStatic(int w, int h)
+        {
+            Init();
+            app.OnPaintStatic(w, h);
+            return 0;
+        }
+
+        // STAGE 2: windows, controls, animation, clock, caret.  Runs every
+        // frame on top of the restored static backdrop.
         public static int Paint(int id, int w, int h)
         {
             Init();
             app.id = id;
             app.OnPaint();
             return 0;
+        }
+
+        // Managed window drag: phase 0 press (returns 1 to arm), 1 move,
+        // 2 release.  All coordinates are SCREEN pixels.
+        public static int Drag(int x, int y, int phase)
+        {
+            Init();
+            return app.OnDrag(x, y, phase);
         }
 
         public static int Click(int id, int x, int y)

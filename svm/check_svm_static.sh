@@ -94,6 +94,9 @@ run_test test_svm_static.cpp test_svm_static "$OUT/probe.o"
 echo "--- NPT builder (independent walker) ---"
 run_test test_npt_build.cpp  test_npt_build  "$OUT/nptb.o"
 
+echo "--- NPT MMIO UC mapping (PCI passthrough stage 1) ---"
+run_test test_npt_mmio.cpp   test_npt_mmio   "$OUT/nptb.o"
+
 echo "--- VMCB initialiser (APM2 field-by-field) ---"
 run_test test_vmcb_init.cpp  test_vmcb_init  "$OUT/vmcbinit.o"
 

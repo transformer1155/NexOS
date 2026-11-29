@@ -72,9 +72,9 @@ def main():
     run_stage("4/5  kernel apps.overlay.json merge logic",
               [PY, os.path.join(ROOT, "tools", "verify_ai_overlay.py")])
 
-    # 5: WinHost 整体编译
-    run_stage("5/5  WinHost full build",
-              ["dotnet", "build", "csharp/winhost/WinHost.csproj",
+    # 5: Demo.mex 托管层整体编译（旧的 WinHost 桌面宿主已移除）
+    run_stage("5/5  Demo managed UI build",
+              ["dotnet", "build", "csharp/apps/standalone/Demo/App.csproj",
                "-c", "Release"])
 
     print()

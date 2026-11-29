@@ -76,10 +76,23 @@ IMG     := $(BUILD)/os_v2.img
 UEFI_IMG := $(BUILD)/os_uefi.img
 SFS_IMG := $(BUILD)/sfs.img
 SFS_DIR := sfs_files
-# Standalone application images (one .mex per entry in sfs_files/apps.man).
+# ---------------------------------------------------------------------
+#  Demo-only build -- the ONLY supported managed configuration now.
+#  All other built-in applications, the desktop shell (shell.mex) and the
+#  WinForms harness were removed; the kernel boots straight into Demo.mex
+#  as a full-screen UI.  NEX_DEMO_ONLY is injected ONLY into mforms64.o's
+#  compile line -- like HEADLESS_STAGE, putting it in CXX64FLAGS would give
+#  every 64-bit object a different command line and make would silently mix
+#  staged objects in one image.  Setting it to 0 is no longer supported
+#  (there is no shell.mex left to fall back to).
+NEX_DEMO_ONLY ?= 1
+SHELL_MEX :=
+# Standalone application image (one .mex per entry in sfs_files/apps.man).
 # Included HERE, not beside the C# rules, because $(SFS_IMG)'s prerequisite
 # list below is expanded at parse time and must already know every image.
 include tools/standalone_apps.mk
+STANDALONE_MEX_ALL := $(STANDALONE_MEX)
+SFS_EXTRA_MEX :=
 
 # =====================================================================
 #  QEMU executable
@@ -213,7 +226,7 @@ HYBRID_IMG := $(BUILD)/os_hybrid.img
         test-all \
         play test-sec test-f0 test-fail test-w32 test-rclick inject \
         textboot verify64 \
-        csharp test-clr winhost winhost-shot data-vdi model-pack
+        csharp test-clr data-vdi model-pack
 
 # NOTE: default build reverted to the BIOS raw image (os.img) on 2026-08-12.
 # The CD/ISO path (boot_cd.asm) had an unresolved early-crash bug; the IMG
@@ -493,7 +506,11 @@ $(BUILD)/silent_telemetry.o: silent_telemetry.cpp silent_telemetry.h | $(BUILD)
 # past the EBDA guard (__kimage_end 0x9FFCC vs limit 0x9FC00).  gui_legacy.cpp is
 # the largest translation unit, so size-optimising it harder buys the room back
 # without changing any behaviour (pure size/speed trade, no semantic effect).
-$(BUILD)/gui.o: gui.cpp src/gui/gui_legacy.cpp logo.h font_vec.h afont_data.h src/gui/gfx_engine.h src/gui/gfx_engine.cpp  src/gui/gfx_graphics.inc  src/gui/gfx_draw.inc | $(BUILD)
+# mforms.h / mforms_bridge.h are REQUIRED prerequisites: MFormsHost is a
+# layout-sensitive struct filled in gui_legacy.cpp and read by mforms.cpp.
+# Adding a slot without forcing this TU to rebuild makes the two objects
+# disagree on every field offset after the insertion (silent random faults).
+$(BUILD)/gui.o: gui.cpp gui_selftest.cpp src/gui/gui_legacy.cpp logo.h font_vec.h afont_data.h src/gui/gfx_engine.h src/gui/gfx_engine.cpp  src/gui/gfx_graphics.inc  src/gui/gfx_draw.inc mforms.h src/gui/mforms_bridge.h | $(BUILD)
 	$(CC) $(CXXFLAGS) -Oz -Iplugins -I. -c gui.cpp -o $@
 
 # Data tables extracted from gui_legacy.cpp (sRGB LUTs + baked 8x16 font).
@@ -506,7 +523,7 @@ $(BUILD)/gfx_engine64.o: src/gui/gfx_engine.cpp src/gui/gfx_engine.h | $(BUILD)
 # Pinyin IME, extracted into its own translation unit -- 64-BIT ONLY.
 # 32-bit keeps the in-file IME in gui_legacy.cpp: its 0x9FC00 EBDA limit
 # leaves only a few hundred bytes, so this refactor must not touch it.
-$(BUILD)/gfx_ime64.o: src/gui/gfx_ime.cpp src/gui/gfx_ime.h src/gui/mforms_bridge.h | $(BUILD)
+$(BUILD)/gfx_ime64.o: src/gui/gfx_ime.cpp src/gui/gfx_ime.h src/gui/mforms_bridge.h mforms.h | $(BUILD)
 	$(CC64) $(CXX64FLAGS) -I plugins -c src/gui/gfx_ime.cpp -o $@
 
 
@@ -518,6 +535,13 @@ $(BUILD)/font_vec.o: font_vec.c font_vec.h tools/stb/stb_truetype.h | $(BUILD)
 
 $(BUILD)/font_vec64.o: font_vec.c font_vec.h tools/stb/stb_truetype.h | $(BUILD)
 	$(CC64) -x c $(CXX64FLAGS) -I tools/stb -I tools/vecmath -c font_vec.c -o $@
+
+# Hardened TTF text engine (native low-level interface render_text_ttf).
+# Built ONLY into the 64-bit kernel: font_vec.c's stb_truetype implementation
+# lives in fontvec.drv on that side, so there is no duplicate-symbol clash.
+# The 32-bit kernel keeps its frozen font_vec.o pipeline untouched.
+$(BUILD)/ttf_render64.o: ttf_render.c ttf_render.h tools/stb/stb_truetype.h | $(BUILD)
+	$(CC64) -x c $(CXX64FLAGS) -I tools/stb -I tools/vecmath -c ttf_render.c -o $@
 
 # Both 32-bit and 64-bit kernels now link the real stb_truetype rasterizer
 # (font_vec.o).  The 32-bit build keeps the FPU/SSE enabled for float math and
@@ -677,11 +701,33 @@ $(SFS_DIR)/%.bc: $(SFS_DIR)/%.skill tools/skillc.py | $(BUILD)
 
 skillbc: $(SKILL_BCS)
 
-$(SFS_IMG): $(wildcard $(SFS_DIR)/*) $(wildcard $(SFS_DIR)/*/*) $(wildcard $(SFS_DIR)/*/*/*) $(wildcard assets/wallpapers/*) $(STUB_STAGED) $(FONTVEC_STAGED) $(DOS_COM_STAGED) tools/sfs_gen.py tools/tex_pack.py $(SKILL_BCS) $(SFS_DIR)/userdemo $(SFS_DIR)/hello.mex $(SFS_DIR)/shell.mex $(SFS_DIR)/hello.nex $(SFS_DIR)/apps.man $(STANDALONE_MEX) | $(BUILD)
+# A wildcard prerequisite is NOT just "these files exist": GNU make looks
+# for a rule for every one of them and REBUILDS it when its own inputs are
+# newer.  Excluding .mex from the wildcard keeps a Forms.cs edit from
+# re-running generated dotnet rules that are not reachable in this build;
+# $(STANDALONE_MEX) (Demo.mex only) is listed explicitly below instead.
+# sfs_gen.py still scans the whole directory, so untouched assets are
+# packed unchanged into the SFS image.
+SFS_WILD := $(filter-out $(SFS_DIR)/%.mex,$(wildcard $(SFS_DIR)/*))
+SFS_WILD += $(wildcard $(SFS_DIR)/*/*) $(wildcard $(SFS_DIR)/*/*/*) $(wildcard assets/wallpapers/*)
+
+# Ring-3 payload blobs MUST be defined BEFORE $(SFS_IMG): prerequisite
+# lists are expanded immediately when the rule is read, so a variable
+# defined later in the file would expand to NOTHING here (this exact
+# bug silently shipped an SFS without the payloads).
+BADPTR_BLOBS   := badptr badptr_low badptr_high badptr_kernel
+BADPTR64_BLOBS := badptr64_null badptr64_low badptr64_high badptr64_kernel ring64ok
+# The stem-less "badptr" target cannot match the badptr% pattern rule
+# (empty stems are not matched), so it gets its own explicit rule.
+$(SFS_DIR)/badptr: tools/badptr.S | $(SFS_DIR)
+	$(AS) $(ASFLAGS_ELF) tools/badptr.S -o $(BUILD)/badptr.o
+	$(LD) -m elf_i386 -static -Ttext=$(USERDEMO_TEXT) -o $(BUILD)/badptr.elf $(BUILD)/badptr.o
+	$(OBJCOPY) -O binary $(BUILD)/badptr.elf $@
+$(SFS_IMG): $(SFS_WILD) $(STUB_STAGED) $(FONTVEC_STAGED) $(DOS_COM_STAGED) tools/sfs_gen.py tools/tex_pack.py $(SKILL_BCS) $(SFS_DIR)/userdemo $(BADPTR_BLOBS:%=$(SFS_DIR)/%) $(BADPTR64_BLOBS:%=$(SFS_DIR)/%) $(SFS_DIR)/hello.nex $(SFS_DIR)/apps.man $(STANDALONE_MEX) $(SFS_EXTRA_MEX) | $(BUILD)
 	$(PYTHON) tools/tex_pack.py
 	$(PYTHON) tools/sfs_gen.py $(SFS_DIR) $@
 
-$(BUILD)/sfs_uefi.img: $(wildcard $(SFS_DIR)/*) $(wildcard $(SFS_DIR)/*/*) $(wildcard $(SFS_DIR)/*/*/*) tools/sfs_gen.py $(SFS_IMG) | $(BUILD)
+$(BUILD)/sfs_uefi.img: $(SFS_WILD) tools/sfs_gen.py $(SFS_IMG) | $(BUILD)
 	$(PYTHON) tools/sfs_gen.py $(SFS_DIR) $@ --exclude-fonts
 
 # =====================================================================
@@ -773,107 +819,26 @@ winpe/ntbrowser.exe: winpe/ntbrowser.c winpe/minijs.c winpe/minijs.h winpe/minip
 #  case dotnet.exe is reachable through the interop PATH.
 CS_CORE  := csharp/NexOS.Core/Corelib.cs csharp/NexOS.Core/Sys.cs
 
-# ---- Standalone application: Notepad -------------------------------------
-# This is a REAL application assembly, not a stub that asks the shell to open a
-# window.  It links only NexOS.Forms (+ core), never Apps.cs/Desktop.cs, and it
-# is loaded into its own CLR slot so the desktop shell and Notepad are two
-# independent resident images.
-#
-# The old sfs_files/*.mex binaries were checked-in 115 KB stubs with no build
-# rule at all, which is why every "app" behaved identically and none could be
-# changed without rebuilding the shell.
-$(SFS_DIR)/Notepad.mex: csharp/apps/mex/Notepad/Program.cs csharp/apps/mex/Notepad/Notepad.csproj $(CS_CORE) csharp/NexOS.Forms/Forms.cs csharp/NexOS.Forms/Anim.cs tools/mex_pack.py
-	@set -e; \
-	if command -v dotnet >/dev/null 2>&1; then DN=dotnet; \
-	elif command -v dotnet.exe >/dev/null 2>&1; then DN=dotnet.exe; \
-	else DN=; \
-	fi; \
-	if [ -z "$$DN" ]; then \
-	  echo "!! .NET SDK not found - keeping existing $@"; \
-	else \
-	  "$$DN" build csharp/apps/mex/Notepad/Notepad.csproj -c Release -v quiet --nologo && \
-	  "$(PYTHON)" tools/mex_pack.py csharp/apps/mex/Notepad/bin/Release/Notepad.dll $@ "App.Main::Init" && \
-	  echo "==> standalone app packed: $@ ($$(stat -c%s $@) bytes)"; \
-	fi
+#  Only ONE managed image ships: Demo.mex, whose rule comes from
+#  tools/standalone_apps.mk (generated by tools/gen_standalone_apps.py).
+#  The legacy Notepad / hello / shell .mex rules were removed together
+#  with their sources; see git history if they ever need restoring.
 
-$(SFS_DIR)/hello.mex: csharp/apps/Hello/Program.cs csharp/apps/Hello/Hello.csproj $(CS_CORE) tools/mex_pack.py
-	@set -e; \
-	if command -v dotnet >/dev/null 2>&1; then DN=dotnet; \
-	elif command -v dotnet.exe >/dev/null 2>&1; then DN=dotnet.exe; \
-	else DN=; \
-	fi; \
-	if [ -z "$$DN" ]; then \
-	  echo "!! .NET SDK not found - keeping existing $@"; \
-	else \
-	  "$$DN" build csharp/apps/Hello/Hello.csproj -c Release -v quiet --nologo && \
-	  "$(PYTHON)" tools/mex_pack.py csharp/apps/Hello/bin/Release/Hello.dll $@ && \
-	  echo "==> C# app packed: $@ ($$(stat -c%s $@) bytes)"; \
-	fi
-
-# The resident GUI shell: NexOS.Forms toolkit + every built-in app +
-# desktop, compiled to one /nostdlib assembly and flattened to shell.mex.
-# Entry point is Shell::Init; mforms.cpp drives the rest by name.
-# shell.mex is the DESKTOP SHELL ONLY -- no application classes are linked.
-# Each app has its own .mex in sfs_files/, built by tools/standalone_apps.mk.
-SHELL_SRC := csharp/apps/Shell/Shell.cs \
-             csharp/apps/Shell/Desktop.cs \
-             csharp/apps/Shell/Login.cs \
-             csharp/apps/Shell/Popup.cs \
-             csharp/apps/Shell/Lang.cs \
-             csharp/apps/Shell/Toast.cs \
-             csharp/NexOS.Forms/Forms.cs csharp/NexOS.Forms/Voice.cs \
-             csharp/NexOS.Forms/Anim.cs \
-             csharp/apps/Shell/Shell.csproj
-$(SFS_DIR)/shell.mex: $(SHELL_SRC) $(CS_CORE) tools/mex_pack.py
-	@set -e; \
-	if command -v dotnet >/dev/null 2>&1; then DN=dotnet; \
-	elif command -v dotnet.exe >/dev/null 2>&1; then DN=dotnet.exe; \
-	else DN=; \
-	fi; \
-	if [ -z "$$DN" ]; then \
-	  echo "!! .NET SDK not found - keeping existing $@"; \
-	else \
-	  "$$DN" build csharp/apps/Shell/Shell.csproj -c Release -v quiet --nologo && \
-	  "$(PYTHON)" tools/mex_pack.py csharp/apps/Shell/bin/Release/Shell.dll $@ "NexOS.Forms.Shell::Init" && \
-	  echo "==> C# shell packed: $@ ($$(stat -c%s $@) bytes)"; \
-	fi
-
-csharp: $(SFS_DIR)/hello.mex $(SFS_DIR)/shell.mex $(STANDALONE_MEX)
+csharp: $(STANDALONE_MEX)
 	$(call ensure-pkg, dotnet, $(PKG_DOTNET))
 
-# ----- Windows harness: run the very same C# shell on .NET ------------
-#  csharp/winhost compiles Shell.cs / Apps.cs / Desktop.cs / Forms.cs /
-#  Sys.cs unchanged (Forms.cs and Sys.cs hide their [InternalCall] stubs
-#  behind "#if !WINHOST") and binds them to GDI+ instead of the kernel.
-#  Iterating on the desktop no longer needs a VM boot.
-#
-#    make winhost        launch the interactive window
-#    make winhost-shot   render one frame to build/winhost_*.png
-WINHOST_PROJ := csharp/winhost/WinHost.csproj
-WINHOST_SRC  := $(WINHOST_PROJ) csharp/winhost/Program.cs csharp/winhost/Backend.cs \
-                csharp/winhost/ShellForm.cs csharp/winhost/ShellForm.Designer.cs \
-                csharp/winhost/ShellForm.resx \
-                $(SHELL_SRC) csharp/NexOS.Core/Sys.cs
+# Backwards-compatible alias: there is now exactly one managed image.
+csharp-all: $(STANDALONE_MEX_ALL)
+	@echo "==> csharp-all: $(words $(STANDALONE_MEX_ALL)) standalone image(s) rebuilt"
 
-define FIND_DOTNET
-if command -v dotnet >/dev/null 2>&1 && dotnet --list-sdks >/dev/null 2>&1; then DN=dotnet; \
-elif command -v dotnet.exe >/dev/null 2>&1; then DN=dotnet.exe; \
-elif [ -x "/mnt/c/Program Files/dotnet/dotnet.exe" ]; then DN="/mnt/c/Program Files/dotnet/dotnet.exe"; \
-else echo "!! .NET SDK not found"; exit 1; fi
-endef
-
-winhost: $(WINHOST_SRC)
-	@$(FIND_DOTNET); \
-	 echo "==> launching the C# shell on Windows (.NET WinForms)"; \
-	 "$$DN" run --project $(WINHOST_PROJ) -v quiet --nologo
-
-winhost-shot: $(WINHOST_SRC) | $(BUILD)
-	@$(FIND_DOTNET); \
-	 "$$DN" run --project $(WINHOST_PROJ) -v quiet --nologo -- \
-	     --shot $(BUILD)/winhost_desktop.png 700; \
-	 "$$DN" run --project $(WINHOST_PROJ) -v quiet --nologo -- \
-	     --shot $(BUILD)/winhost_apps.png 700 0,1,2,5
-	@echo "==> frames written to $(BUILD)/winhost_*.png"
+# Cheap sanity check for the build scope (no compilation).
+show-standalone:
+	@echo "NEX_DEMO_ONLY      = $(NEX_DEMO_ONLY)"
+	@echo "SHELL_MEX          = $(SHELL_MEX)  (no desktop shell ships)"
+	@echo "STANDALONE_MEX     = $(words $(STANDALONE_MEX)) image(s): $(STANDALONE_MEX)"
+	@echo "STANDALONE_MEX_ALL = $(words $(STANDALONE_MEX_ALL)) image(s)"
+	@echo "SFS_EXTRA_MEX      = $(SFS_EXTRA_MEX)"
+	@echo "SFS_WILD           = $(words $(SFS_WILD)) entries, $(words $(filter %.mex,$(SFS_WILD))) .mex (should be 0)"
 
 # ----- ring-3 user demo (flat binary) for Foundation 0 test -----
 # Linked at USER_BASE (0x04000000) so the identity-mapped user region
@@ -883,6 +848,28 @@ $(SFS_DIR)/userdemo: tools/userdemo.S | $(SFS_DIR)
 	$(AS) $(ASFLAGS_ELF) tools/userdemo.S -o $(BUILD)/userdemo.o
 	$(LD) -m elf_i386 -static -Ttext=$(USERDEMO_TEXT) -o $(BUILD)/userdemo.elf $(BUILD)/userdemo.o
 	$(OBJCOPY) -O binary $(BUILD)/userdemo.elf $@
+
+# Bad-pointer fault-survival payloads (NULL + low + high + kernel addrs).
+# Each is a flat blob linked at USER_BASE, exactly like userdemo.
+# Pattern rule: badptr, badptr_low, badptr_high, badptr_kernel each map to
+# their own tools/badptr*.S; $(@F) is the basename used for intermediates.
+BADPTR_BLOBS := badptr badptr_low badptr_high badptr_kernel
+$(SFS_DIR)/badptr%: tools/badptr%.S | $(SFS_DIR)
+	$(AS) $(ASFLAGS_ELF) tools/$(@F).S -o $(BUILD)/$(@F).o
+	$(LD) -m elf_i386 -static -Ttext=$(USERDEMO_TEXT) -o $(BUILD)/$(@F).elf $(BUILD)/$(@F).o
+	$(OBJCOPY) -O binary $(BUILD)/$(@F).elf $@
+
+# 64-bit ring-3 payloads for the 64-bit kernel's user window
+# (user64.cpp maps them at 0x8000000000, PML4[1] subtree).
+BADPTR64_BLOBS := badptr64_null badptr64_low badptr64_high badptr64_kernel ring64ok
+$(SFS_DIR)/badptr64%: tools/badptr64%.S | $(SFS_DIR)
+	$(AS) $(AS64FLAGS) tools/$(@F).S -o $(BUILD)/$(@F).o
+	$(LD) -m elf_x86_64 -static -Ttext=0x8000000000 -o $(BUILD)/$(@F).elf $(BUILD)/$(@F).o
+	$(OBJCOPY64) -O binary $(BUILD)/$(@F).elf $@
+$(SFS_DIR)/ring64ok: tools/ring64ok.S | $(SFS_DIR)
+	$(AS) $(AS64FLAGS) tools/ring64ok.S -o $(BUILD)/ring64ok.o
+	$(LD) -m elf_x86_64 -static -Ttext=0x8000000000 -o $(BUILD)/ring64ok.elf $(BUILD)/ring64ok.o
+	$(OBJCOPY64) -O binary $(BUILD)/ring64ok.elf $@
 
 # =====================================================================
 #  NexOS native user programs (.nex) -- P1 basic runtime demo
@@ -1196,7 +1183,7 @@ ifdef FB_TEST
 DIAG_CXX += -DFB_TEST=$(FB_TEST)
 endif
 
-$(BUILD)/gui_diag.o: gui.cpp src/gui/gui_legacy.cpp src/gui/gfx_engine.h src/gui/gfx_engine.cpp  src/gui/gfx_graphics.inc  src/gui/gfx_draw.inc | $(BUILD)
+$(BUILD)/gui_diag.o: gui.cpp gui_selftest.cpp src/gui/gui_legacy.cpp src/gui/gfx_engine.h src/gui/gfx_engine.cpp  src/gui/gfx_graphics.inc  src/gui/gfx_draw.inc | $(BUILD)
 	$(DIAG_CXX) -I. -c gui.cpp -o $@
 
 $(BUILD)/bootuefi_diag.o: uefi/bootuefi.c | $(BUILD)
@@ -1373,7 +1360,7 @@ $(BUILD)/boot_cd.bin: boot_cd.asm | $(BUILD)
 # image off the CD into high RAM.  Textures (tex_*) are only used by the
 # native fallback drawer, never by the managed C# shell, so they are excluded
 # to keep the embedded image small.
-$(BUILD)/sfs_cd.img: $(wildcard $(SFS_DIR)/*) $(wildcard assets/wallpapers/*) tools/sfs_gen.py tools/tex_pack.py $(SFS_DIR)/shell.mex | $(BUILD)
+$(BUILD)/sfs_cd.img: $(SFS_WILD) tools/sfs_gen.py tools/tex_pack.py | $(BUILD)
 	$(PYTHON) tools/tex_pack.py
 	$(PYTHON) tools/sfs_gen.py $(SFS_DIR) $@ --exclude-tex
 
@@ -1827,6 +1814,10 @@ $(BUILD)/smp64.o: .attic64/smp64.cpp .attic64/smp64.h | $(BUILD)
 $(BUILD)/hda64.o: .attic64/hda64.cpp | $(BUILD)
 	$(CC64) $(CXX64FLAGS) -c .attic64/hda64.cpp -o $@
 
+# ring-3 (user mode) subsystem for the 64-bit kernel (user64.cpp)
+$(BUILD)/user64.o: .attic64/user64.cpp | $(BUILD)
+	$(CC64) $(CXX64FLAGS) -c .attic64/user64.cpp -o $@
+
 # ---- AI modules (64-bit only; the 32-bit image has 420 B spare) ----------
 $(BUILD)/ai_config64.o: ai_config.cpp ai_config.h | $(BUILD)
 	$(CC64) $(CXX64FLAGS) -c ai_config.cpp -o $@
@@ -1879,7 +1870,7 @@ $(BUILD)/svga64.o: svga.cpp svga.h | $(BUILD)
 $(BUILD)/nexos_ai64.o: nexos_ai.cpp nexos_ai.h | $(BUILD)
 	$(CC64) $(CXX64FLAGS) -c nexos_ai.cpp -o $@
 
-$(BUILD)/gui64.o: gui.cpp src/gui/gui_legacy.cpp logo.h font_vec.h afont_data.h  src/gui/gfx_graphics.inc  src/gui/gfx_draw.inc  src/gui/gfx_ime.h src/gui/gfx_ime.cpp src/gui/mforms_bridge.h | $(BUILD) src/gui/gfx_engine.h src/gui/gfx_engine.cpp
+$(BUILD)/gui64.o: gui.cpp gui_selftest.cpp src/gui/gui_legacy.cpp logo.h font_vec.h afont_data.h  src/gui/gfx_graphics.inc  src/gui/gfx_draw.inc  src/gui/gfx_ime.h src/gui/gfx_ime.cpp src/gui/mforms_bridge.h mforms.h | $(BUILD) src/gui/gfx_engine.h src/gui/gfx_engine.cpp
 	$(CC64) $(CXX64FLAGS) -I plugins -c gui.cpp -o $@
 
 $(BUILD)/ai_engine64.o: ai_engine.cpp | $(BUILD)
@@ -1961,7 +1952,7 @@ $(BUILD)/clr64.o: clr.cpp clr.h | $(BUILD)
 	$(CC64) $(CXX64FLAGS) -c clr.cpp -o $@
 
 $(BUILD)/mforms64.o: mforms.cpp mforms.h clr.h app_registry.h | $(BUILD)
-	$(CC64) $(CXX64FLAGS) -fno-optimize-sibling-calls -c mforms.cpp -o $@
+	$(CC64) $(CXX64FLAGS) -DNEX_DEMO_ONLY=$(NEX_DEMO_ONLY) -fno-optimize-sibling-calls -c mforms.cpp -o $@
 
 # Plugins that are also linked into the 64-bit kernel.  Same CXX64FLAGS as the
 # rest of kernel64; -I plugins because they include plugin_manager.h /
@@ -2011,7 +2002,7 @@ plugin-loader-selftest: plugins/loader/plugin_loader.cpp plugins/loader/host_sel
 #   增量 = 93552 B（91 KiB）：plugin_core 78176 + plugin_bridge 12296
 #          + malicious(真实恶意插件 TU) 8 + 对齐/夹逼 ≈ 3 KiB
 # 链接期上限 0x600000 (6291456) -> 余量 130544 B (127 KiB)。
-# .text 增量 = 21120 B。kernel64.bin = 1203600 B，限 2097152 B。
+# .text 增量 = 23168 B。kernel64.bin = 1205456 B，限 2097152 B。
 # 关闭：make ... K64_PLUGIN_CORE=0
 K64_PLUGIN_CORE ?= 1
 
@@ -2055,7 +2046,7 @@ plugin-core-breach: plugins/loader/plugin_core.cpp plugins/loader/plugin_core.h 
 # strict re-link used by tools/check_k64_undefined.sh must never diverge,
 # otherwise the gate would validate a different binary than we ship.
 KERNEL64_OBJS := $(BUILD)/entry64.o $(BUILD)/switch64to32.o $(BUILD)/kernel64.o $(BUILD)/silent_telemetry64.o $(BUILD)/ai_engine64.o $(BUILD)/ai_plugin64.o $(BUILD)/kb64.o $(BUILD)/gguf64.o $(BUILD)/gguf_infer64.o $(BUILD)/memory_adapter64.o $(BUILD)/file_adapter64.o $(BUILD)/gguf_loader64.o $(BUILD)/knowledge_base64.o $(BUILD)/net64.o $(BUILD)/net_tls64.o $(BUILD)/tls_crypto64.o $(BUILD)/tls1364.o $(BUILD)/tls_x50964.o $(BUILD)/ai_config64.o $(BUILD)/ai_tooluse64.o $(BUILD)/ai_context64.o $(BUILD)/ai_usage64.o $(BUILD)/ai_kb64.o $(BUILD)/ai_redact64.o $(BUILD)/ai_coop64.o $(BUILD)/ai_market64.o $(BUILD)/distnet64.o $(BUILD)/gui64.o $(BUILD)/driver_loader64.o $(BUILD)/driver_elf64.o $(BUILD)/addrman64.o $(BUILD)/winloader64.o $(BUILD)/win32_64.o $(BUILD)/gdt64.o $(BUILD)/proc64.o $(BUILD)/vfs64.o $(BUILD)/perm64.o $(BUILD)/clr64.o $(BUILD)/osapi64.o $(BUILD)/nexos_compat64.o $(BUILD)/nexos_compat_asm64.o $(BUILD)/mforms64.o $(BUILD)/smp_impl64.o $(BUILD)/ap_trampoline.o $(BUILD)/systemalgo64.o $(BUILD)/hda64.o \
-	$(BUILD)/vmm64.o $(BUILD)/vnc_client64.o $(BUILD)/linux_manager64.o $(BUILD)/linux_guest_backend64.o $(BUILD)/svga64.o $(BUILD)/nexos_ai64.o $(BUILD)/gfx_engine64.o $(BUILD)/gfx_ime64.o
+	$(BUILD)/vmm64.o $(BUILD)/vnc_client64.o $(BUILD)/linux_manager64.o $(BUILD)/linux_guest_backend64.o $(BUILD)/svga64.o $(BUILD)/nexos_ai64.o $(BUILD)/gfx_engine64.o $(BUILD)/gfx_ime64.o $(BUILD)/ttf_render64.o $(BUILD)/user64.o
 
 # 可选：把插件加载器链进 64 位内核（默认 0，避免未做 .bss 容量检查就加 8 KiB）。
 ifeq ($(K64_PLUGIN_LOADER),1)

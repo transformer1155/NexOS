@@ -193,6 +193,15 @@ static uint8_t  nic_mac[6];
 static bool     nic_present = false;
 static bool     g_net_up    = false;   // set by net_init(); required by net_ask_host
 
+// ---- Stage-17 host NIC transparent bridge (opt-in, QEMU loader 0x5026=1) --
+// When the flag is OFF every line below is inert: g_bridge_enabled stays
+// false, so the RCR value, net_init() transport choice and net_poll() dispatch
+// are byte-for-byte the pre-stage-17 behaviour.  The hook is installed by the
+// 64-bit VMM (kernel64.cpp) and stays null in the 32-bit kernel build, where
+// this same translation unit is also compiled.
+static bool g_bridge_enabled = false;
+extern "C" void (*g_net_bridge_rx_hook)(const uint8_t*, uint32_t) = 0;
+
 static void nic_select_page(uint8_t page){
     noutb(NE_BASE + NE_CR, CR_STA | page);
 }
@@ -231,8 +240,14 @@ static void nic_init(){
     noutb(NE_BASE + NE_RBCR0, 0);
     noutb(NE_BASE + NE_RBCR1, 0);
 
-    // Receive Configuration: accept broadcast + packets for our MAC
-    noutb(NE_BASE + NE_RCR, 0x04 | 0x08);  // AB (broadcast) | AM (multicast)
+    // Receive Configuration: accept broadcast + multicast + packets for our MAC.
+    // Bridge mode adds PRO (promiscuous) so the L1 NIC also sees frames SLIRP
+    // sends back to the L2 guest's MAC AND IPv6 ND/RA frames addressed to the
+    // multicast group 33:33:00:00:00:01.  QEMU hw/net/ne2000.c's
+    // ne2000_receive() tests `s->rxcr & 0x10` for promiscuous; the old value
+    // 0x01 was the RTL8019-style bit and silently dropped those frames.
+    // Flag off -> identical value to before.
+    noutb(NE_BASE + NE_RCR, 0x04 | 0x08 | (g_bridge_enabled ? 0x10 : 0x00));
 
     // Transmit Configuration: normal operation (no loopback)
     noutb(NE_BASE + NE_TCR, 0x02);  // internal loopback during init
@@ -443,6 +458,31 @@ static int nic_receive(uint8_t* buf, int maxlen){
     noutb(NE_BASE + NE_ISR, ISR_PRX | ISR_RXE);
 
     return read_len;
+}
+
+// ---- Stage-17 bridge hooks (called from kernel64.cpp's VMRUN loop) -------
+// These are raw one-frame operations, deliberately NOT the queued in-path
+// API: the VMM calls them from its own loop, never from inside nic_receive(),
+// so the NE2000 remote-DMA engine cannot be re-entered mid-receive.
+extern "C" void net_nic_send_raw(const uint8_t* data, int len){
+    if (!g_bridge_enabled || !nic_present || data == 0 || len <= 0) return;
+    // Legacy Ethernet minimum is 60 bytes.  nic_send() bumps short frames to
+    // 60 but then reads that many bytes from the caller, so pad locally to
+    // avoid an over-read on a 42-byte ARP frame from the guest.
+    if (len < 60){
+        uint8_t padded[60];
+        int i = 0;
+        for (; i < len; i++) padded[i] = data[i];
+        for (; i < 60; i++) padded[i] = 0;
+        nic_send(padded, 60);
+        return;
+    }
+    nic_send(data, len);
+}
+
+extern "C" int net_nic_recv_raw(uint8_t* buf, int maxlen){
+    if (!g_bridge_enabled || !nic_present) return 0;
+    return nic_receive(buf, maxlen);
 }
 
 // =====================================================================
@@ -3746,8 +3786,14 @@ void ssh_put_str(uint8_t* b, int* n, const uint8_t* str, int len);
 int net_init(void){
     net_serial("[NET] Initializing network...\n");
 
+    // Stage-17: opt-in host NIC bridge.  Read once, before nic_init() so the
+    // promiscuous RCR bit is applied in the same init pass.
+    g_bridge_enabled = (*(volatile uint8_t*)0x5026u == 1u);
+
     // Stage-1 transport: prefer virtio-net PCI when present, else NE2000 ISA.
-    if (virtio_net_probe() != 0){
+    // Bridge mode always picks the NE2000 (the L1 NIC the VMM pumps) and never
+    // claims 10.0.2.15 for itself -- that address belongs to the L2 guest.
+    if (!g_bridge_enabled && virtio_net_probe() != 0){
         g_use_virtio = true;
         const uint8_t* m = virtio_net_mac();
         for (int i = 0; i < 6; i++) nic_mac[i] = m[i];
@@ -3758,6 +3804,14 @@ int net_init(void){
         return -1;
     } else {
         nic_init();
+    }
+
+    if (g_bridge_enabled){
+        // L1 is a transparent pipe here: no local IP ownership, no ARP of
+        // its own, and no HTTP server on the address the guest DHCPs.
+        g_net_up = true;
+        net_serial("[NET] Bridge mode: L1 not claiming 10.0.2.15\n");
+        return 0;
     }
 
     arp_init();
@@ -3782,7 +3836,14 @@ void net_poll(void){
     static uint8_t rx_buf[1514];
     int len = nic_receive(rx_buf, 1514);
     if (len > 0){
-        handle_ethernet(rx_buf, len);
+        if (g_bridge_enabled && g_net_bridge_rx_hook){
+            // Bridge mode: hand the raw frame to L2 instead of consuming it
+            // in L1's own protocol stack (which would answer ARP/ping for
+            // 10.0.2.15 on the guest's behalf).
+            g_net_bridge_rx_hook(rx_buf, len);
+        } else {
+            handle_ethernet(rx_buf, len);
+        }
     }
 
     // Poll HTTP client state machine

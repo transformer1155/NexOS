@@ -69,7 +69,7 @@ fi
 
 # --- inputs present? --------------------------------------------------------
 absent=""
-for f in "$IMG" build/kernel.bin build/kernel64.bin build/sfs.img build/boot.bin build/stage2.bin sfs_files/shell.mex; do
+for f in "$IMG" build/kernel.bin build/kernel64.bin build/sfs.img build/boot.bin build/stage2.bin sfs_files/Demo.mex; do
   [ -e "$f" ] || absent="$absent $f"
 done
 if [ -n "$absent" ]; then
@@ -87,10 +87,10 @@ fi
 bad=0
 
 # --- 1) packing order: the SFS must not predate its own input ----------------
-if [ build/sfs.img -ot sfs_files/shell.mex ]; then
-  echo "  STALE    shell.mex is NEWER than build/sfs.img (SFS packed before its input)"; bad=1
+if [ build/sfs.img -ot sfs_files/Demo.mex ]; then
+  echo "  STALE    Demo.mex is NEWER than build/sfs.img (SFS packed before its input)"; bad=1
 else
-  echo "  ok       shell.mex <= sfs.img"
+  echo "  ok       Demo.mex <= sfs.img"
 fi
 
 # --- 2) embedded SFS at LBA 6144 --------------------------------------------

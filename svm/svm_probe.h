@@ -6,11 +6,10 @@
 //    VM_HSAVE_PA, and never calls VMLOAD/VMSAVE/STGI/CLGI.  It only READS
 //    CPU state through CPUID and RDMSR, which are harmless on every CPU.
 //
-//    Why: without a machine that can actually run nested SVM (this WSL2
-//    host reports `Hyper-V: Nested features: 0x0`), executing VMRUN does
-//    not give a useful error -- it gives a dead machine.  Detection has to
-//    be provable by inspection, so it is written to fail closed and to be
-//    readable line by line against the AMD APM.
+//    Why: detection has to be provable by inspection and fail closed, so
+//    it is written to be readable line by line against the AMD APM.  The
+//    full probe (CPUID + RDMSR) is for ring 0; user-space harnesses must
+//    use svm_probe_cpuid(), which never executes a privileged MSR read.
 //
 //  WHAT "SUPPORTED" MEANS HERE
 //    svm_is_supported() only answers "can this CPU run SVM at all".  It
@@ -71,8 +70,15 @@ typedef struct {
 // Reads only CPUID/MSRs; never executes any VM instruction.
 int svm_probe(svm_caps* out);
 
+// CPUID-only subset: safe at CPL3, but leaves all MSR-derived fields zero.
+// Use this from user-space tests; the kernel uses the full svm_probe().
+int svm_probe_cpuid(svm_caps* out);
+
 // Convenience: nonzero when svm_probe() would return SVM_OK.
 int svm_is_supported(void);
+
+// CPUID-only convenience for unprivileged harnesses.
+int svm_is_supported_cpuid(void);
 
 // Human-readable name for a result code (for serial logging).
 const char* svm_probe_str(int result);

@@ -18,12 +18,43 @@
 #include "clr.h"
 #include "app_registry.h"
 #include "nexos_compat.h"
+#if defined(__x86_64__)
+#include "ttf_render.h"     // render_text_ttf / ttf_render_stats (native TTF)
+#endif
+
+// ---------------------------------------------------------------------
+//  Demo-only build switch (see Makefile: NEX_DEMO_ONLY).
+//  Injected ONLY into mforms64.o's compile line, exactly like
+//  HEADLESS_STAGE: putting it in CXX64FLAGS gives every 64-bit object a
+//  different command line and make silently mixes staged objects.  The
+//  value is published as a plain C function so gui_legacy.cpp can branch on
+//  it at runtime without carrying the macro in its own translation unit.
+//
+//  NOTE: only Demo.mex still exists.  The #else branch in mforms_start()
+//  (which clr_load()s "shell.mex") is a historical fallback kept for source
+//  compatibility; all legacy applications and the desktop shell image were
+//  removed, so NEX_DEMO_ONLY=0 is no longer a bootable configuration.
+// ---------------------------------------------------------------------
+#ifndef NEX_DEMO_ONLY
+#define NEX_DEMO_ONLY 0
+#endif
+extern "C" int mforms_demo_only(void) { return NEX_DEMO_ONLY ? 1 : 0; }
 
 // Keep-repainting flag polled by the GUI main loop.  DEFINED AT FILE SCOPE
 // (outside any anonymous namespace) so both the 32-bit and the 64-bit link see
 // the plain symbol "g_mforms_anim"; inside a namespace it was emitted mangled
 // and the 64-bit kernel bound it to address 0.
 extern "C" int g_mforms_anim = 0;
+
+// ---------------------------------------------------------------------
+//  Static-layer cache handshake with render_all() in gui_legacy.cpp.
+//  1 == the host still holds a valid full-screen copy of the UI backdrop,
+//  so demo_fullscreen_paint() may restore it with row copies and run ONLY
+//  the dynamic managed paint.  0 == rebuild it via App.Main::PaintStatic.
+//  Host.WallInvalid() (Ui.Invalidate) drops that copy on a theme change.
+// ---------------------------------------------------------------------
+extern "C" int g_demo_cache_hit = 0;
+extern "C" void mforms_demo_cache_set(int hit) { g_demo_cache_hit = hit ? 1 : 0; }
 
 // Display post-process settings read by gui.cpp (pixelate_framebuffer) and the
 // text rasteriser.  Same rule: FILE scope, never inside the anonymous namespace.
@@ -154,6 +185,26 @@ extern "C" {
 // versa.
 extern char g_clipboard[256];
 extern void clipboard_set(const char* text, int len);
+
+// Independent-application dispatch.  Each standalone app is resident in its
+// own CLR slot (1..N); the desktop (slot 0) loads them at boot and drives
+// paint / input through Host.AppCall.  clr_use() swaps g_cur, which (via the
+// g_* macros in clr.cpp) redirects that slot's image / heap / method table,
+// so a clr_call into the target slot is fully isolated -- an app fault only
+// poisons its own slot, never the desktop or sibling apps.
+extern "C" int  clr_use(int slot);
+extern "C" int  clr_current_slot(void);
+extern "C" int  clr_load_slot(int slot, const char* filename);
+extern "C" int  clr_call(const char* fqname, const int32_t* args, int nargs, int32_t* ret);
+
+// Shared look + frame metrics, written by the desktop and read by every app
+// so all windows render with the same theme / glass / edge-FX / wallpaper.
+extern int  g_native_fps;          // updated each second in gui_legacy.cpp
+int g_look_theme  = 0;              // 0=Light 1=Dark 2=Ocean 3=Rose
+int g_look_glass  = 0;
+int g_look_edgefx = 1;
+int g_look_wall   = 0;
+int g_native_fps  = 0;              // FPS measured in gui_legacy.cpp (both bitnesses)
 
 // COM1 debug log.  Each freestanding TU keeps its own copy (there is no
 // shared serial object to link against), so define one here too.
@@ -581,6 +632,18 @@ int32_t g_draw_circle(int32_t* a) {
     return 0;
 }
 
+// Coverage-AA annular arc.  Same all-or-nothing window clip as the circle
+// wrappers; the native side additionally bounds-checks every pixel.
+int32_t g_ring_aa(int32_t* a) {
+    if (!g_h.ring_aa) return 0;
+    int cx = g_ox + a[0], cy = g_oy + a[1], r = a[2], w = a[5];
+    if (r < 1 || w < 1) return 0;
+    int ext = r + w / 2 + 2;
+    if (box_inside(cx - ext, cy - ext, 2 * ext + 1, 2 * ext + 1))
+        g_h.ring_aa(cx, cy, r, a[3], a[4], w, (uint32_t)a[6]);
+    return 0;
+}
+
 int32_t g_icon(int32_t* a) {
     int x = g_ox + a[0], y = g_oy + a[1], sz = a[2];
     track(a[0] + sz, a[1] + sz);
@@ -596,6 +659,87 @@ int32_t g_glass(int32_t* a) {
     return 0;
 }
 
+// =====================================================================
+//  Extended UI primitives -- published to managed code as Gfx::* icalls
+//  so the C# UI API layer can build shadows, scrims, glows, styled text
+//  and pixel readback without duplicating the compositor's clipping.
+//
+//  EVERY new MFormsHost slot is NULL-checked.  g_h is zero-initialised and
+//  is filled by a struct copy in mforms_init(); an older/staged host table
+//  would otherwise leave the slot NULL and a bare indirect call would jump
+//  to 0 (the exact silent triple-fault class check-k64 guards against).
+// =====================================================================
+int32_t g_blend_rect(int32_t* a) {
+    if (!g_h.blend_rect) return 0;
+    int x = g_ox + a[0], y = g_oy + a[1], w = a[2], h = a[3];
+    track(a[0] + w, a[1] + h);
+    if (clip_rect(x, y, w, h))
+        g_h.blend_rect(x, y, w, h, (uint32_t)a[4], a[5]);
+    return 0;
+}
+
+int32_t g_blend_round(int32_t* a) {
+    if (!g_h.blend_round) return 0;
+    int x = g_ox + a[0], y = g_oy + a[1], w = a[2], h = a[3];
+    track(a[0] + w, a[1] + h);
+    if (box_inside(x, y, w, h))
+        g_h.blend_round(x, y, w, h, a[4], (uint32_t)a[5], a[6]);
+    return 0;
+}
+
+int32_t g_glow(int32_t* a) {
+    if (!g_h.glow) return 0;
+    int cx = g_ox + a[0], cy = g_oy + a[1], rx = a[2], ry = a[3];
+    if (rx < 1 || ry < 1) return 0;
+    track(a[0] + rx, a[1] + ry);
+    if (box_inside(cx - rx, cy - ry, rx * 2, ry * 2))
+        g_h.glow(cx, cy, rx, ry, (uint32_t)a[4], a[5]);
+    return 0;
+}
+
+int32_t g_put_pixel(int32_t* a) {
+    if (!g_h.put_pixel) return 0;
+    int x = g_ox + a[0], y = g_oy + a[1];
+    if (box_inside(x, y, 1, 1)) g_h.put_pixel(x, y, (uint32_t)a[2]);
+    return 0;
+}
+
+int32_t g_get_pixel(int32_t* a) {
+    if (!g_h.get_pixel) return 0;
+    int x = g_ox + a[0], y = g_oy + a[1];
+    if (!box_inside(x, y, 1, 1)) return 0;
+    return (int32_t)g_h.get_pixel(x, y);
+}
+
+// Styled text goes through the same clip_text()/g_textbuf path as g_text so
+// partially visible strings are handled identically.  The legacy host has
+// no text_bold/text_shadow slot, so fall back to plain transparent text.
+int32_t g_text_bold(int32_t* a) {
+    int sx = g_ox + a[0], sy = g_oy + a[1];
+    const char* s = clr_str(a[2]);
+    track(a[0] + g_h.measure(s), a[1] + 16);
+    int dx = clip_text(sx, sy, s);
+    if (dx >= 0) {
+        if (g_h.text_bold) g_h.text_bold(dx, sy, g_textbuf, (uint32_t)a[3]);
+        else               g_h.text(dx, sy, g_textbuf, (uint32_t)a[3]);
+    }
+    return 0;
+}
+
+int32_t g_text_shadow(int32_t* a) {
+    int sx = g_ox + a[0], sy = g_oy + a[1];
+    const char* s = clr_str(a[2]);
+    track(a[0] + g_h.measure(s), a[1] + 16);
+    int dx = clip_text(sx, sy, s);
+    if (dx >= 0) {
+        if (g_h.text_shadow)
+            g_h.text_shadow(dx, sy, g_textbuf, (uint32_t)a[3], (uint32_t)a[4], a[5]);
+        else
+            g_h.text(dx, sy, g_textbuf, (uint32_t)a[3]);
+    }
+    return 0;
+}
+
 int32_t g_text_px(int32_t* a) {
     int sx = g_ox + a[0], sy = g_oy + a[1];
     int dx = clip_text(sx, sy, clr_str(a[2]));
@@ -603,9 +747,58 @@ int32_t g_text_px(int32_t* a) {
     return 0;
 }
 
+// g_text_w(x, y, s, fg, px, weight): weighted text at an explicit glyph size.
+// At px>16 the stock clip_text() (fixed 8/16px estimates) would clip the line
+// far too early, so for large sizes we only do a coarse right-edge guard and
+// pass the whole UTF-8 string straight through -- the native rasteriser is
+// UTF-8 aware and bounds-clips each glyph itself.
+int32_t g_text_w(int32_t* a) {
+    int sx = g_ox + a[0], sy = g_oy + a[1];
+    int px = a[4];
+    const char* s = clr_str(a[2]);
+    if (!g_h.text_w || !s || !*s) return 0;
+    int hgt = px > 0 ? px : 16;
+    int dx = sx;
+    if (px > 16) {
+        // coarse guard: skip only if the line origin is clearly outside the
+        // clip rect; let the rasteriser handle per-glyph clipping.
+        if (sy + hgt <= g_ct || sy >= g_cbot || sx >= g_cr) return 0;
+        // conservative start-x clip so text scrolled off the left is skipped
+        if (sx + g_h.measure_px(s, px) < g_cl) return 0;
+    } else {
+        dx = clip_text(sx, sy, s);
+        if (dx < 0) return 0;
+    }
+    g_h.text_w(dx, sy, s, (uint32_t)a[3], px, a[5]);
+    return 0;
+}
+
 int32_t g_measure_px(int32_t* a) {
     return g_h.measure_px(clr_str(a[0]), a[1]);
 }
+
+#if defined(__x86_64__)
+// g_text_ttf(x,y,s,fg,px): the hardened TrueType path.  Same coarse clip
+// discipline as g_text_w for px>16 (the stock clip_text uses fixed 8/16px
+// estimates and would discard a 24px line prematurely).  The native engine
+// clips every glyph to the framebuffer itself, so no further work is needed.
+int32_t g_text_ttf(int32_t* a) {
+    int sx = g_ox + a[0], sy = g_oy + a[1];
+    int px = a[4];
+    const char* s = clr_str(a[2]);
+    if (!g_h.text_ttf || !s || !*s) return 0;
+    int hgt = px > 0 ? px : 16;
+    if (sy + hgt <= g_ct || sy >= g_cbot || sx >= g_cr) return 0;
+    if (sx + ttf_measure(s, hgt) < g_cl) return 0;
+    g_h.text_ttf(sx, sy, s, (uint32_t)a[3], px);
+    return 0;
+}
+
+// Diagnostic counters: sel 0..5 -> hits/misses/evicts/rejects/cached/bytes.
+int32_t g_ttf_stats(int32_t* a) {
+    return ttf_render_stats(a[0]);
+}
+#endif
 
 int32_t g_progress(int32_t* a) {
     int x = g_ox + a[0], y = g_oy + a[1], w = a[2], h = a[3];
@@ -761,6 +954,167 @@ int32_t h_user_name(int32_t* a) {
 // Monotonic milliseconds (PIT-calibrated by gui.cpp).  Used by managed
 // double-click detection; unlike h_ticks its rate is known.
 int32_t h_tick_ms(int32_t*) { return g_h.tick_ms ? (int32_t)g_h.tick_ms() : 0; }
+
+// ---- independent-application dispatch ------------------------------
+// Each standalone app is a separate .mex resident in its own CLR slot.  The
+// desktop (slot 0) loads them at boot via Host.LoadApp and forwards paint /
+// input via Host.AppCall.  All entry points go through App.Main::{WndPaint,
+// WndClick, WndKey, WndDrag, Init, WndTitle} so one registration serves every
+// app.
+static const char* app_method_name(int mid) {
+    switch (mid) {
+        case 0: return "App.Main::WndPaint";
+        case 1: return "App.Main::WndClick";
+        case 2: return "App.Main::WndKey";
+        case 3: return "App.Main::WndDrag";
+        case 4: return "App.Main::Init";
+        case 5: return "App.Main::WndTitle";
+        default: return 0;
+    }
+}
+static int app_method_nargs(int mid) {
+    switch (mid) {
+        case 0: return 4;   // x, y, w, h   (client rect, absolute)
+        case 1: return 2;   // x, y         (client-relative click)
+        case 2: return 1;   // ch           (keystroke)
+        case 3: return 3;   // x, y, phase  (drag)
+        case 4: return 1;   // appId        (Init)
+        case 5: return 0;   // (title, unused)
+        default: return 0;
+    }
+}
+
+// Per-slot persistent-heap watermarks (see h_app_call below): the value
+// is the heap level right after the app's Init() returned, i.e. everything
+// the app intentionally keeps.  Paint rewinds to the frame mark; faults
+// rewind to this baseline.
+static uint32_t g_app_persist[CLR_MAX_VMS];
+
+int32_t h_load_app(int32_t* a) {
+    int slot = a[0];
+    if (slot < 1 || slot >= CLR_MAX_VMS) return -4;
+    const char* name = clr_str(a[1]);
+    // Capture the caller's slot BEFORE loading: clr_load_slot() already points
+    // g_cur at the new slot, so asking clr_use(slot) afterwards would return
+    // the new slot itself and never restore the desktop.
+    int prev = clr_current_slot();
+    int rc = clr_load_slot(slot, name);
+    if (rc < 0) {
+        serial_puts("[APP] load FAILED slot="); serial_putdec(slot);
+        serial_puts(" name="); serial_puts(name ? name : "(null)");
+        serial_puts("\n");
+        if (prev >= 0) clr_use(prev);
+        return rc;
+    }
+    // Hand the slot its app id so App.Main::Init knows which app it is.
+    int32_t ia[1] = { a[2] };
+    int32_t r = 0;
+    if (prev >= 0) {
+        clr_call("App.Main::Init", ia, 1, &r);
+        // Baseline the app's persistent heap: everything allocated by Init
+        // (cached listings, arrays) is intended to live forever; the app
+        // slot's paint/event handlers rewind against this mark (h_app_call).
+        clr_use(slot);
+        g_app_persist[slot] = clr_heap_mark();
+        clr_use(prev);
+    }
+    serial_puts("[APP] loaded slot="); serial_putdec(slot);
+    serial_puts(" name="); serial_puts(name ? name : "(null)");
+    serial_puts("\n");
+    return slot;
+}
+
+// Forward declarations for the architecture hot-swap validator (defined
+// further down, after gui_wall_invalid is declared).  A swapped-in profile
+// stays "pending" until one clean WndPaint validates it; a fault rolls back.
+void arch_validate_ok(void);
+void arch_validate_fault(void);
+
+int32_t h_app_call(int32_t* a) {
+    int slot = a[0], mid = a[1];
+    if (slot < 1 || slot >= CLR_MAX_VMS) return -4;
+    const char* m = app_method_name(mid);
+    if (!m) return -1;
+    int nargs = app_method_nargs(mid);
+    int32_t args[5];
+    args[0] = a[2]; args[1] = a[3]; args[2] = a[4]; args[3] = a[5]; args[4] = 0;
+    int32_t r = 0;
+    // Save the currently active slot (the desktop, or a nested app) and
+    // restore it afterwards -- re-entrant so an app may itself call an icall.
+    int save = clr_current_slot();
+    if (clr_use(slot) < 0) return -1;
+    // HEAP DISCIPLINE for app slots (mirrors the shell's paint wrappers):
+    // the per-VM heap is a bump allocator with no collector.  WndPaint
+    // allocations (strings built per frame) are rewound after the frame;
+    // event handlers (Click/Key) may grow persistent state (cached
+    // listings, composed strings), so their watermark is re-baselined.
+    // Without this an app rendering a large directory exhausted its heap
+    // in under a minute ("[CLR] fault: managed heap exhausted").
+    if (mid == 0) {                              // WndPaint: rewind
+        uint32_t mark = clr_heap_mark();
+        if (clr_call(m, args, nargs, &r) != 0) {
+            clr_heap_reset(g_app_persist[slot]); // fault: rewind to baseline
+            arch_validate_fault();               // reject a pending arch swap
+        } else {
+            clr_heap_reset(mark);
+            arch_validate_ok();                  // one clean frame confirms it
+        }
+    } else {                                     // event: rebaseline
+        if (clr_call(m, args, nargs, &r) != 0)
+            clr_heap_reset(g_app_persist[slot]);
+        else
+            g_app_persist[slot] = clr_heap_mark();
+    }
+    clr_use(save);
+    return r;
+}
+
+int32_t h_set_theme(int32_t* a)  { g_look_theme  = a[0]; return 0; }
+int32_t h_get_theme(int32_t*)    { return g_look_theme; }
+int32_t h_set_glass(int32_t* a)  { g_look_glass  = a[0] ? 1 : 0; return 0; }
+int32_t h_get_glass(int32_t*)    { return g_look_glass; }
+int32_t h_set_edgefx(int32_t* a) { g_look_edgefx = a[0] ? 1 : 0; return 0; }
+int32_t h_get_edgefx(int32_t*)   { return g_look_edgefx; }
+int32_t h_set_wall(int32_t* a)   { g_look_wall   = a[0]; return 0; }
+int32_t h_get_wall(int32_t*)     { return g_look_wall; }
+int32_t h_fps(int32_t*)          { return g_native_fps; }
+
+// Shared power-save mode (0 = animated, 1 = power save).  The desktop owns
+// it locally, but an independent Settings app must be able to flip it, so it
+// lives in a native global that every slot reads via Host.GetPerf().
+int g_look_perf = 0;
+int32_t h_set_perf(int32_t* a)   { g_look_perf = a[0] ? 1 : 0; return 0; }
+int32_t h_get_perf(int32_t*)     { return g_look_perf; }
+
+// Shared APP-OWNED DESKTOP claim.  An independent app (its own CLR slot)
+// may claim the shell desktop: while claimed, the SHELL renders this slot's
+// wallpaper colour + accent strip instead of the stock wallpaper.  The
+// state MUST live in native globals because the claimant runs in a
+// different CLR slot than the shell -- per-slot C# statics cannot see it
+// (same reason as the g_look_* theme globals above).
+//   a) g_desk_slot   claiming CLR slot (0 = none / stock desktop)
+//   b) g_desk_bg     wallpaper colour 0x00RRGGBB
+//   c) g_desk_mode   icon mode: 0 hidden / 1 grid / 2 custom
+//   d) g_desk_accent accent colour strip
+int g_desk_slot   = 0;
+int g_desk_bg     = 0;
+int g_desk_mode   = 0;
+int g_desk_accent = 0;
+int32_t h_desk_claim(int32_t* a) {
+    g_desk_slot   = a[0];
+    g_desk_bg     = a[1];
+    g_desk_mode   = a[2];
+    g_desk_accent = a[3];
+    return 0;
+}
+int32_t h_desk_release(int32_t* a) {
+    if (g_desk_slot == a[0]) { g_desk_slot = 0; g_desk_bg = 0; g_desk_mode = 0; g_desk_accent = 0; }
+    return 0;
+}
+int32_t h_desk_host(int32_t*)   { return g_desk_slot; }
+int32_t h_desk_bg(int32_t*)     { return g_desk_bg; }
+int32_t h_desk_mode(int32_t*)   { return g_desk_mode; }
+int32_t h_desk_accent(int32_t*) { return g_desk_accent; }
 
 // Which application kinds currently have a window open.  gui.cpp owns
 // the window list, so it pushes a bitmask in before each frame and the
@@ -946,10 +1300,44 @@ int32_t h_dir_up(int32_t* a) {
 // Restore a window's own directory before it touches the filesystem.
 // Cross-window file move: source fs/path, file name, destination fs/path.
 // Copy a file between two windows' directories (copy & paste).
+// Resolve a file's byte size by NAME from the cached listing.  The kernel's
+// gui_cb_file_size() only handles MKFS and returns -1 for SFS (fs==1), yet the
+// SFS listing lines already carry "name (NNNB)".  Reusing the same cache that
+// FileName/FileIsDir read guarantees the size always matches the displayed
+// name -- including names containing spaces.  Returns -1 when the line has no
+// size annotation (MKFS) so the caller can fall back to the host callback.
+static int flist_size_by_name(int fs, const char* name) {
+    if (!name) return -1;
+    flist_load(fs);
+    for (int idx = 0; idx < g_flist_n; idx++) {
+        const char* l = g_flist + g_flist_off[idx];
+        if (l[0] == '[' && l[1] == 'D' && l[2] == ']') continue; // dirs: no size
+        while (*l == ' ') l++;
+        const char* end = l;
+        int size = -1;
+        for (const char* p = l; *p; p++) {
+            if (*p == '(' && p > l && p[-1] == ' ' &&
+                p[1] >= '0' && p[1] <= '9') {
+                const char* q = p + 1; int v = 0;
+                while (*q >= '0' && *q <= '9') { v = v * 10 + (*q - '0'); q++; }
+                if (*q == 'B' && q[1] == ')') { end = p; size = v; break; }
+            }
+        }
+        while (end > l && (end[-1] == '\n' || end[-1] == ' ')) end--;
+        int len = (int)(end - l), i = 0;
+        for (; i < len && name[i]; i++) if (l[i] != name[i]) break;
+        if (i == len && name[i] == 0) return size;  // -1 -> caller falls back
+    }
+    return -1;
+}
+
 // Size / type of a named file in the medium's current directory.
 int32_t h_file_size(int32_t* a) {
+    const char* name = clr_str(a[1]);
+    int sz = flist_size_by_name(a[0], name);   // works for SFS (fs==1) too
+    if (sz >= 0) return sz;
     if (!g_h.file_size) return -1;
-    return g_h.file_size(a[0], clr_str(a[1]));
+    return g_h.file_size(a[0], name);
 }
 int32_t h_is_dir_name(int32_t* a) {
     if (!g_h.is_dir_name) return -1;
@@ -1162,6 +1550,180 @@ int32_t h_set_anim(int32_t* a) { g_mforms_anim = (a && a[0]) ? 1 : 0; return 0; 
 extern "C" void gui_wall_invalid(void);
 int32_t h_wall_invalid(int32_t*) { gui_wall_invalid(); return 0; }
 
+// =====================================================================
+//  Reconfigurable kernel architecture  --  hot-swappable profiles (MVP)
+// ---------------------------------------------------------------------
+// The architecture is no longer a compile-time constant.  A profile bundles
+// a set of strategy choices (theme / glass / edge effects / wallpaper /
+// power mode / text rendering backend).  Applying one NEVER restarts the CLR
+// or the GUI: it builds a SHADOW MFormsHost table off to the side, then
+// atomically publishes it by a single struct assignment (the kernel is
+// cooperative -- no preemption -- so this cannot tear).  The previous table
+// and look-state are kept as a rollback point.  A pending swap is confirmed
+// after one clean WndPaint and rejected (rolled back) on the first fault.
+//
+// This is the minimal end-to-end proof of the design in
+// build/reconfigurable_kernel_design.md: profile -> validate -> shadow build
+// -> atomic swap -> migrate -> fault rollback, all with zero reboot.
+// =====================================================================
+struct ArchProfile {
+    const char* name;
+    int theme;       // g_look_theme
+    int glass;       // g_look_glass
+    int edgefx;      // g_look_edgefx
+    int wall;        // g_look_wall
+    int perf;        // g_look_perf
+    int boldText;    // 1 -> shadow.text = text_bold backend
+    int compute_slice;  // CPU-bound quantum: Leibniz iterations per paint tick
+};
+
+// Built-in profiles.  Index 0 is the "factory" architecture.
+// The last two are the CPU-bound test architectures: they differ ONLY in
+// compute_slice (500 vs 50000), so hot-swapping between them proves that an
+// architecture switch can live-take-over a running compute task and change
+// its throughput, not just its looks.  Iteration state lives in the managed
+// Demo slot and is therefore preserved across the swap.
+static const ArchProfile g_arch_profiles[] = {
+    { "Balanced",  0, 1, 1, 0, 0, 0,  500 },  // Light, glass + edge FX, normal text
+    { "Night",     1, 0, 1, 0, 0, 0,  500 },  // Dark, no glass (perf), normal text
+    { "HighVis",   2, 0, 0, 0, 0, 1,  500 },  // Ocean, bold text backend
+    { "Eclipse",   3, 1, 1, 0, 1, 1,  500 },  // Rose, glass + bold + power-save
+    { "Pi_Coop",   0, 1, 1, 0, 0, 0,  500 },  // cooperation first: 500 iters/tick, silky UI
+    { "Pi_Turbo",  2, 0, 0, 0, 0, 0, 50000 },  // compute first: 50000 iters/tick,榨干 CPU
+};
+static const int ARCH_PROFILE_COUNT =
+    (int)(sizeof(g_arch_profiles) / sizeof(g_arch_profiles[0]));
+
+static MFormsHost g_arch_saved_h;   // rollback point: previous host table
+static MFormsHost g_arch_pristine;  // factory table: source of the normal text backend
+static int  g_arch_has_pristine = 0;
+static int  g_arch_saved_theme = 0, g_arch_saved_glass = 0;
+static int  g_arch_saved_edgefx = 0, g_arch_saved_wall = 0;
+static int  g_arch_saved_perf = 0;
+static int  g_arch_cur    = 0;      // currently published profile index
+static int  g_arch_gen    = 0;      // swap generation (increments per apply)
+static int  g_arch_pending = 0;     // 1 = awaiting validation after a swap
+static int  g_arch_rollbacks = 0;   // diagnostics: how many swaps were rejected
+
+static void arch_publish_look(const ArchProfile& p) {
+    g_look_theme  = p.theme;
+    g_look_glass  = p.glass;
+    g_look_edgefx = p.edgefx;
+    g_look_wall   = p.wall;
+    g_look_perf   = p.perf;
+}
+
+// Restore the exact look-state captured before the pending swap.
+static void arch_restore_look(void) {
+    g_look_theme  = g_arch_saved_theme;
+    g_look_glass  = g_arch_saved_glass;
+    g_look_edgefx = g_arch_saved_edgefx;
+    g_look_wall   = g_arch_saved_wall;
+    g_look_perf   = g_arch_saved_perf;
+}
+
+// Paint validator, called from h_app_call's WndPaint branch.
+void arch_validate_ok(void) {
+    if (g_arch_pending) g_arch_pending = 0;  // one clean frame confirms swap
+}
+void arch_validate_fault(void) {
+    if (!g_arch_pending) return;
+    g_h = g_arch_saved_h;                     // atomic restore of the vtable
+    arch_restore_look();
+    g_arch_pending = 0;
+    g_arch_rollbacks++;
+    gui_wall_invalid();
+}
+
+// Host.ApplyArch(idx): validate -> shadow-build -> atomic swap -> migrate.
+// Returns the new generation on success, negative on invalid input.
+int32_t h_arch_apply(int32_t* a) {
+    int idx = a[0];
+    if (idx < 0 || idx >= ARCH_PROFILE_COUNT) return -1;
+    if (!g_have_host) return -2;
+    const ArchProfile& p = g_arch_profiles[idx];
+
+    // Capture the factory table once: it is the permanent source of the
+    // normal text backend, so switching bold->normal cannot accidentally
+    // "restore" a bold backend from a previously-swapped table.
+    if (!g_arch_has_pristine) { g_arch_pristine = g_h; g_arch_has_pristine = 1; }
+
+    // 1) snapshot the CURRENT active table + look-state as rollback point
+    g_arch_saved_h     = g_h;
+    g_arch_saved_theme = g_look_theme;
+    g_arch_saved_glass = g_look_glass;
+    g_arch_saved_edgefx= g_look_edgefx;
+    g_arch_saved_wall  = g_look_wall;
+    g_arch_saved_perf  = g_look_perf;
+
+    // 2) build the SHADOW table: copy the live table, then rewrite the policy
+    //    slots.  Swapping the text backend changes every later Gfx.Text call
+    //    without touching a single app -- visible proof of a live arch swap.
+    MFormsHost shadow = g_h;
+    if (p.boldText && shadow.text_bold) shadow.text = shadow.text_bold;
+    else                                shadow.text = g_arch_pristine.text;
+    // normal text always comes from the captured factory table; bold from
+    // the live table's own text_bold slot (identical signature).
+
+    // 3) atomic publish: one struct assignment, no preemption in this kernel
+    g_h = shadow;
+
+    // 4) migrate strategy state and invalidate cached static layer
+    arch_publish_look(p);
+    g_arch_cur = idx;
+    g_arch_gen++;
+    g_arch_pending = 1;
+    gui_wall_invalid();
+    // Serial trace: proves the compute strategy travels WITH the architecture
+    // swap.  Managed iteration state is untouched; only the slice changes.
+    serial_puts("[ARCH] apply idx=");
+    serial_putdec(idx);
+    serial_puts(" name=");
+    serial_puts(g_arch_profiles[idx].name);
+    serial_puts(" gen=");
+    serial_putdec(g_arch_gen);
+    serial_puts(" compute_slice=");
+    serial_putdec(p.compute_slice);
+    serial_puts("\n");
+    return g_arch_gen;
+}
+
+// Host.ArchInfo(sel): 0=current idx 1=generation 2=pending
+//                     3=profile count 4=rollbacks 5..=profile name chars
+//                     100=current profile's compute_slice
+int32_t h_arch_info(int32_t* a) {
+    int sel = a[0];
+    switch (sel) {
+        case 0: return g_arch_cur;
+        case 1: return g_arch_gen;
+        case 2: return g_arch_pending;
+        case 3: return ARCH_PROFILE_COUNT;
+        case 4: return g_arch_rollbacks;
+        case 100:
+            if (g_arch_cur < 0 || g_arch_cur >= ARCH_PROFILE_COUNT) return 0;
+            return g_arch_profiles[g_arch_cur].compute_slice;
+        default: {
+            if (g_arch_cur < 0 || g_arch_cur >= ARCH_PROFILE_COUNT) return 0;
+            const char* n = g_arch_profiles[g_arch_cur].name;
+            int off = sel - 5;
+            if (off < 0) return 0;
+            return (unsigned char)n[off];  // 0 terminator ends the string
+        }
+    }
+}
+
+// Host.GetComputeSlice(): the CPU-bound quantum of the ACTIVE architecture.
+// The managed compute loop calls this every tick, so a live arch swap
+// instantly changes how many Leibniz iterations run per frame -- without
+// restarting the app or losing its accumulated Pi / iteration state.
+int32_t h_get_compute_slice(int32_t*) {
+    if (g_arch_cur < 0 || g_arch_cur >= ARCH_PROFILE_COUNT) return 500;
+    return g_arch_profiles[g_arch_cur].compute_slice;
+}
+
+// Host.ArchName(idx, out) is avoided (no array marshalling): the managed side
+// reads the name one char at a time via ArchInfo(5+off).
+
 // Host.PanX()/PanY(): the content scroll offset the host is currently applying
 // to this paint.  Managed apps that own viewport-fixed chrome (a status bar, a
 // pinned header) must offset it by this amount so it cancels out -- the host
@@ -1223,15 +1785,13 @@ int32_t h_set_text_gamma(int32_t* a) {
 // frame (see gui.cpp).  Defined in gui.cpp; the 64-bit stub lives there too.
 extern "C" void gui_invalidate_managed(void);
 
-// Host.SetPerf(on): toggle the experimental dirty-rect / desktop-layer
-// caching performance optimization.  OFF (default) repaints the managed
-// desktop in full every frame; ON skips the C# desktop paint when the window
-// set is unchanged and only flips the changed rectangles to the LFB.
-extern "C" void gui_set_perf_opt(int on);
-int32_t h_set_perf(int32_t* a) {
-    gui_set_perf_opt((a && a[0]) ? 1 : 0);
-    return 0;
-}
+// NOTE: Host.SetPerf / Host.GetPerf resolve to the g_look_perf definition
+// further up (mforms.cpp ~line 976), which is the power-save global the
+// managed desktop and Settings app read every frame.  A duplicate handler
+// that instead called gui_set_perf_opt() used to live here; it collided with
+// the name and has been removed.  gui_set_perf_opt() (defined in
+// gui_legacy.cpp) remains available but is not wired to Host.SetPerf so the
+// managed power-save contract stays unambiguous.
 
 // Host.SetWindowTransparent(on): toggle "whole window fully transparent".
 // Forwards to the kernel compositor (gui.cpp); the kernel re-composites the
@@ -1426,10 +1986,16 @@ const Reg g_regs[] = {
     { "NexOS.Forms.Gfx::TextCenter",  g_text_center  },
     { "NexOS.Forms.Gfx::FillCircle",  g_fill_circle  },
     { "NexOS.Forms.Gfx::DrawCircle",  g_draw_circle  },
+    { "NexOS.Forms.Gfx::RingAA",      g_ring_aa      },
     { "NexOS.Forms.Gfx::Icon",        g_icon         },
     { "NexOS.Forms.Gfx::Progress",    g_progress     },
     { "NexOS.Forms.Gfx::Glass",       g_glass        },
     { "NexOS.Forms.Gfx::TextPx",      g_text_px      },
+    { "NexOS.Forms.Gfx::TextW",       g_text_w       },
+#if defined(__x86_64__)
+    { "NexOS.Forms.Gfx::TextTtf",     g_text_ttf     },
+    { "NexOS.Forms.Gfx::TtfStats",    g_ttf_stats    },
+#endif
     { "NexOS.Forms.Gfx::MeasurePx",   g_measure_px   },
     { "NexOS.Forms.Gfx::HasImage",    g_has_image    },
     { "NexOS.Forms.Gfx::Image",       g_image        },
@@ -1441,6 +2007,14 @@ const Reg g_regs[] = {
     { "NexOS.Forms.Gfx::MouseX",      g_mouse_x      },
     { "NexOS.Forms.Gfx::MouseY",      g_mouse_y      },
     { "NexOS.Forms.Gfx::SetMouse",    g_set_mouse    },
+    // ---- extended UI primitives (mforms.h / MFormsHost) ---------------
+    { "NexOS.Forms.Gfx::BlendRect",   g_blend_rect   },
+    { "NexOS.Forms.Gfx::BlendRound",  g_blend_round  },
+    { "NexOS.Forms.Gfx::Glow",        g_glow         },
+    { "NexOS.Forms.Gfx::Pixel",       g_put_pixel    },
+    { "NexOS.Forms.Gfx::ReadPixel",   g_get_pixel    },
+    { "NexOS.Forms.Gfx::TextBold",    g_text_bold    },
+    { "NexOS.Forms.Gfx::TextShadow",  g_text_shadow  },
     { "NexOS.Forms.Gfx::OriginX",     g_origin_x     },
     { "NexOS.Forms.Gfx::OriginY",     g_origin_y     },
     // ---- Host ----
@@ -1526,6 +2100,12 @@ const Reg g_regs[] = {
     { "NexOS.Forms.Host::SetTextGamma", h_set_text_gamma },
 #endif
     { "NexOS.Forms.Host::SetPerf",      h_set_perf    },
+    { "NexOS.Forms.Host::DeskClaim",    h_desk_claim  },
+    { "NexOS.Forms.Host::DeskRelease",  h_desk_release },
+    { "NexOS.Forms.Host::DeskHost",     h_desk_host   },
+    { "NexOS.Forms.Host::DeskBg",       h_desk_bg     },
+    { "NexOS.Forms.Host::DeskMode",     h_desk_mode   },
+    { "NexOS.Forms.Host::DeskAccent",   h_desk_accent },
     { "NexOS.Forms.Host::SetWindowTransparent", h_set_window_transparent },
     // ---- Linux guest / VNC framebuffer ----
     { "NexOS.Forms.Host::LinuxStart",    h_linux_start    },
@@ -1654,6 +2234,30 @@ const Reg g_regs[] = {
     { "NexOS.Forms.Mem::Unmap",           osapi_ic_mem_unmap           },
     { "NexOS.Forms.Mem::Mappings",        osapi_ic_mem_mappings        },
     { "NexOS.Forms.Mem::Live",            osapi_ic_mem_live            },
+    // ---- independent-application dispatch + shared look ----
+    { "NexOS.Forms.Host::LoadApp",   h_load_app   },
+    { "NexOS.Forms.Host::AppCall",   h_app_call   },
+    { "NexOS.Forms.Host::SetTheme",  h_set_theme  },
+    { "NexOS.Forms.Host::GetTheme",  h_get_theme  },
+    { "NexOS.Forms.Host::SetGlass",  h_set_glass  },
+    { "NexOS.Forms.Host::GetGlass",  h_get_glass  },
+    { "NexOS.Forms.Host::SetEdgeFx", h_set_edgefx },
+    { "NexOS.Forms.Host::GetEdgeFx", h_get_edgefx },
+    { "NexOS.Forms.Host::SetWall",   h_set_wall   },
+    { "NexOS.Forms.Host::GetWall",   h_get_wall   },
+    { "NexOS.Forms.Host::Fps",       h_fps        },
+    { "NexOS.Forms.Host::SetPerf",   h_set_perf   },
+    { "NexOS.Forms.Host::GetPerf",   h_get_perf   },
+    { "NexOS.Forms.Host::DeskClaim",  h_desk_claim  },
+    { "NexOS.Forms.Host::DeskRelease", h_desk_release },
+    { "NexOS.Forms.Host::DeskHost",    h_desk_host    },
+    { "NexOS.Forms.Host::DeskBg",      h_desk_bg      },
+    { "NexOS.Forms.Host::DeskMode",    h_desk_mode    },
+    { "NexOS.Forms.Host::DeskAccent",  h_desk_accent  },
+    // ---- reconfigurable architecture (hot-swappable profiles) ----
+    { "NexOS.Forms.Host::ApplyArch",      h_arch_apply        },
+    { "NexOS.Forms.Host::ArchInfo",       h_arch_info         },
+    { "NexOS.Forms.Host::GetComputeSlice", h_get_compute_slice },
 };
 const int G_REG_COUNT = (int)(sizeof(g_regs) / sizeof(g_regs[0]));
 
@@ -1727,6 +2331,38 @@ extern "C" int mforms_start(void) {
     g_ready = false;
     if (!g_have_host) { scpy(g_report, "mforms: no host table", sizeof(g_report)); return -1; }
     if (!clr_ready())  { scpy(g_report, "mforms: CLR not initialised", sizeof(g_report)); return -1; }
+
+#if NEX_DEMO_ONLY
+    // ---- Demo-only full-screen UI ------------------------------------
+    // shell.mex is deliberately NOT part of this build.  Demo.mex becomes
+    // the sole managed image, resident in slot 0: clr_loaded() must stay
+    // true or every mforms_* entry point would early-return and the GUI
+    // would show the "shell.mex failed to load" banner.  render_all()
+    // repaints it every frame at full-screen size, and all desktop input
+    // is routed to App.Main::{Click,Key} below.
+    {
+        int drc = clr_load("Demo.mex");
+        if (drc != 0) {
+            scpy(g_report, "mforms: Demo.mex load failed: ", sizeof(g_report));
+            scat(g_report, clr_last_report(), sizeof(g_report));
+            serial_puts("[MFORMS] Demo.mex load FAILED (rc=");
+            serial_putdec(drc);
+            serial_puts(")\n");
+            return -2;
+        }
+        int32_t dr = 0;
+        if (clr_call("App.Main::Init", nullptr, 0, &dr) != 0) {
+            scpy(g_report, "mforms: ", sizeof(g_report));
+            scat(g_report, clr_last_report(), sizeof(g_report));
+            return -3;
+        }
+        rebaseline();
+        g_ready = true;
+        scpy(g_report, "mforms: Demo.mex fullscreen ready", sizeof(g_report));
+        serial_puts("[MFORMS] Demo-only fullscreen UI ready (shell.mex not loaded)\n");
+        return 0;
+    }
+#endif
 
     // BUG-9: shell.mex failing to load used to surface only as a bare
     // "mforms: CLR: ..." one-liner, so the three real causes (unbound icall,
@@ -2215,6 +2851,16 @@ extern "C" int mforms_drag(int id, int phase, int mx, int my,
 }
 
 extern "C" int mforms_key(int id, int ch) {
+    if (mforms_demo_only()) {
+        // With no windows there is no valid app id; the sole managed image
+        // is the full-screen Demo in slot 0, so ignore `id` entirely.
+        if (!mforms_ready()) return 0;
+        gui_invalidate_managed();   // typed characters must reach the next frame
+        int32_t a[2] = { 0, ch }, r = 0;
+        if (clr_call("App.Main::Key", a, 2, &r) != 0) { heap_recover(); return 0; }
+        rebaseline();
+        return (int)r;
+    }
     if (!mforms_ready() || id < 0) return 0;
     int32_t a[2] = { id, ch }, r = 0;
     int prev_slot = clr_current_slot();
@@ -2246,6 +2892,14 @@ extern "C" int mforms_ime_anchor(int id, int* x, int* y) {
 
 // Deliver a keystroke to the desktop surface (inline rename editor).
 extern "C" int mforms_desktop_key(int ch) {
+    if (mforms_demo_only()) {
+        if (!mforms_ready()) return 0;
+        gui_invalidate_managed();   // caret / text changed: force a repaint
+        int32_t a[2] = { 0, ch }, r = 0;
+        if (clr_call("App.Main::Key", a, 2, &r) != 0) { heap_recover(); return 0; }
+        rebaseline();
+        return (int)r;
+    }
     if (!mforms_ready()) return 0;
     gui_invalidate_managed();   // managed desktop state may change (rename etc.)
     int32_t a[1] = { ch }, r = 0;
@@ -2259,6 +2913,7 @@ extern "C" int mforms_desktop_key(int ch) {
 // Returns the app Kind to launch (>=0), or -1 when the shell consumed the code
 // without a launch (e.g. a mere selection move or an open/close toggle).
 extern "C" int mforms_desktop_menu(int code) {
+    if (mforms_demo_only()) return -1;   // no Start menu in Demo-only
     if (!mforms_ready() || !mforms_has_desktop()) return -1;
     gui_invalidate_managed();   // menu sits above the taskbar: force a full repaint
     int32_t a[1] = { code }, r = -1;
@@ -2273,7 +2928,59 @@ extern "C" int mforms_has_desktop(void) {
     // up, so simply mirror the ready state.  (Probing the C# Shell::
     // HasDesktop via clr_call was fragile: it cached a 0 on a transient
     // first-call failure and then disabled all desktop input forever.)
+    // Demo-only KEEPS returning 1: the input dispatcher uses this as
+    // "the managed layer owns the surface", and its final branch is what
+    // forwards clicks to mforms_desktop_click() -> App.Main::Click.
     return 1;
+}
+
+// ---------------------------------------------------------------------
+//  Demo-only full-screen paint.
+//  There is no window and no desktop shell: App.Main::Paint draws straight
+//  into the framebuffer with a full-screen viewport, using the same three
+//  arguments the standalone-app window path passes (id, w, h).  Heap
+//  discipline mirrors mforms_paint(): rewind only frame-local allocations,
+//  leaving the persistent app/anim state allocated by App.Main::Init()
+//  (which ran in mforms_start() before any mark) intact.
+// ---------------------------------------------------------------------
+static void demo_fullscreen_paint(int w, int h) {
+    if (!mforms_ready()) return;
+    set_context(0, 0, w, h);
+    g_flist_fs = -1;
+    uint32_t mark = clr_heap_mark();
+    int32_t a[3] = { 0, w, h }, r = 0;
+
+    // STAGE 1 -- STATIC backdrop.  On a cache hit this is a ~3 MB row copy
+    // instead of a full-screen gradient + blooms + card shadows + ~40 text
+    // draws.  The managed PaintStatic() must NEVER draw dynamic state (window
+    // positions, counters, clock, hover, caret) or it would be frozen.
+    int restored = 0;
+    if (g_demo_cache_hit && g_h.cache_restore) {
+        g_h.cache_restore();
+        restored = 1;
+    }
+    if (!restored) {
+        int32_t s[2] = { w, h }, sr = 0;
+        if (clr_call("App.Main::PaintStatic", s, 2, &sr) != 0) {
+            // Older image without the two-stage entry: disable caching so we
+            // never show a half-painted backdrop, and let Paint() draw all.
+            g_demo_cache_hit = 0;
+            serial_puts("[MFORMS] PaintStatic unavailable -- full paint fallback\n");
+            heap_recover();
+        } else if (g_h.cache_capture) {
+            // Capture NOW: after the static stage, BEFORE any dynamic widget.
+            g_h.cache_capture();
+        }
+    }
+
+    // STAGE 2 -- dynamic layer: windows, controls, animation, clock, caret.
+    if (clr_call("App.Main::Paint", a, 3, &r) != 0) {
+        serial_puts("[MFORMS] Demo.mex paint fault: ");
+        serial_puts(clr_last_report());
+        serial_puts("\n");
+        heap_recover();
+    }
+    clr_heap_reset(mark);
 }
 
 // Shared prologue/epilogue for a managed desktop-layer paint.
@@ -2328,24 +3035,29 @@ static void mforms_paint_layer(const char* entry, int w, int h, int run_deferred
 // Full desktop layer (wallpaper + icons) in one call.  Kept for any caller that
 // wants the whole layer; the desktop stage in gui.cpp uses the split pair below.
 extern "C" void mforms_paint_desktop(int w, int h) {
+    if (mforms_demo_only()) { demo_fullscreen_paint(w, h); return; }
     mforms_paint_layer("NexOS.Forms.Shell::PaintDesktop", w, h, 1);
 }
 
 // Wallpaper-only layer: restores the real wallpaper (and handles the
-// AI-desktop / lock-screen cases).
+// AI-desktop / lock-screen cases).  In a Demo-only build this IS the whole
+// UI -- it paints Demo.mex over the entire framebuffer.
 extern "C" void mforms_paint_wall(int w, int h) {
+    if (mforms_demo_only()) { demo_fullscreen_paint(w, h); return; }
     mforms_paint_layer("NexOS.Forms.Shell::PaintWall", w, h, 1);
 }
 
 // Icons-only layer, painted over an already-present wallpaper.  This is the
 // cheap pass the host re-runs on every desktop repaint.
 extern "C" void mforms_paint_desk_icons(int w, int h) {
+    if (mforms_demo_only()) return;   // Demo already covers the whole screen
     mforms_paint_layer("NexOS.Forms.Shell::PaintIcons", w, h, 0);
 }
 
 // Taskbar and Start menu, painted after the windows so the shell chrome
 // is never covered by one.
 extern "C" void mforms_paint_overlay(int w, int h) {
+    if (mforms_demo_only()) return;   // no taskbar / Start menu in Demo-only
     if (!mforms_ready()) return;
     set_context(0, 0, w, h);
     g_flist_fs = -1;
@@ -2386,6 +3098,19 @@ extern "C" void mforms_paint_overlay(int w, int h) {
 // (and pin it when released over the taskbar).  Only called while a drag is
 // armed, so ordinary pointer motion never enters the CLR.
 extern "C" int mforms_desktop_drag(int mx, int my, int phase) {
+    if (mforms_demo_only()) {
+        // The UI-API desktop owns its windows in managed code.  Forward all
+        // three phases: 0 = press (return 1 to arm the gesture when a window
+        // title bar was grabbed), 1 = move (reposition the window), 2 = up.
+        if (!mforms_ready()) return 0;
+        gui_invalidate_managed();
+        set_context(0, 0, g_h.screen_w, g_h.screen_h);
+        g_msx = mx; g_msy = my;
+        int32_t a[3] = { mx, my, phase }, r = 0;
+        if (clr_call("App.Main::Drag", a, 3, &r) != 0) { heap_recover(); return 0; }
+        rebaseline();
+        return (int)r;
+    }
     if (!mforms_ready()) return 0;
     gui_invalidate_managed();   // the icon moves, so the desk layer is stale
     set_context(0, 0, g_h.screen_w, g_h.screen_h);
@@ -2404,6 +3129,21 @@ extern "C" int mforms_desktop_drag(int mx, int my, int phase) {
 // Implemented in gui.cpp / gui_legacy.cpp.
 
 extern "C" int mforms_desktop_click(int mx, int my) {
+    if (mforms_demo_only()) {
+        if (!mforms_ready()) return -2;
+        // The full-screen Demo UI uses SCREEN coordinates (no window origin
+        // to subtract), so forward the point verbatim.  Always return -1:
+        // a non-negative value is interpreted by the host as an app Kind to
+        // launch, which would open a desktop window we do not want.
+        gui_invalidate_managed();
+        set_context(0, 0, g_h.screen_w, g_h.screen_h);
+        g_msx = mx; g_msy = my;
+        press_screen(mx, my);
+        int32_t a[3] = { 0, mx, my }, r = 0;
+        if (clr_call("App.Main::Click", a, 3, &r) != 0) { heap_recover(); return -1; }
+        rebaseline();
+        return -1;
+    }
     if (!mforms_ready()) return -2;
     // A click on the desktop/taskbar surface can change managed UI state that
     // the native cache key cannot see (Start menu open/close, icon selection),
@@ -2420,6 +3160,7 @@ extern "C" int mforms_desktop_click(int mx, int my) {
 
 // Right-click on the desktop surface (taskbar / tray / wallpaper).
 extern "C" int mforms_desktop_rclick(int mx, int my) {
+    if (mforms_demo_only()) return -2;   // no context menu in Demo-only
     if (!mforms_ready()) return -2;
     set_context(0, 0, g_h.screen_w, g_h.screen_h);
     g_msx = mx; g_msy = my;
@@ -2451,6 +3192,7 @@ extern "C" int mforms_rclick(int id, int ox, int oy, int w, int h,
 
 // True while the Start menu is up; the host then gives it every click.
 extern "C" int mforms_desktop_menu_open(void) {
+    if (mforms_demo_only()) return 0;
     if (!mforms_ready()) return 0;
     int32_t r = 0;
     if (clr_call("NexOS.Forms.Shell::DesktopMenuOpen", nullptr, 0, &r) != 0) return 0;

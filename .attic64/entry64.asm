@@ -166,6 +166,9 @@ gdt64:
 gdt64_tss_desc:
     dq 0
     dq 0
+    ; --- ring-3 user segments (user64.cpp switches to these via iretq) ---
+    dq 0x00AFFA000000FFFF       ; 0x38: user 64-bit code (L=1, DPL=3, exec/read)
+    dq 0x00CFF2000000FFFF       ; 0x40: user data (DPL=3, RW)
 gdt64_end:
 global gdt64
 global gdt64_tss_desc
@@ -318,3 +321,86 @@ irq0_stub:
     pop rbx
     pop rax
     iretq
+
+; =====================================================================
+;  ring-3 syscall entry (int 0x80) + 64-bit setjmp/longjmp
+; ---------------------------------------------------------------------
+;  The int 0x80 gate (DPL3, installed by kernel64.cpp::build_idt) is an
+;  interrupt gate WITHOUT IST, so the CPU switches to TSS.RSP0 (patched
+;  by user64.cpp::user64_init) and pushes SS RSP RFLAGS CS RIP there.
+;  The stub builds a register frame below that and hands it to
+;  sys64_dispatch(&regs).  ABI: rax=nr, rdi/rsi/rdx = args, result in
+;  rax (written back by the C side).  SYS_EXIT and user faults never
+;  come back here -- they longjmp into the shell's stack instead.
+; =====================================================================
+global sys64_entry
+global setjmp64_asm
+global longjmp64_asm
+extern sys64_dispatch
+
+section .text
+sys64_entry:
+    push rax                    ; regs->rax  = syscall number (C may overwrite)
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi                    ; regs->rsi  = arg1
+    push rdi                    ; regs->rdi  = arg0
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp                ; struct Sys64Regs*
+    cld
+    call sys64_dispatch         ; writes the return value into regs->rax
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rbp
+    pop rbx
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+
+; --- setjmp64: rdi = ctx (8 x uint64), returns 0 ----------------------
+;  Saves callee-saved regs + rsp (as it will be AFTER the return) + the
+;  return address.  longjmp64 restores all of it and jumps to the
+;  return address with rax = value, so the caller sees a normal return.
+setjmp64_asm:
+    mov [rdi+0],  rbx
+    lea rax, [rsp+8]
+    mov [rdi+8],  rax           ; rsp after setjmp's own ret consumed the slot
+    mov [rdi+16], rbp
+    mov [rdi+24], r12
+    mov [rdi+32], r13
+    mov [rdi+40], r14
+    mov [rdi+48], r15
+    mov rax, [rsp]              ; return address
+    mov [rdi+56], rax
+    xor eax, eax
+    ret
+
+; --- longjmp64: rdi = ctx, rsi = value; "returns" rsi at the setjmp ---
+longjmp64_asm:
+    mov rbx, [rdi+0]
+    mov rsp, [rdi+8]
+    mov rbp, [rdi+16]
+    mov r12, [rdi+24]
+    mov r13, [rdi+32]
+    mov r14, [rdi+40]
+    mov r15, [rdi+48]
+    mov rax, rsi
+    jmp [rdi+56]

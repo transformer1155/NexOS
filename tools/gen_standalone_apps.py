@@ -2,16 +2,28 @@
 # =====================================================================
 #  gen_standalone_apps.py
 # ---------------------------------------------------------------------
-#  Turn every built-in application into an INDEPENDENT .mex assembly.
+#  Generate the managed applications that ship: one desktop shell (Demo.mex,
+#  slot 0) PLUS six independent applications, each its own .mex resident in
+#  its own CLR slot (1..6).  The desktop (slot 0) hosts every window and
+#  forwards paint / click / key to each app through Host.AppCall ->
+#  App.Main::WndPaint / WndClick / WndKey / WndDrag.  Each app therefore is a
+#  REAL application: separate image, separate managed heap, separate static
+#  UI state, dispatched by the shell.
 #
-#  The old layout compiled 19 App classes into shell.mex.  This generator
-#  creates one tiny C# project per application.  Each project links only
-#  the freestanding toolkit (NexOS.Core / NexOS.Forms / Anim), the shared
-#  compatibility shim, ONE application source file, and a generated
-#  App.Main entry point implementing the same contract mforms.cpp uses
-#  for standalone windows (Init / Paint / Click / Key / Title).
+#  Entry contract
+#    Desktop (slot 0):  App.Main::{Init,Paint,Click,Key,PaintStatic,Drag,Title}
+#                       (the historical full-screen shell contract; the
+#                       generated Main.cs dispatches to DemoApp).
+#    App (slot N):      App.Main::{Init(int appId), WndPaint(x,y,w,h),
+#                       WndClick(x,y), WndKey(ch), WndDrag(x,y,phase),
+#                       WndTitle()}  -- absolute client coordinates, no id
+#                       because each app owns exactly one window.
 #
-#  It also emits tools/standalone_apps.mk so make can rebuild every .mex.
+#  Outputs (one App.csproj + Main.cs/Program.cs per app):
+#    csharp/apps/standalone/<Name>/App.csproj
+#    csharp/apps/standalone/Demo/Main.cs          (generated dispatcher)
+#    csharp/apps/standalone/<App>/Program.cs      (hand-written, ships content)
+#    tools/standalone_apps.mk
 #
 #  Run from the repository root:  python tools/gen_standalone_apps.py
 # =====================================================================
@@ -22,50 +34,35 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHELL = "csharp/apps/Shell"
 STAND = "csharp/apps/standalone"
 
-# (mex basename, app source relative to repo root, App subclass, own Main.cs?)
-# Notepad.mex is deliberately absent: it is already a real standalone app
-# built by its own Makefile rule and is the reference implementation.
+# (mex basename, app source relative to repo root, App subclass / marker,
+#  own entry?  True => a hand-written Program.cs provides App.Main; False =>
+#  a generated Main.cs dispatches to the App subclass in `src`.)
 #
-# The seven applications that used to live in Apps.cs now point at the
-# PER-CLASS files produced by tools/split_app_sources.py.  Compiling the
-# whole Apps.cs into every image would put seven copies of the same code
-# in the SFS volume, which only has ~430 KB of headroom.
+# The desktop keeps Demo.cs in its historical Shell/ path.  The six apps ship
+# their content as Program.cs next to their own App.csproj under
+# csharp/apps/standalone/<Name>/.
 APPS = [
-    ("ControlPanel", f"{STAND}/parts/ControlPanelApp.cs", "ControlPanelApp", False),
-    ("FileExplorer", f"{STAND}/parts/FileExplorerApp.cs", "FileExplorerApp", False),
-    ("TaskManager",  f"{STAND}/parts/TaskManagerApp.cs",  "TaskManagerApp",  False),
-    ("Terminal",     f"{SHELL}/TerminalApp.cs",      "TerminalApp",     False),
-    ("Calculator",   f"{STAND}/parts/CalculatorApp.cs",   "CalculatorApp",   False),
-    ("About",        f"{STAND}/parts/AboutApp.cs",        "AboutApp",        False),
-    ("MemOptimizer", f"{STAND}/parts/MemOptimizerApp.cs", "MemOptimizerApp", False),
-    ("Browser",      f"{SHELL}/Browser.cs",          "BrowserApp",      False),
-    ("AiSetup",      f"{SHELL}/AiSetup.cs",          "AiSetupApp",      False),
-    ("AiAgent",      f"{SHELL}/AiAgent.cs",          "AiAgentApp",      False),
-    ("Demo",         f"{SHELL}/Demo.cs",             "DemoApp",         False),
-    ("NetTools",     f"{SHELL}/NetTools.cs",         "NetToolsApp",     False),
-    ("AiLauncher",   f"{SHELL}/AiLauncher.cs",       "AiLauncherApp",   False),
-    ("NetDefense",   f"{SHELL}/NetDefenseApp.cs",    "NetDefenseApp",   False),
-    ("WebView",      f"{SHELL}/WebView.cs",          "WebViewApp",      False),
-    ("VideoPlayer",  f"{STAND}/parts/VideoPlayerApp.cs",  "VideoPlayerApp",  False),
-    ("AudioPlayer",  f"{STAND}/parts/AudioPlayerApp.cs",  "AudioPlayerApp",  False),
-    ("AiChat",       f"{SHELL}/AiChat.cs",           "AiChatApp",       False),
-    ("AiWorkbench",  f"{STAND}/parts/AiWorkbenchApp.cs", "AiWorkbenchApp", False),
-    # BugReport ships its own Program.cs with a hand-written App.Main.
-    ("BugReport",    f"{STAND}/BugReport/Program.cs", "BugReportApp",    True),
+    # Desktop shell (slot 0) -- the window manager + shared look.
+    ("Demo", f"{SHELL}/Demo.cs", "DemoApp", False),
+    # Six independent applications, each its own .mex (slots 1..6).
+    ("Controls", f"{STAND}/Controls/Program.cs", "ControlsApp", True),
+    ("Motion",   f"{STAND}/Motion/Program.cs",   "MotionApp",   True),
+    ("Monitor",  f"{STAND}/Monitor/Program.cs",  "MonitorApp",  True),
+    ("Editor",   f"{STAND}/Editor/Program.cs",   "EditorApp",   True),
+    ("Settings", f"{STAND}/Settings/Program.cs", "SettingsApp", True),
+    ("About",    f"{STAND}/About/Program.cs",    "AboutApp",    True),
+    ("Explorer", f"{STAND}/Explorer/Program.cs", "ExplorerApp", True),
 ]
 
-# Shared helper files that must be linked in with a given application.
-# The Media header-probing helper is used by both media players.
-EXTRA_SOURCES = {
-    "VideoPlayer": [f"{STAND}/parts/_Shared_MediaPlayers.cs"],
-    "AudioPlayer": [f"{STAND}/parts/_Shared_MediaPlayers.cs"],
-}
+# No application has private helper files any more.
+EXTRA_SOURCES = {}
 
 CORE = [
     "../../../NexOS.Core/Corelib.cs",
     "../../../NexOS.Core/Sys.cs",
     "../../../NexOS.Core/SystemAlgo.cs",
     "../../../NexOS.Forms/Forms.cs",
+    "../../../NexOS.Forms/UiApi.cs",
     "../../../NexOS.Forms/Anim.cs",
     "../Shared/Shim.cs",
 ]
@@ -105,31 +102,60 @@ namespace App
 {{
     public static class Main
     {{
-        static NexOS.Forms.App app;
+        // Concrete type, not the App base: the two-stage paint and the
+        // window-drag entry points are specific to the UI-API desktop.
+        static NexOS.Forms.{cls} app;
 
         public static void Init()
         {{
+            // Persistent UI state is created BEFORE the DemoApp ctor: the
+            // ctor configures the three text fields (hint / mode / limit).
+            // Paint() rewinds the frame heap, so these arrays must live on
+            // the persistent side.  All three Init() calls are idempotent --
+            // App.Main::Init() is re-entered on every Paint/Click/Key.
+            NexOS.Forms.Anim.Init();
+            NexOS.Forms.UiBuf.Init();
+            // NOTE: Input.* is owned by the Editor app now (it has its own
+            // managed heap).  The desktop only manages window chrome, the
+            // taskbar, the Start menu and the shared look.
+            NexOS.Forms.Desk.Init();
             if (app == null)
             {{
                 app = new NexOS.Forms.{cls}();
                 app.id = 0;
                 app.KindId = {kind};
             }}
-            // W.* controls register their hit rects on App.Current.  The
-            // desktop shell normally sets this before Paint; a standalone
-            // slot has to do it itself.
+            // W.* / Wx.* controls register their hit rects on App.Current.
+            // A standalone slot has to do this itself (no desktop shell).
             NexOS.Forms.App.Current = app;
-            // Anim's tween pool must live in the PERSISTENT part of this
-            // slot's managed heap: Paint() rewinds the frame heap.
-            NexOS.Forms.Anim.Init();
         }}
 
+        // STAGE 1 of the frame-rate optimisation: called ONLY when the host's
+        // cached static backdrop has been invalidated (theme / wallpaper /
+        // resolution change).  Everything drawn here must be state-independent.
+        public static int PaintStatic(int w, int h)
+        {{
+            Init();
+            app.OnPaintStatic(w, h);
+            return 0;
+        }}
+
+        // STAGE 2: windows, controls, animation, clock, caret.  Runs every
+        // frame on top of the restored static backdrop.
         public static int Paint(int id, int w, int h)
         {{
             Init();
             app.id = id;
             app.OnPaint();
             return 0;
+        }}
+
+        // Managed window drag: phase 0 press (returns 1 to arm), 1 move,
+        // 2 release.  All coordinates are SCREEN pixels.
+        public static int Drag(int x, int y, int phase)
+        {{
+            Init();
+            return app.OnDrag(x, y, phase);
         }}
 
         public static int Click(int id, int x, int y)
@@ -158,14 +184,9 @@ namespace App
 }}
 """
 
-# kind id per mex, taken from sfs_files/apps.man (keep in sync)
-KIND_OF = {
-    "ControlPanel": 0, "FileExplorer": 1, "TaskManager": 2, "Terminal": 3,
-    "Calculator": 4, "About": 5, "MemOptimizer": 6, "Browser": 8,
-    "AiSetup": 9, "AiAgent": 10, "Demo": 11, "NetTools": 12,
-    "AiLauncher": 13, "NetDefense": 14, "WebView": 15, "VideoPlayer": 16,
-    "AudioPlayer": 17, "AiChat": 18, "BugReport": 19, "AiWorkbench": 20,
-}
+# kind id per mex, taken from sfs_files/apps.man (keep in sync).
+# 11 is the Demo's historical, stable kind -- never renumber it.
+KIND_OF = {"Demo": 11}
 
 RULE = """
 $(SFS_DIR)/{name}.mex: {deps}
@@ -192,21 +213,20 @@ def main():
     for name, src, cls, own_main in APPS:
         d = f"{STAND}/{name}"
         compiles = "".join(f'    <Compile Include="{c}" />\n' for c in CORE)
-        # application source: from csharp/apps/standalone/<Name>/ up three is
-        # csharp/, so ../../Shell/<file> or ../../standalone/... is correct
         rel_src = "../../" + os.path.relpath(src, "csharp/apps").replace(os.sep, "/")
         extra_deps = []
-        if not own_main:
-            compiles += f'    <Compile Include="{rel_src}" />\n'
-        # Shared helper files (e.g. the media header prober used by both
-        # media players).  Each application links only what it actually
-        # uses, so no image carries another application's code.
+        # The application source (Demo.cs for the desktop, Program.cs for the
+        # independent apps) is always compiled into its own image.
+        compiles += f'    <Compile Include="{rel_src}" />\n'
         for extra in EXTRA_SOURCES.get(name, []):
             rel_extra = "../../" + os.path.relpath(extra, "csharp/apps").replace(os.sep, "/")
             compiles += f'    <Compile Include="{rel_extra}" />\n'
             extra_deps.append(extra)
-        compiles += '    <Compile Include="Main.cs" />\n' if not own_main \
-                    else '    <Compile Include="Program.cs" />\n'
+        # The desktop (own_main=False) also gets the generated dispatcher that
+        # forwards the shell contract to the DemoApp subclass.  Independent
+        # apps (own_main=True) provide their own App.Main entry in Program.cs.
+        if not own_main:
+            compiles += '    <Compile Include="Main.cs" />\n'
 
         write(f"{d}/App.csproj", CSPROJ.format(name=name, compiles=compiles))
         if not own_main:
@@ -219,8 +239,8 @@ def main():
             proj, main_src, src, f"{STAND}/Shared/Shim.cs",
             "csharp/NexOS.Core/Corelib.cs", "csharp/NexOS.Core/Sys.cs",
             "csharp/NexOS.Core/SystemAlgo.cs",
-            "csharp/NexOS.Forms/Forms.cs", "csharp/NexOS.Forms/Anim.cs",
-            "tools/mex_pack.py",
+            "csharp/NexOS.Forms/Forms.cs", "csharp/NexOS.Forms/UiApi.cs",
+            "csharp/NexOS.Forms/Anim.cs", "tools/mex_pack.py",
         ] + extra_deps)
         rules.append(RULE.format(name=name, deps=deps, proj=proj, dll=dll))
         mex_list.append(name + ".mex")
@@ -234,7 +254,7 @@ def main():
     ]
     mk.extend(rules)
     write("tools/standalone_apps.mk", "\n".join(mk))
-    print(f"generated {len(APPS)} standalone projects, {len(mex_list)} mex images")
+    print(f"generated {len(APPS)} standalone project(s), {len(mex_list)} mex image(s)")
 
 
 if __name__ == "__main__":

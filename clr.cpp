@@ -474,7 +474,7 @@ struct IcallEntry { const char* name; IcallFn fn; };
 // Theme.ApplyPixel at startup, SetWindowTransparent, the Linux WebView set --
 // faulted the whole managed shell ("mforms NOT ready").  256 leaves headroom
 // for a while; the table itself is the real limit.
-#define CLR_MAX_EXT_ICALLS 256
+#define CLR_MAX_EXT_ICALLS 320   // UI API + OS API L0-L3 + arch hot-swap + text render sizing
 struct ExtIcall { const char* name; IcallFn fn; };
 static ExtIcall g_ext_icalls[CLR_MAX_EXT_ICALLS];
 static int      g_ext_icall_count = 0;
@@ -1061,6 +1061,11 @@ static int exec_method(uint32_t midx, int depth) {
             uint32_t hb = (uint32_t)(uintptr_t)g_heap;
             if (!g_heap || g_heap_used < 4 || o < hb ||
                 (uint64_t)o + (uint64_t)off + 4 > (uint64_t)hb + (uint64_t)g_heap_used) {
+                ser("[CLR] stfld OOB slot="); ser_int((int)(g_cur - g_vm_pool));
+                ser(" m="); ser(mex_name(m->name_off));
+                ser(" o="); ser_int((int32_t)o); ser(" off="); ser_int((int32_t)off);
+                ser(" hb="); ser_int((int32_t)hb); ser(" used="); ser_int((int32_t)g_heap_used);
+                ser("\n");
                 fault("bad object reference in stfld"); return -1;
             }
             *(int32_t*)(o + off) = v;

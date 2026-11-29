@@ -58,6 +58,9 @@ extern "C" void gui_build_marker(void);
 typedef int (*svc_fn)(void* args, void* out, int outcap);
 extern "C" svc_fn svc_lookup(const char* name);
 #include "font_vec.h"       // runtime vector font rasterizer (stb_truetype)
+#if defined(__x86_64__)
+#include "ttf_render.h"     // hardened TTF engine (validated + LRU cached)
+#endif
 
 #if defined(__x86_64__)
 // Background GGUF decode job (owned by kernel64.cpp).  The managed AiChat
@@ -100,6 +103,7 @@ extern "C" int ai_async_status(void);
 // but launch_app_impl still references these symbols, so they must be declared
 // here as well or the 64-bit link fails with an undefined symbol.
 static inline int         mforms_ready(void) { return 0; }
+static inline int         mforms_demo_only(void) { return 0; }  // no MiniCLR -> never demo-only
 static inline int         mforms_open(int) { return -1; }
 static inline void        mforms_close(int) {}
 static inline const char* mforms_title(int) { return ""; }
@@ -800,7 +804,21 @@ static int  g_gui_len = 0;
 static void gui_sio_flush(void) {
     if (g_gui_len <= 0) return;
     serial_enter();
-    for (int i = 0; i < g_gui_len; i++) outb(0x3F8, (uint8_t)g_gui_line[i]);
+    for (int i = 0; i < g_gui_len; i++) {
+#if defined(__x86_64__)
+        // The GUI selftest emits ~50 lines back-to-back.  Writing a whole
+        // line to 0x3F8 without waiting for THRE overruns the 16-byte UART
+        // FIFO and silently drops characters (measured: "blend_rounded_rect
+        // keeps AA edge after alpha scaling" arrived as "blendr alpha
+        // scaling").  kernel64.cpp::serial_puts/serial_tx already do this
+        // bounded wait; mirror it here so long GUI log bursts stay intact.
+        // 32-bit is left untouched: that kernel is at the EBDA size ceiling.
+        for (uint32_t spin = 0; spin < 100000u; ++spin) {
+            if (inb(0x3FD) & 0x20) break;    // THRE: transmitter holding empty
+        }
+#endif
+        outb(0x3F8, (uint8_t)g_gui_line[i]);
+    }
     serial_leave();
     g_gui_len = 0;
 }
@@ -1149,6 +1167,12 @@ extern "C" int g_pixel_scale;
 extern "C" int g_pixel_scan;
 extern "C" int g_dpr;
 extern "C" int g_text_aa;
+
+// FPS published to managed code (Host.Fps).  DEFINED in mforms.cpp (global
+// namespace, both bitnesses).  Declared here at GLOBAL scope -- deliberately
+// OUTSIDE the anonymous namespace below -- so this reference binds to the
+// real global symbol instead of a TU-local (anonymous namespace)::g_native_fps.
+extern int g_native_fps;
 
 // =====================================================================
 //  Graphics Driver
@@ -6421,6 +6445,11 @@ struct Win11Desktop {
             repaint_desk = (g_perf_opt == 0)
                                 ? true
                                 : (g_desk_needs_full || cur_sig != g_desk_sig);
+            // Demo-only: the full-screen UI is drawn by the desktop layer,
+            // so it must be re-run EVERY frame.  With the partial-redraw
+            // optimisation the click/hover state would otherwise stay
+            // frozen until some unrelated window-set change forced a frame.
+            if (mforms_demo_only()) repaint_desk = true;
             if (repaint_desk) {
                 mforms_set_mouse(mouse_x, mouse_y);
                 mforms_set_running(running_mask());
@@ -6434,6 +6463,7 @@ struct Win11Desktop {
                 // no-ops and we would capture a black framebuffer as the
                 // wallpaper and then happily re-blit it forever.
                 bool wall_usable = g_wall_ok && g_wall && (mforms_ready() != 0) &&
+                    !mforms_demo_only() &&
                     g_wall_w == (uint32_t)gfx.width && g_wall_h == (uint32_t)gfx.height;
                 if (wall_usable) {
                     // Wallpaper unchanged: re-blit the cached copy (a few ms)
@@ -6458,12 +6488,24 @@ struct Win11Desktop {
                     mforms_paint_desk_icons(gfx.width, gfx.height);
                     perf_picons_ms += tick_ms_now() - pi0;
                 } else {
+                    // Demo-only / UI-API desktop: decide whether the STATIC
+                    // layer can simply be restored from the host cache.  The
+                    // cache is dropped by Host.WallInvalid() (theme, accent or
+                    // wallpaper change), so a miss means "repaint the backdrop
+                    // once", not "repaint it every frame".
+                    if (mforms_demo_only()) {
+                        int hit = (g_wall_ok && g_wall &&
+                                   g_wall_w == (uint32_t)gfx.width &&
+                                   g_wall_h == (uint32_t)gfx.height) ? 1 : 0;
+                        mforms_demo_cache_set(hit);
+                    }
                     // Optimistically mark the cache valid BEFORE the paint:
                     // C# raises WallInvalid() from inside PaintWall for the
                     // animated AI desktop, and that must leave the cache
-                    // disabled (it repaints every frame by design).
+                    // disabled (it repaints every frame by design).  The
+                    // Demo-only cache is managed by mh_cache_capture instead.
                     int mf_ready = mforms_ready();
-                    g_wall_ok = (mf_ready != 0);
+                    if (!mforms_demo_only()) g_wall_ok = (mf_ready != 0);
                     uint32_t pw0 = tick_ms_now();
                     mforms_paint_wall(gfx.width, gfx.height);
                     perf_pwall_ms += tick_ms_now() - pw0;
@@ -6509,6 +6551,13 @@ struct Win11Desktop {
                         g_wall = nullptr;
                         g_wall_cap = 0;
                         g_wall_ok = false;
+                    } else if (mforms_demo_only()) {
+                        // The STATIC layer was captured INSIDE
+                        // demo_fullscreen_paint() -- mh_cache_capture() runs
+                        // right after App.Main::PaintStatic, BEFORE any window
+                        // or widget is drawn.  Keep g_wall_ok exactly as that
+                        // routine left it; the next frame restores it with row
+                        // copies and re-runs only the cheap dynamic paint.
                     } else {
                         // mforms IS ready: paint succeeded, safe to cache
                         if ((!g_wall || g_wall_cap < (uint32_t)npix) &&
@@ -6548,10 +6597,16 @@ struct Win11Desktop {
                 dirty_add(0, 0, gfx.width, gfx.height);   // full-screen repaint
                 // Cache the freshly painted background (without windows) so a
                 // moving window can be erased by restoring its old rect.
-                snapshot_alloc();
-                uint32_t sd0 = tick_ms_now();
-                snapshot_blit(0, 0, gfx.width, gfx.height, true);
-                perf_snapd_ms += tick_ms_now() - sd0;
+                // The Demo-only desktop owns all of its windows in managed
+                // code and repaints the whole surface every frame, so this
+                // clean-base snapshot would be a second full-screen 3 MB copy
+                // with no reader.  Skip it -- worth several ms per frame.
+                if (!mforms_demo_only()) {
+                    snapshot_alloc();
+                    uint32_t sd0 = tick_ms_now();
+                    snapshot_blit(0, 0, gfx.width, gfx.height, true);
+                    perf_snapd_ms += tick_ms_now() - sd0;
+                }
                 if (perf_desk_trace_n < 6) {
                     serial_puts("[DESK] pwall="); serial_putdec((int)perf_pwall_ms);
                     serial_puts(" picons="); serial_putdec((int)perf_picons_ms);
@@ -7044,6 +7099,10 @@ struct Win11Desktop {
         // ---------------------------------------------------------------
         fps_frames++;
         uint32_t now_ms = tick_ms_now();
+        // Expose the rolling fps to managed code (each app reads it through
+        // Host.Fps so the monitor window shows the real compositor rate).
+        { uint32_t ddt = (fps_t0 == 0) ? 1u : (now_ms - fps_t0);
+          g_native_fps = (uint32_t)(fps_frames * 1000u) / (ddt ? ddt : 1u); }
         // Reset the window whenever we are NOT in a burst, so a burst always
         // measures only its own frames: idle frames accrue dt without raising
         // fps_frames past the gate, so drop them and start fresh next burst.
@@ -9258,6 +9317,17 @@ struct Win11Desktop {
             return true;
         }
         if (ch == 27) { // ESC: cancel the IME, never leave the desktop
+            // Demo-only: ESC is the "leave input mode" key.  The generic
+            // branch below consumed it without telling the managed UI, so
+            // a focused text field could never be blurred from the keyboard.
+            if (mforms_demo_only()) {
+                if (g_ime_active) ime_reset();
+                mforms_desktop_key(27);
+                gui_invalidate_managed();
+                g_desk_needs_full = true;
+                render_all();
+                return true;
+            }
             if (g_ime_active) {
                 ime_reset();
                 g_desk_needs_full = true;   // IME composition bar (desktop-surface overlay) is being removed
@@ -9741,6 +9811,24 @@ void mh_glow(int cx,int cy,int rx,int ry,uint32_t color,int alpha){
     diag_step(318, "mh_glow");
     glow_ellipse(g_wm.gfx, cx, cy, rx, ry, (Color)color, alpha);
 }
+// ---- extended UI primitives (MFormsHost, published as Gfx.* icalls) --
+// These are thin, pure forwarding thunks: unlike the legacy callbacks they
+// are not diagnostic beacons (all 300..333 step ids are already assigned),
+// and mforms.cpp NULL-checks every slot before calling it.
+void mh_blend_rect(int x,int y,int w,int h,uint32_t c,int a){
+    g_wm.gfx.blend_rect(x,y,w,h,(Color)c,a);
+}
+void mh_blend_round(int x,int y,int w,int h,int r,uint32_t c,int a){
+    g_wm.gfx.blend_rounded_rect(x,y,w,h,r,(Color)c,a);
+}
+void mh_put_pixel(int x,int y,uint32_t c){ g_wm.gfx.put_pixel(x,y,(Color)c); }
+uint32_t mh_get_pixel(int x,int y){ return (uint32_t)g_wm.gfx.get_pixel(x,y); }
+void mh_text_bold(int x,int y,const char* s,uint32_t fg){
+    g_wm.gfx.draw_text_bold(x,y,s,(Color)fg);
+}
+void mh_text_shadow(int x,int y,const char* s,uint32_t fg,uint32_t sh,int so){
+    g_wm.gfx.draw_text_shadow(x,y,s,(Color)fg,(Color)sh,so);
+}
 // UTF-8 text at an explicit glyph height (the default Gfx.Text uses g_font_px).
 void mh_text_px(int x,int y,const char* s,uint32_t fg,int px){
     diag_step(313, "mh_text_px");
@@ -9750,6 +9838,28 @@ void mh_text_px(int x,int y,const char* s,uint32_t fg,int px){
     g_wm.gfx.draw_text_utf8_transparent(x, y, s, fg);
     g_font_px = old;
 }
+// Weighted UTF-8 text at explicit px: coverage-domain bold, CJK undilated.
+void mh_text_w(int x,int y,const char* s,uint32_t fg,int px,int weight){
+    if (!s || !*s) return;
+    int old = g_font_px;
+    if (px > 0 && px <= 72) g_font_px = px;
+    g_wm.gfx.draw_text_weighted(x, y, s, fg, weight);
+    g_font_px = old;
+}
+#if defined(__x86_64__)
+// Native host thunk for the hardened TTF engine.  It only publishes the
+// backbuffer surface; all clipping, validation, bounding-box clamping and
+// cache accounting live in ttf_render.c.  No existing draw path is altered.
+void mh_text_ttf(int x,int y,const char* s,uint32_t fg,int px){
+    if (!s || !*s || !g_wm.gfx.backbuffer) return;
+    TtfSurface srf;
+    srf.pixels = g_wm.gfx.backbuffer;
+    srf.w = g_wm.gfx.width;
+    srf.h = g_wm.gfx.height;
+    ttf_render_set_surface(&srf);
+    render_text_ttf(s, x, y, px, fg);
+}
+#endif
 // Pixel width of a UTF-8 string at glyph height px (matches mh_text_px draws).
 int mh_measure_px(const char* s, int px){
     diag_step(314, "mh_measure_px");
@@ -9764,17 +9874,179 @@ int mh_measure_px(const char* s, int px){
     }
     return w;
 }
+// ---- coverage-AA annular arc -------------------------------------------
+// Bhaskara I integer sine/cosine, degrees -> [-1000..1000].  Matches the C#
+// NexOS.Forms.Trig approximation, so managed and native arcs agree.
+static int ring_sin1000(int deg){
+    int d = deg % 360; if (d < 0) d += 360;
+    int sign = (d > 180) ? -1 : 1;
+    int x = d % 180; if (x > 90) x = 180 - x;
+    // sin(x) ≈ 4x(180-x)/(40500 - x(180-x)), scaled to 1000.
+    int num = 4 * x * (180 - x);
+    int den = 40500 - x * (180 - x);
+    return sign * (num * 1000 / den);
+}
+static int ring_cos1000(int deg){
+    int d = deg % 360; if (d < 0) d += 360;
+    return ring_sin1000(d + 90);
+}
+static inline int ring_clamp255(int v){ return v < 0 ? 0 : (v > 255 ? 255 : v); }
+
+// Anti-aliased annular arc with feathered end caps.  Angles in degrees,
+// 0 = east, 90 = south (screen y grows downward, matching Draw.Arc);
+// w = ring thickness in px (band centred on radius r); a full 360° arc has
+// no caps.  Every pixel of the bounding box gets an exact-integer coverage
+// from the SQUARED distance to the centre (no isqrt quantisation, so the
+// inner/outer edges are smooth 1-px gradients) and, when capped, from the
+// signed distance to each cap's tangent line.  Pixels are composited with
+// blend_pixel_lin, the same linear-light blender the glyph rasteriser uses.
+void mh_ring_aa(int cx, int cy, int r, int a0, int a1, int w, uint32_t c){
+    if (r < 1 || w < 1) return;
+    if (a1 < a0) a1 += 360;
+    // Managed code convention is 0..359 for a full circle (Draw.Ring and the
+    // gauge track both pass that), so a 359-degree span must count as full --
+    // treating it as a partial arc would cap it and cull nearly the whole ring.
+    bool full = (a1 - a0) >= 359;
+
+    // Band edges.  Odd widths bias one pixel outward so the centreline sits
+    // inside the band; total width is exactly w.
+    int half_in  = w / 2;
+    int r_in  = r - half_in;
+    int r_out = r_in + w;               // r_out - r_in == w
+    if (r_in < 0) { r_in = 0; if (r_out < 1) r_out = 1; }
+    long rin2_a = (long)(r_in - 1) * (long)(r_in - 1);   // inner ramp start
+    long rin2   = (long)r_in * (long)r_in;               // inner edge (opaque)
+    long rout2  = (long)r_out * (long)r_out;             // outer edge (opaque)
+    long rout2_b = (long)(r_out + 1) * (long)(r_out + 1);// outer ramp end
+    long rin_den = rin2 - rin2_a; if (rin_den < 1) rin_den = 1;
+    long rout_den = rout2_b - rout2; if (rout_den < 1) rout_den = 1;
+
+    // Cap geometry: P = centreline point at the cap angle, T = unit TANGENT
+    // (direction of increasing angle) = (-sin, cos) in millidegrees scale.
+    // s = (p - P)·T is the signed pixel distance along the ring past the
+    // cap: positive inside the arc, negative outside.  (The radial vector
+    // must NOT be used here: band pixels are perpendicular to it, so every
+    // pixel beyond ~1px of arc length would be culled.)
+    int c0x = 0, c0y = 0, c1x = 0, c1y = 0, p0x = 0, p0y = 0, p1x = 0, p1y = 0;
+    if (!full) {
+        int cos0 = ring_cos1000(a0), sin0 = ring_sin1000(a0);
+        int cos1 = ring_cos1000(a1), sin1 = ring_sin1000(a1);
+        p0x = cx + (int)(((long)r * cos0) / 1000);
+        p0y = cy + (int)(((long)r * sin0) / 1000);
+        p1x = cx + (int)(((long)r * cos1) / 1000);
+        p1y = cy + (int)(((long)r * sin1) / 1000);
+        c0x = -sin0; c0y = cos0;            // tangent at a0
+        c1x = -sin1; c1y = cos1;            // tangent at a1
+    }
+
+    int ext = r_out + 2;
+    int x0 = cx - ext, x1 = cx + ext, y0 = cy - ext, y1 = cy + ext;
+    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+    if (x1 >= g_wm.gfx.width)  x1 = g_wm.gfx.width - 1;
+    if (y1 >= g_wm.gfx.height) y1 = g_wm.gfx.height - 1;
+
+    Color col = (Color)c;
+    for (int y = y0; y <= y1; y++) {
+        long dy = y - cy;
+        long dy2 = dy * dy;
+        for (int x = x0; x <= x1; x++) {
+            long dx = x - cx;
+            long d2 = dx * dx + dy2;
+            // Radial band coverage.
+            long band;
+            if (d2 <= rin2_a) continue;
+            if (d2 < rin2)      band = ((d2 - rin2_a) * 255) / rin_den;
+            else if (d2 <= rout2) band = 255;
+            else if (d2 < rout2_b) band = ((rout2_b - d2) * 255) / rout_den;
+            else continue;
+            if (band <= 0) continue;
+            // Angular caps (only for partial arcs).
+            if (!full) {
+                long dxp0 = (long)x - p0x, dyp0 = (long)y - p0y;
+                long s0 = dxp0 * c0x + dyp0 * c0y;          // >0 inside
+                long a0c = (s0 <= -1000) ? 0
+                         : (s0 >= 1000) ? 255 : ring_clamp255(128 + (int)(s0 / 8));
+                if (a0c <= 0) continue;
+                long dxp1 = (long)x - p1x, dyp1 = (long)y - p1y;
+                long s1 = dxp1 * c1x + dyp1 * c1y;          // <0 inside
+                long a1c = (s1 >= 1000) ? 0
+                         : (s1 <= -1000) ? 255 : ring_clamp255(128 - (int)(s1 / 8));
+                if (a1c <= 0) continue;
+                if (a0c < 255 || a1c < 255) {
+                    long cap = (a0c < a1c) ? a0c : a1c;
+                    if (cap < band) band = cap;
+                }
+            }
+            g_wm.gfx.blend_pixel_lin(x, y, col, (int)band);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+//  Static-layer cache for the Demo-only / UI-API desktop.
+//
+//  Before this existed, every frame re-ran the WHOLE managed paint: a
+//  full-screen vertical gradient (w*h pixel blends), two large radial
+//  blooms, several AA rounded blobs, 3 card shadows and ~40 text draws.
+//  At 1024x768 that is well over a million per-pixel operations per frame,
+//  which is why the UI sat at single-digit fps even on a fast VM.
+//
+//  App.Main::PaintStatic() draws ONLY the parts that cannot change without
+//  a theme/wallpaper/size change.  mh_cache_capture() copies that finished
+//  backbuffer into the host wall cache; mh_cache_restore() puts it back with
+//  row copies.  The managed dynamic paint then overlays windows, controls,
+//  animations and the clock on top.  Host.WallInvalid() (Ui.Invalidate)
+//  clears g_wall_ok so the static layer is rebuilt on the next frame.
+// ---------------------------------------------------------------------
+void mh_cache_capture(void) {
+    // `gfx` is a local alias inside Win11WM::render_all(), not a global.
+    Graphics& gfx = g_wm.gfx;
+    uint32_t npix = (uint32_t)gfx.width * (uint32_t)gfx.height;
+    if (!g_wall || g_wall_cap < npix) {
+        if (g_wall) { kfree(g_wall); g_wall = nullptr; }
+        g_wall_cap = 0;
+        if (npix > g_wall_failed) g_wall = (uint32_t*)kmalloc(npix * 4u);
+        g_wall_cap = g_wall ? npix : 0;
+        if (!g_wall) g_wall_failed = npix;
+    }
+    if (!g_wall) { g_wall_ok = false; return; }
+    for (int ry = 0; ry < gfx.height; ry++)
+        Graphics::lfb_row_copy(g_wall + (size_t)ry * gfx.width,
+                               gfx.backbuffer + (size_t)ry * gfx.width,
+                               gfx.width);
+    g_wall_w = (uint32_t)gfx.width;
+    g_wall_h = (uint32_t)gfx.height;
+    g_wall_ok = true;
+}
+void mh_cache_restore(void) {
+    if (!g_wall || !g_wall_ok) return;
+    Graphics& gfx = g_wm.gfx;
+    for (int ry = 0; ry < gfx.height; ry++)
+        Graphics::lfb_row_copy(gfx.backbuffer + (size_t)ry * gfx.width,
+                               g_wall + (size_t)ry * gfx.width,
+                               gfx.width);
+}
 
 // Pixel width of a UTF-8 string: ASCII glyphs advance 8px, 3-byte CJK
 // 16px, 2-byte sequences carry no glyph (matches draw_text_utf8).
+// BUG-FIX (font alignment): the precise text width used by the on-screen
+// rasteriser (Graphics::text_width, via draw_text_centered) measures every
+// ASCII glyph with its real proportional advance (vec_advance) and CJK with
+// g_font_px.  This function MUST agree with that, otherwise any layout that
+// positions text relative to other text -- Tx.Clip truncation, Tx.Right /
+// Tx.KV right-align, Tx.Wrap line breaking -- places glyphs on an 8px
+// mono grid while Gfx.Text actually draws them proportionally.  The result
+// was visible misalignment: narrow letters (l/i) splayed with extra space,
+// wide letters (m/w) crammed into an 8px cell and overlapping the next.
+// Align both sources on vec_advance(c, g_font_px) (same as text_width).
 int mh_measure(const char* s){
     int w = 0;
     if (!s) return 0;
     while (*s){
         unsigned char c = (unsigned char)*s;
-        if (c < 0x80)                                      { w += 8;  s += 1; }
+        if (c < 0x80)                                      { w += vec_ready() ? vec_advance(c, g_font_px) : (g_font_px * 3 / 5); s += 1; }
         else if ((c & 0xF0)==0xE0 && (s[1]&0xC0)==0x80 &&
-                                      (s[2]&0xC0)==0x80)   { w += 16; s += 3; }
+                                      (s[2]&0xC0)==0x80)   { w += g_font_px; s += 3; }
         else if ((c & 0xE0)==0xC0 && (s[1]&0xC0)==0x80)    {          s += 2; }
         else                                               {          s += 1; }
     }
@@ -9991,8 +10263,23 @@ static void mforms_boot(void) {
     h.progress     = mh_progress;
     h.glass        = mh_glass;
     h.glow         = mh_glow;
+    h.cache_capture = mh_cache_capture;
+    h.cache_restore = mh_cache_restore;
+    h.blend_rect   = mh_blend_rect;
+    h.blend_round  = mh_blend_round;
+    h.put_pixel    = mh_put_pixel;
+    h.get_pixel    = mh_get_pixel;
+    h.text_bold    = mh_text_bold;
+    h.text_shadow  = mh_text_shadow;
     h.text_px      = mh_text_px;
+    h.text_w       = mh_text_w;
+#if defined(__x86_64__)
+    h.text_ttf     = mh_text_ttf;
+#else
+    h.text_ttf     = 0;
+#endif
     h.measure_px   = mh_measure_px;
+    h.ring_aa      = mh_ring_aa;
     h.has_image    = mh_has_image;
     h.image        = mh_image;
     h.image_clip   = mh_image_clip;
@@ -10205,13 +10492,35 @@ int gui_init(void) {
             diag_step(0x32500000u | ((uint32_t)vg & 0xFFFFFFu), "vec-got");
         }
     }
+#if defined(__x86_64__)
+    // Hardened TTF extension (ttf_render.c): validates the sfnt directory,
+    // rasterises through a clamped bounding box and caches glyphs in a fixed
+    // LRU pool.  Completely independent of the legacy vec_* path above.
+    if (g_font_mode != 0 && g_cb.read_file) {
+        int tr = ttf_render_init(g_cb.read_file);
+        if (tr == 0) {
+            int st = ttf_render_self_test();
+            serial_puts("[TTF] init OK: sfnt validated, cache=");
+            serial_putdec(ttf_render_stats(4));
+            serial_puts("/");
+            serial_putdec(192);
+            serial_puts(" glyphs, selftest=");
+            serial_putdec(st);
+            serial_puts(st == 0 ? " PASS\n" : " FAIL\n");
+        } else {
+            serial_puts("[TTF] init FAILED rc=");
+            serial_putdec(tr);
+            serial_puts(" (TextTtf falls back to no-op)\n");
+        }
+    }
+#endif
     // BUG-3: apply the requested device-pixel ratio to the rasteriser so
     // glyphs are supersampled (2x by default: a 16 px glyph then comes from a
     // 32 px raster box-filtered down, which is what removes the "pre-rendered
     // font is blurry" look).  Default 2 when the shell never pushed a value.
     vec_set_dpr(g_dpr > 1 ? g_dpr : 2);
     gui_set_text_aa(1);   // keep 8-bit AA even while the retro mode is on
-    g_font_round = 1;   // enable rounded vector font (vector path + baked AA Latin)
+    g_font_round = 0;   // 1px dilation fattens every glyph; plain AA is thinner
     return 0;
 }
 
@@ -10700,10 +11009,26 @@ static inline void gui_show_splash_animated(int frames, int ms_per_frame) { (voi
 static inline void gui_show_logo(void) {}
 #endif // __x86_64__ (boot splash)
 
+// Off-screen rendering selftest.  Defined in gui_selftest.cpp, which is
+// textually included by gui.cpp AFTER this file so that it shares this
+// translation unit (and can therefore touch the internal-linkage Graphics).
+// 32-bit builds get a no-op: the 32-bit kernel must stay below the EBDA at
+// 0x9FC00 and has no room for a test harness.
+#if defined(__x86_64__)
+extern "C" void gui_run_selftest(void);
+#else
+static inline void gui_run_selftest(void) {}
+#endif
+
 void gui_enter(void) {
 #ifdef FB_DIAG
     gui_fb_diag();          // draw raw test pattern and halt for inspection
 #endif
+    // Deep off-screen test of the base rendering pipeline.  Runs exactly once
+    // (guarded inside gui_run_selftest), BEFORE force_clear_lfb()/splash/
+    // render_all(), so it cannot race with the first desktop paint.  It draws
+    // into a private 200x200 canvas and restores gfx.backbuffer afterwards.
+    gui_run_selftest();
     *(volatile uint8_t*)0x5101 = 8;   // milestone: gui_enter reached
     diag_step(333, "gui_enter starting");
     // ---- [TIM] start the boot-phase clock ----
@@ -10887,6 +11212,17 @@ void gui_handle_ctrl(int code) {
 //   -15 PageUp  -16 PageDown
 int gui_special_key_to_managed(int code) {
     if (!g_wm.gui_mode) return 0;
+    // Demo-only has NO windows, so the full-screen managed UI owns the
+    // entire keyboard.  Without this branch the arrows / Home / End /
+    // PageUp / PageDown were swallowed by desktop navigation and a text
+    // field could never move its caret.  Negative codes match TBox::Key
+    // and Input.Key (UiApi.cs).
+    if (mforms_demo_only()) {
+        mforms_desktop_key(code);
+        gui_invalidate_managed();
+        g_wm.render_all();
+        return 1;
+    }
     int id = g_wm.focused_managed_window();
     if (id < 0) return 0;                 // no managed window: desktop keeps it
     mforms_key(id, code);
@@ -10903,6 +11239,16 @@ void gui_toggle_start_menu(void) {
     g_wm.toggle_start_menu();
 }
 void gui_desktop_nav(int code) {
+    // Tab (code 5) is the ONLY navigation key still routed here in
+    // Demo-only (all arrows are handled by gui_special_key_to_managed).
+    // Hand it to the managed UI as a literal '\t' so Input.Next() can
+    // cycle the fields; desktop_nav() would just cycle zero windows.
+    if (mforms_demo_only() && code == 5) {
+        mforms_desktop_key(9);
+        gui_invalidate_managed();
+        g_wm.render_all();
+        return;
+    }
     const char* n = (code == 1) ? "up" : (code == 2) ? "down"
                   : (code == 3) ? "left" : (code == 4) ? "right" : "tab";
     serial_puts("[GUI] key: nav "); serial_puts(n); serial_puts("\n");

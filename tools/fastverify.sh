@@ -30,12 +30,12 @@ TIMEOUT="${2:-45}"
 LOG="${LOG:-/mnt/e/NexOS/_fastverify.log}"
 
 if [ "${SKIP_MAKE:-0}" != "1" ]; then
-  # C# edits do NOT invalidate sfs_files/shell.mex on their own: the Makefile
+  # C# edits do NOT invalidate sfs_files/Demo.mex on their own: the Makefile
   # rule keys off source mtimes, and a hand-run `dotnet build` does not touch
   # them.  Removing the mex forces a real repack so the image can never be
-  # tested against a stale managed shell.  (This exact trap cost a full
+  # tested against a stale managed UI.  (This exact trap cost a full
   # debugging round once -- do not remove this line.)
-  rm -f sfs_files/shell.mex
+  rm -f sfs_files/Demo.mex
   if ! make -j4 build/os_v2.img > /tmp/fastverify_build.log 2>&1; then
     echo '--- BUILD FAILED ---' >&2
     grep -E 'error|Error' /tmp/fastverify_build.log | head -20 >&2

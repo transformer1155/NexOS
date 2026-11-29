@@ -54,17 +54,18 @@ static int cpu_is_amd(uint32_t* max_std_leaf){
 }
 
 // ---------------------------------------------------------------------
-int svm_probe(svm_caps* out)
+static void svm_caps_zero(svm_caps* out)
 {
-    if (!out) return SVM_ERR_FEATURE_UNKNOWN;
+    char* p = (char*)out;
+    for (unsigned i = 0; i < sizeof(*out); i++) p[i] = 0;
+}
 
-    // Zero the whole struct first so a caller that logs it on failure does
-    // not print uninitialised stack garbage.
-    {
-        char* p = (char*)out;
-        for (unsigned i = 0; i < sizeof(*out); i++) p[i] = 0;
-    }
-
+/* CPUID-only prefix of svm_probe().  Contains NO privileged instruction, so
+ * it is safe to call from an ordinary user-space test harness.  This matters
+ * now that WSL exposes a real SVM bit: the full probe's RDMSR would #GP in
+ * CPL3 even though the detection code itself is correct for kernel use. */
+static int svm_probe_cpuid_only(svm_caps* out)
+{
     // ---- 1. vendor ----
     uint32_t max_std = 0;
     if (!cpu_is_amd(&max_std)) return SVM_ERR_NOT_AMD;
@@ -91,6 +92,24 @@ int svm_probe(svm_caps* out)
     out->has_npt          = (d & SVM_CPUID_SVM_EDX_NPT) ? 1 : 0;
     out->has_lbr_virt     = (d & SVM_CPUID_SVM_EDX_LBR) ? 1 : 0;
     out->has_nrips        = (d & SVM_CPUID_SVM_EDX_NRIPS) ? 1 : 0;
+    return SVM_OK;
+}
+
+int svm_probe_cpuid(svm_caps* out)
+{
+    if (!out) return SVM_ERR_FEATURE_UNKNOWN;
+    svm_caps_zero(out);
+    return svm_probe_cpuid_only(out);
+}
+
+int svm_probe(svm_caps* out)
+{
+    int rc;
+    if (!out) return SVM_ERR_FEATURE_UNKNOWN;
+    svm_caps_zero(out);
+
+    rc = svm_probe_cpuid_only(out);
+    if (rc != SVM_OK) return rc;
 
     // ---- 5. MSR_VM_CR: is SVM disabled or locked? ----
     uint64_t vm_cr = cpu_read_msr(MSR_VM_CR);
@@ -105,12 +124,11 @@ int svm_probe(svm_caps* out)
 
     // ---- 7. EFER: is SVME currently set / settable? ----
     //  Read only when the long-mode feature bit is advertised, so this
-    //  cannot #GP on a CPU without EFER.  (EFER exists iff the CPU
-    //  supports AMD64; CPUID 8000_0001:EDX bit 29 reports that.)
-    if (d & (1u << 29)) {                 // EDX is reused from the SVM leaf
-        // Re-read the feature leaf: `d` above came from 0x8000000A, not
-        // 0x80000001.  Read both explicitly to avoid relying on which
-        // leaf happened to be in EDX last.
+    //  cannot #GP on a CPU without EFER.  EFER exists iff the CPU supports
+    //  AMD64; CPUID 8000_0001:EDX bit 29 reports that.  Always re-read the
+    //  feature leaf here: the SVM leaf's EDX has a completely different
+    //  meaning and must not be reused for this check.
+    {
         uint32_t fa, fb, fc, fd2;
         cpu_read_cpuid(SVM_CPUID_FEAT_LEAF, 0, &fa, &fb, &fc, &fd2);
         if (fd2 & (1u << 29)) {
@@ -128,6 +146,13 @@ int svm_is_supported(void)
 {
     svm_caps caps;
     return svm_probe(&caps) == SVM_OK ? 1 : 0;
+}
+
+/* CPUID-only capability answer for unprivileged test harnesses. */
+int svm_is_supported_cpuid(void)
+{
+    svm_caps caps;
+    return svm_probe_cpuid(&caps) == SVM_OK ? 1 : 0;
 }
 
 const char* svm_probe_str(int result)

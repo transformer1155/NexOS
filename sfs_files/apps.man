@@ -1,38 +1,39 @@
 # =====================================================================
-#  NexOS standalone application manifest -- SINGLE SOURCE OF TRUTH
+#  NexOS application manifest -- SINGLE SOURCE OF TRUTH
 # ---------------------------------------------------------------------
-#  The 64-bit kernel parses this file from the SFS volume at boot.  There
-#  is NO compiled-in application list any more: the desktop, Start menu,
-#  taskbar and the native launcher all ask the kernel for this table.
+#  The 64-bit kernel parses this file from the SFS volume at boot; the
+#  desktop / Start menu / taskbar / native launcher all read this table
+#  through the APMS icalls.
+#
+#  Seven managed applications ship now:
+#    * Demo.mex      -- the desktop shell (slot 0, kind 11, stable)
+#    * Controls.mex  -- control library        (slot 1)
+#    * Motion.mex    -- motion / effects lab   (slot 2)
+#    * Monitor.mex   -- system monitor         (slot 3)
+#    * Editor.mex    -- text editor            (slot 4)
+#    * Settings.mex  -- appearance settings    (slot 5)
+#    * About.mex     -- about / diagnostics    (slot 6)
+#  Each app is a SEPARATE .mex resident in its own CLR slot; the desktop
+#  (slot 0) hosts every window and forwards paint / click / key to them
+#  through Host.AppCall.  They are dispatched by the shell, not by this
+#  file -- apps.man is the registry the kernel and shell read for names,
+#  icons and descriptions.
 #
 #  Format (one app per line, '|' separated, no escaping):
 #      kind | display name | mex file | icon colour (RGB hex) | letter | description
 #
 #  Rules:
 #    * "kind" is the stable numeric id used by .lnk shortcuts and AppType
-#      mapping.  Never renumber an existing kind.
+#      mapping.  Never renumber an existing kind (11 = Demo).
 #    * "mex file" must exist in sfs_files/ and be <= 19 characters.
 #    * Lines starting with '#' or blank lines are ignored.
 #    * UTF-8 is allowed in names/descriptions; keep them short.
 # =====================================================================
-0|Settings|ControlPanel.mex|0F6CBD|S|System settings and personalisation
-1|This PC|FileExplorer.mex|FFC83D|P|Browse files on all volumes
-2|Task Mgr|TaskManager.mex|2B7A3D|T|Process and window manager
-3|Terminal|Terminal.mex|2F3A45|>|GUI terminal with IME
-4|Calculator|Calculator.mex|00A3A3|=|Basic calculator
-5|About|About.mex|6060C0|i|NexOS version and system information
-6|Optimizer|MemOptimizer.mex|8A4FBF|O|Memory optimiser
-7|Notepad|Notepad.mex|4A6FA5|N|Text editor (reference standalone app)
-8|Browser|Browser.mex|2D7FF9|B|Browser / WinPE executable host
-9|AI Setup|AiSetup.mex|2E9E6B|A|One-tap AI setup wizard
-10|AI Agent|AiAgent.mex|7B61FF|A|Planner / Actor / Critic agent runner
-11|Demo|Demo.mex|D07A3C|D|Button demo window
-12|Net Tools|NetTools.mex|1F7A8C|N|Network diagnostics console
-13|AI 命令台|AiLauncher.mex|00A3A3|>|Natural-language command console
-14|NetDefense|NetDefense.mex|B03A3A|D|Network attack / defence simulation
-15|WebView|WebView.mex|3C6DB5|W|Linux guest VNC framebuffer viewer
-16|Video Player|VideoPlayer.mex|C0407A|V|Video file preview
-17|Audio Player|AudioPlayer.mex|9B4FBF|M|Audio file preview
-18|AI 对话|AiChat.mex|9B6BFF|C|Local GGUF model chat
-19|Bug 上报|BugReport.mex|E0603A|B|APMS bug report with screenshot
-20|AI 工作台|AiWorkbench.mex|5B3FD6|W|Local AI agent workspace (sessions, tools, docs)
+11|Demo|Demo.mex|D07A3C|D|Full-screen UI control + API gallery (desktop shell)
+20|Controls|Controls.mex|0067C0|C|控件库 / Controls
+21|Motion|Motion.mex|22C7B0|M|动效实验室 / Motion
+22|Monitor|Monitor.mex|3FA0FF|S|系统监视器 / Monitor
+23|Editor|Editor.mex|F0A030|E|文本编辑器 / Editor
+24|Settings|Settings.mex|9B6CF0|T|外观设置 / Settings
+25|About|About.mex|2E9E6B|A|关于 / About
+26|Explorer|Explorer.mex|2EA043|F|文件资源管理器 / Explorer

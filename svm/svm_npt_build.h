@@ -66,6 +66,46 @@ typedef struct {
 // Writes only to the three pages named in `lay`; never touches CPU state.
 int npt_build(const npt_layout* lay);
 
+// ---------------------------------------------------------------------
+//  PCI passthrough: map a physical-MMIO window into GUEST physical space
+//  with UC (uncacheable) attributes (Route B, stage 1).
+//
+//  A PCI BAR is a HOST PHYSICAL address (HPA), e.g. an AHCI controller's
+//  ABAR at 0xFC000000.  The guest must see that device at a GUEST PHYSICAL
+//  address (GPA) it can reach.  This helper installs a 4 KiB-granular
+//  mapping GPA -> HPA in the SAME nPML4/nPDPT/nPDE tree built by npt_build(),
+//  adding an nPTE table at `pte_pa` for the affected 2 MiB PDE.
+//
+//  MMIO MUST be uncacheable: cached MMIO reads/writes to a real device
+//  produce stale data and can corrupt device state.  We set PCD=1, PWT=1
+//  and PAT=1 (the "UC" PAT entry) on every leaf.  We also clear the NX bit.
+//
+//  SAFETY / BOUNDS:
+//    * Only 4 KiB leaves are used here (no 2 MiB large page): a BAR can
+//      start at any 4 KiB boundary and we must not over-map neighbours.
+//    * `len` is clamped to what ONE nPDE (2 MiB) can cover via one nPTE
+//      page; anything larger is rejected rather than silently wrapped.
+//    * Every HPA/GPA is bounds-checked before a single byte is written.
+//    * Table pointers keep low 12 bits zero (flags live there).
+// ---------------------------------------------------------------------
+typedef struct {
+    uint64_t pte_pa;      // 4 KiB-aligned free page for the nPTE table
+    uint64_t gpa_base;    // guest physical address where the BAR appears
+    uint64_t hpa_base;    // host physical address of the PCI BAR (MMIO)
+    uint64_t len;         // bytes to map; multiple of 4 KiB, <= 2 MiB
+} mmio_map_desc;
+
+int npt_map_mmio_uc(const npt_layout* lay, const mmio_map_desc* m);
+
+// Result code for a rejected MMIO map (kept distinct from nptbuild_result).
+#define NPTMAP_OK             0
+#define NPTMAP_ERR_NULL      (-1)
+#define NPTMAP_ERR_ALIGN     (-2)
+#define NPTMAP_ERR_RANGE     (-3)
+#define NPTMAP_ERR_NOBASE    (-4)   // npt_build() has not populated the tree
+
+const char* nptmap_str(int rc);
+
 const char* nptbuild_str(int rc);
 
 #endif // NEXOS_SVM_NPT_BUILD_H

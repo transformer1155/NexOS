@@ -1,0 +1,3016 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NexOS 桌面交互 2.0 · 交互原型</title>
+<style>
+/* ============================================================
+   NexOS 桌面交互 2.0 交互原型
+   纯 HTML + 原生 CSS + vanilla JS · 无框架 · 单文件
+   对应策划书: docs/桌面交互2.0-策划书.md (G1-G10)
+   ============================================================ */
+:root{
+  --bg:#0b0f14;
+  --panel:rgba(21,27,35,.94);
+  --panel-glass:rgba(26,33,42,.72);
+  --panel-solid:#161c24;
+  --border:rgba(148,170,200,.14);
+  --border-strong:rgba(148,170,200,.30);
+  --text:#c9d4e3;
+  --text-dim:#7d8ba0;
+  --text-faint:#55606f;
+  --accent:#4f9cf9;
+  --accent-dim:rgba(79,156,249,.16);
+  --ok:#57c99b;
+  --warn:#e0b45c;
+  --danger:#e07070;
+  --mono:'Cascadia Code',Consolas,'JetBrains Mono',monospace;
+  --ui:'Segoe UI',system-ui,'Microsoft YaHei',sans-serif;
+  --radius:4px;
+  --tbh:48px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:100%;height:100%;overflow:hidden}
+body{
+  background:var(--bg);color:var(--text);
+  font:13px/1.5 var(--ui);
+  user-select:none;-webkit-user-select:none;
+  cursor:default;
+}
+input,textarea{user-select:text;-webkit-user-select:text}
+input{
+  background:#10161d;border:1px solid var(--border-strong);
+  border-radius:var(--radius);color:var(--text);
+  font:13px var(--ui);padding:6px 10px;outline:none;
+}
+input:focus{border-color:var(--accent)}
+::selection{background:var(--accent-dim)}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-thumb{background:rgba(148,170,200,.22);border-radius:4px}
+::-webkit-scrollbar-track{background:transparent}
+
+/* ---------- 浮层通用 ---------- */
+.popup{position:fixed;z-index:500;display:none}
+.popup.open{display:block;animation:pop-in .15s cubic-bezier(.2,.8,.3,1)}
+@keyframes pop-in{from{opacity:0;transform:translateY(4px) scale(.985)}to{opacity:1;transform:none}}
+body.no-anim *{transition:none!important;animation:none!important}
+
+/* ---------- 壁纸 ---------- */
+#wallpaper{position:fixed;inset:0;z-index:0;overflow:hidden;
+  background:linear-gradient(160deg,#0b0f14 0%,#0e1420 55%,#0b1018 100%)}
+.wp-grid{position:absolute;inset:0;
+  background-image:
+    linear-gradient(rgba(148,170,200,.035) 1px,transparent 1px),
+    linear-gradient(90deg,rgba(148,170,200,.035) 1px,transparent 1px);
+  background-size:40px 40px}
+.wp-glow{position:absolute;border-radius:50%;filter:blur(90px);opacity:.14}
+.wp-glow.g1{width:520px;height:520px;left:8%;top:12%;background:#2a6fb8}
+.wp-glow.g2{width:420px;height:420px;right:6%;bottom:10%;background:#5b4fb8}
+.wp-mark{position:absolute;left:24px;bottom:60px;color:var(--text-faint);
+  font:11px var(--mono);letter-spacing:.08em}
+
+/* ---------- 顶部提示条 ---------- */
+#hintbar{position:fixed;top:0;left:0;right:0;z-index:900;
+  display:flex;align-items:center;gap:10px;
+  padding:7px 16px;font:12px var(--ui);color:var(--text-dim);
+  background:rgba(16,22,29,.92);border-bottom:1px solid var(--border);
+  transition:opacity .5s}
+#hintbar b{color:var(--text);font-weight:600}
+#hintbar kbd{font:11px var(--mono);color:var(--accent);
+  border:1px solid var(--border-strong);border-radius:3px;padding:0 5px;background:#10161d}
+#hintbar .hb-close{margin-left:auto;cursor:pointer;color:var(--text-dim);padding:0 6px}
+#hintbar .hb-close:hover{color:var(--text)}
+#hintbar.hide{opacity:0;pointer-events:none}
+
+/* ---------- 工作区指示 ---------- */
+#ws-ind{position:fixed;top:40px;left:50%;transform:translateX(-50%);z-index:120;
+  font:11px var(--mono);color:var(--text-dim);letter-spacing:.1em;
+  padding:3px 12px;border:1px solid var(--border);border-radius:10px;
+  background:rgba(16,22,29,.6);opacity:0;transition:opacity .25s}
+#ws-ind.show{opacity:1}
+
+/* ---------- 桌面图标 ---------- */
+#icons{position:fixed;inset:0 0 var(--tbh) 0;z-index:10}
+.icn{position:absolute;width:96px;height:104px;display:flex;flex-direction:column;
+  align-items:center;justify-content:flex-start;padding-top:8px;gap:5px;
+  border:1px solid transparent;border-radius:var(--radius);cursor:default}
+.icn.sel{background:var(--accent-dim);border-color:rgba(79,156,249,.4)}
+.icn:hover:not(.sel){background:rgba(148,170,200,.08)}
+.icn-blk{width:48px;height:48px;border-radius:var(--radius);
+  display:flex;align-items:center;justify-content:center;
+  font:600 20px var(--ui);color:#0b0f14;
+  border:1px solid rgba(255,255,255,.18);
+  box-shadow:0 2px 8px rgba(0,0,0,.4)}
+.icn-blk.small{width:22px;height:22px;font-size:11px;border-radius:3px}
+.icn-label{max-width:88px;text-align:center;font-size:12px;color:var(--text);
+  text-shadow:0 1px 3px rgba(0,0,0,.8);line-height:1.3;word-break:break-all}
+.icn-label input{width:86px;font-size:12px;padding:1px 4px;text-align:center}
+.icn.dragging{opacity:.75}
+
+/* ---------- 橡皮筋框选 ---------- */
+#rubber{position:fixed;z-index:110;display:none;
+  border:1px dashed rgba(79,156,249,.8);background:rgba(79,156,249,.10)}
+
+/* ---------- 窗口 ---------- */
+#winlayer{position:fixed;inset:0 0 var(--tbh) 0;z-index:100;pointer-events:none}
+.win{position:absolute;pointer-events:auto;
+  background:var(--panel-glass);backdrop-filter:blur(18px) saturate(1.2);
+  -webkit-backdrop-filter:blur(18px) saturate(1.2);
+  border:1px solid var(--border-strong);border-radius:var(--radius);
+  box-shadow:0 8px 32px rgba(0,0,0,.5),0 1px 0 rgba(255,255,255,.05) inset;
+  display:flex;flex-direction:column;overflow:hidden;
+  animation:win-in .15s cubic-bezier(.2,.8,.3,1)}
+@keyframes win-in{from{opacity:0;transform:scale(.97)}to{opacity:1;transform:none}}
+.win.snapping{transition:left .2s cubic-bezier(.2,.8,.3,1),top .2s cubic-bezier(.2,.8,.3,1),
+  width .2s cubic-bezier(.2,.8,.3,1),height .2s cubic-bezier(.2,.8,.3,1)}
+.win.inactive{opacity:.82}
+.win.inactive .win-title{color:var(--text-dim)}
+.win.min{display:none}
+.win-title{height:32px;flex:none;display:flex;align-items:center;gap:8px;
+  padding:0 0 0 10px;border-bottom:1px solid var(--border);
+  background:rgba(255,255,255,.03);cursor:default}
+.win-tt{flex:1;font-size:12px;color:var(--text);white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.win-btns{display:flex;height:100%}
+.wbtn{width:40px;height:100%;display:flex;align-items:center;justify-content:center;
+  color:var(--text-dim);font-size:11px;cursor:default}
+.wbtn:hover{background:rgba(148,170,200,.12);color:var(--text)}
+.wbtn.close:hover{background:rgba(224,112,112,.25);color:#f0a0a0}
+.win-body{flex:1;overflow:hidden;position:relative;background:rgba(10,14,19,.55)}
+.rz{position:absolute;z-index:5}
+.rz.n{top:-3px;left:8px;right:8px;height:6px;cursor:n-resize}
+.rz.s{bottom:-3px;left:8px;right:8px;height:6px;cursor:s-resize}
+.rz.e{right:-3px;top:8px;bottom:8px;width:6px;cursor:e-resize}
+.rz.w{left:-3px;top:8px;bottom:8px;width:6px;cursor:w-resize}
+.rz.ne{top:-4px;right:-4px;width:10px;height:10px;cursor:ne-resize}
+.rz.nw{top:-4px;left:-4px;width:10px;height:10px;cursor:nw-resize}
+.rz.se{bottom:-4px;right:-4px;width:10px;height:10px;cursor:se-resize}
+.rz.sw{bottom:-4px;left:-4px;width:10px;height:10px;cursor:sw-resize}
+
+/* ---------- 应用内部通用 ---------- */
+.app-pad{padding:14px;height:100%;overflow:auto;display:flex;flex-direction:column;gap:10px}
+.app-row{display:flex;align-items:center;gap:10px;min-height:30px}
+.app-sec{font:11px var(--mono);color:var(--text-faint);letter-spacing:.1em;
+  border-bottom:1px solid var(--border);padding-bottom:4px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  padding:5px 14px;border:1px solid var(--border-strong);border-radius:var(--radius);
+  background:rgba(148,170,200,.08);color:var(--text);font:12px var(--ui);cursor:default}
+.btn:hover{background:rgba(148,170,200,.16)}
+.btn.primary{background:var(--accent-dim);border-color:var(--accent);color:#a8ccf5}
+.btn.primary:hover{background:rgba(79,156,249,.26)}
+.btn.danger{border-color:rgba(224,112,112,.5);color:#e8a0a0}
+.btn.danger:hover{background:rgba(224,112,112,.15)}
+.tgl{position:relative;flex:none;width:36px;height:18px;background:#2a3644;
+  border:1px solid var(--border-strong);border-radius:9px;cursor:default;transition:background .15s,border-color .15s}
+.tgl::after{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;
+  background:#8fa2b8;border-radius:50%;transition:left .15s,background .15s}
+.tgl.on{background:var(--accent-dim);border-color:var(--accent)}
+.tgl.on::after{left:20px;background:var(--accent)}
+input[type=range]{-webkit-appearance:none;appearance:none;height:4px;background:#2a3644;
+  border:none;border-radius:2px;padding:0}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;
+  width:12px;height:12px;border-radius:50%;background:var(--accent);cursor:default}
+.mono{font-family:var(--mono)}
+
+/* 记事本 */
+.np-area{flex:1;background:#10161d;border:1px solid var(--border);
+  border-radius:var(--radius);padding:10px;color:var(--text);
+  font:13px/1.7 var(--mono);resize:none;outline:none;width:100%;height:100%}
+/* 终端 */
+.term{height:100%;background:#0a0e12;font:12px/1.6 var(--mono);color:#9ec98f;
+  padding:10px;overflow:auto;cursor:text}
+.term .t-out{white-space:pre-wrap}
+.term .t-cmd{color:#e0e6ee}
+.term .t-dim{color:#5a6b58}
+.term-input{display:flex;gap:6px;margin-top:2px}
+.term-input input{flex:1;background:transparent;border:none;color:#e0e6ee;
+  font:12px var(--mono);padding:0}
+/* 资源管理器 */
+.exp-row{display:flex;align-items:center;gap:10px;padding:5px 10px;
+  border-radius:var(--radius);font-size:12px}
+.exp-row:hover{background:rgba(148,170,200,.08)}
+.exp-name{flex:1}
+.exp-size{color:var(--text-faint);font:11px var(--mono)}
+.exp-path{font:11px var(--mono);color:var(--text-faint);padding:0 10px}
+/* 计算器 */
+.calc-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;padding:10px}
+.calc-btn{height:38px;border:1px solid var(--border);border-radius:var(--radius);
+  background:rgba(148,170,200,.07);display:flex;align-items:center;justify-content:center;
+  font:14px var(--mono);color:var(--text)}
+.calc-btn:hover{background:rgba(148,170,200,.16)}
+.calc-btn.op{color:var(--accent)}
+.calc-btn.eq{background:var(--accent-dim);border-color:var(--accent);color:#a8ccf5}
+.calc-disp{margin:10px 10px 0;padding:10px 12px;background:#10161d;
+  border:1px solid var(--border);border-radius:var(--radius);
+  font:20px var(--mono);text-align:right;color:var(--text);min-height:44px}
+/* 任务管理器 */
+.tm-row{display:flex;align-items:center;gap:10px;padding:6px 10px;
+  border-bottom:1px solid var(--border);font-size:12px}
+.tm-name{flex:1;display:flex;align-items:center;gap:8px}
+.tm-state{font:11px var(--mono);color:var(--text-faint)}
+
+/* ---------- Snap 预览 ---------- */
+#snap-preview{position:fixed;z-index:90;display:none;pointer-events:none;
+  border:1px solid rgba(79,156,249,.7);background:rgba(79,156,249,.14);
+  border-radius:var(--radius);backdrop-filter:blur(2px);
+  transition:all .12s ease-out}
+#snap-preview .sp-label{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+  font:11px var(--mono);color:#a8ccf5;letter-spacing:.15em;
+  padding:2px 10px;border:1px solid rgba(79,156,249,.4);border-radius:3px;
+  background:rgba(10,16,24,.7)}
+
+/* ---------- Toast ---------- */
+#toasts{position:fixed;right:12px;bottom:calc(var(--tbh) + 12px);z-index:700;
+  display:flex;flex-direction:column;gap:8px;width:300px}
+.toast{background:var(--panel);border:1px solid var(--border-strong);
+  border-radius:var(--radius);padding:10px 12px;position:relative;overflow:hidden;
+  box-shadow:0 6px 24px rgba(0,0,0,.45);
+  animation:toast-in .15s cubic-bezier(.2,.8,.3,1)}
+@keyframes toast-in{from{opacity:0;transform:translateX(24px)}to{opacity:1;transform:none}}
+.toast.out{transition:all .15s;opacity:0;transform:translateX(24px)}
+.toast-head{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600}
+.toast-app{font:10px var(--mono);color:var(--accent)}
+.toast-body{font-size:12px;color:var(--text-dim);margin-top:4px}
+.toast-bar{position:absolute;left:0;bottom:0;height:2px;background:var(--accent);
+  width:100%;transform-origin:left;animation:toast-bar 4s linear forwards}
+@keyframes toast-bar{from{transform:scaleX(1)}to{transform:scaleX(0)}}
+
+/* ---------- Alt+Q 切换器 ---------- */
+#alttab{left:50%;top:38%;transform:translate(-50%,-50%);z-index:800}
+.at-box{background:var(--panel-glass);backdrop-filter:blur(20px);
+  border:1px solid var(--border-strong);border-radius:var(--radius);
+  padding:12px;box-shadow:0 12px 48px rgba(0,0,0,.6);min-width:420px}
+.at-title{font:11px var(--mono);color:var(--text-faint);letter-spacing:.1em;
+  margin-bottom:10px;text-align:center}
+#at-list{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;max-width:560px}
+.at-item{width:110px;padding:10px 8px;border:1px solid var(--border);
+  border-radius:var(--radius);display:flex;flex-direction:column;align-items:center;gap:6px}
+.at-item.on{border-color:var(--accent);background:var(--accent-dim)}
+.at-name{font-size:11px;color:var(--text);text-align:center;
+  max-width:100px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* ---------- 命令面板 Ctrl+K ---------- */
+#palette{left:50%;top:18%;transform:translateX(-50%);z-index:800;width:520px}
+.pal-box{background:var(--panel-glass);backdrop-filter:blur(20px);
+  border:1px solid var(--border-strong);border-radius:var(--radius);
+  box-shadow:0 16px 56px rgba(0,0,0,.6);overflow:hidden}
+.pal-row{display:flex;align-items:center;gap:8px;padding:10px 14px;
+  border-bottom:1px solid var(--border)}
+.pal-prompt{font:14px var(--mono);color:var(--accent)}
+#pal-input{flex:1;background:transparent;border:none;font-size:14px;padding:2px 0}
+#pal-list{max-height:320px;overflow:auto;padding:6px}
+.pal-sec{font:10px var(--mono);color:var(--text-faint);letter-spacing:.12em;
+  padding:6px 10px 3px}
+.pal-item{display:flex;align-items:center;gap:10px;padding:7px 10px;
+  border-radius:var(--radius);font-size:13px}
+.pal-item .pi-hint{margin-left:auto;font:10px var(--mono);color:var(--text-faint)}
+.pal-item.on{background:var(--accent-dim)}
+.pal-item.on .pi-hint{color:#a8ccf5}
+.pal-foot{display:flex;gap:14px;padding:7px 14px;border-top:1px solid var(--border);
+  font:10px var(--mono);color:var(--text-faint)}
+.pal-empty{padding:16px;text-align:center;color:var(--text-faint);font-size:12px}
+
+/* ---------- 开始菜单 ---------- */
+#startmenu{left:50%;bottom:calc(var(--tbh) + 8px);transform:translateX(-50%);z-index:800}
+.sm-box{width:560px;background:var(--panel-glass);backdrop-filter:blur(24px);
+  border:1px solid var(--border-strong);border-radius:6px;padding:16px;
+  box-shadow:0 16px 56px rgba(0,0,0,.6);position:relative}
+.sm-search input{width:100%;margin-bottom:12px}
+.sm-sec{font:10px var(--mono);color:var(--text-faint);letter-spacing:.12em;margin:8px 2px 6px}
+.sm-grid{display:grid;grid-template-columns:repeat(6,1fr);gap:4px}
+.sm-app{display:flex;flex-direction:column;align-items:center;gap:5px;
+  padding:8px 4px;border-radius:var(--radius);border:1px solid transparent}
+.sm-app:hover{background:rgba(148,170,200,.09)}
+.sm-name{font-size:11px;color:var(--text);text-align:center;line-height:1.2;
+  max-width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sm-foot{display:flex;align-items:center;justify-content:space-between;
+  margin-top:14px;padding-top:10px;border-top:1px solid var(--border)}
+.sm-user{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text-dim)}
+.sm-ava{width:26px;height:26px;border-radius:50%;background:#2a3644;
+  border:1px solid var(--border-strong);display:flex;align-items:center;
+  justify-content:center;font:11px var(--mono);color:var(--text-dim)}
+.sm-power{width:30px;height:30px;display:flex;align-items:center;justify-content:center;
+  border-radius:var(--radius);color:var(--text-dim);font-size:14px}
+.sm-power:hover{background:rgba(148,170,200,.12);color:var(--text)}
+.sm-pm{right:8px;bottom:52px;left:auto;min-width:110px;
+  background:var(--panel);border:1px solid var(--border-strong);border-radius:var(--radius);
+  padding:4px;box-shadow:0 8px 28px rgba(0,0,0,.5)}
+.sm-pm.open{display:block}
+.sm-search-ai{display:flex;align-items:center;gap:8px;padding:7px 10px;
+  border-radius:var(--radius);font-size:13px;color:#b9a3e8}
+
+/* ---------- 右键菜单 ---------- */
+#ctxmenu{z-index:850;min-width:150px;background:var(--panel);
+  border:1px solid var(--border-strong);border-radius:var(--radius);
+  padding:4px;box-shadow:0 8px 28px rgba(0,0,0,.5)}
+.ctx-item{padding:6px 14px;border-radius:3px;font-size:12px;display:flex;gap:8px;align-items:center}
+.ctx-item:hover{background:var(--accent-dim)}
+.ctx-item.dis{color:var(--text-faint);pointer-events:none}
+.ctx-sep{height:1px;background:var(--border);margin:4px 6px}
+.ctx-head{font:10px var(--mono);color:var(--text-faint);padding:5px 14px 2px;letter-spacing:.08em}
+
+/* ---------- Snap Layouts 弹层 ---------- */
+#snaplayers{z-index:820}
+.sl-box{display:flex;gap:10px;background:var(--panel-glass);backdrop-filter:blur(20px);
+  border:1px solid var(--border-strong);border-radius:var(--radius);padding:10px;
+  box-shadow:0 8px 32px rgba(0,0,0,.55)}
+.sl-lay{display:grid;gap:3px;padding:5px;border:1px solid var(--border);
+  border-radius:var(--radius);width:86px;height:56px;cursor:default}
+.sl-lay:hover{border-color:var(--accent);background:var(--accent-dim)}
+.sl-cell{background:rgba(148,170,200,.14);border-radius:2px;transition:background .1s}
+.sl-cell:hover{background:var(--accent)}
+
+/* ---------- 托盘浮层 ---------- */
+#traypop{z-index:810}
+.tp-box{min-width:220px;background:var(--panel-glass);backdrop-filter:blur(20px);
+  border:1px solid var(--border-strong);border-radius:var(--radius);padding:12px;
+  box-shadow:0 8px 28px rgba(0,0,0,.5)}
+.tp-title{font:10px var(--mono);color:var(--text-faint);letter-spacing:.12em;margin-bottom:8px}
+.tp-val{font:12px var(--mono);color:var(--text-dim);margin-top:6px;text-align:right}
+.tp-line{display:flex;justify-content:space-between;font-size:12px;
+  padding:4px 0;color:var(--text-dim)}
+.tp-line b{color:var(--text);font-weight:600}
+
+/* ---------- 通知中心 ---------- */
+#notifpanel{right:8px;bottom:calc(var(--tbh) + 8px);z-index:790}
+.np-box{width:320px;max-height:420px;display:flex;flex-direction:column;
+  background:var(--panel-glass);backdrop-filter:blur(20px);
+  border:1px solid var(--border-strong);border-radius:var(--radius);
+  box-shadow:0 12px 40px rgba(0,0,0,.55);overflow:hidden}
+.np-head{display:flex;align-items:center;gap:8px;padding:10px 12px;
+  border-bottom:1px solid var(--border);font-size:12px;font-weight:600}
+.np-actions{margin-left:auto;display:flex;align-items:center;gap:8px;font-weight:400}
+.np-actions label{display:flex;align-items:center;gap:4px;font-size:11px;color:var(--text-dim);cursor:default}
+.np-actions button{background:none;border:1px solid var(--border);border-radius:3px;
+  color:var(--text-dim);font:11px var(--ui);padding:2px 8px;cursor:default}
+.np-actions button:hover{color:var(--text);border-color:var(--border-strong)}
+#np-list{overflow:auto;padding:6px}
+.np-item{padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius);
+  margin-bottom:6px;position:relative}
+.np-item-head{display:flex;gap:8px;align-items:center;font-size:11px}
+.np-item-app{font:10px var(--mono);color:var(--accent)}
+.np-item-time{margin-left:auto;font:10px var(--mono);color:var(--text-faint)}
+.np-item-title{font-size:12px;color:var(--text);margin-top:3px}
+.np-item-body{font-size:11px;color:var(--text-dim);margin-top:2px}
+.np-item .np-x{position:absolute;right:6px;top:6px;color:var(--text-faint);font-size:10px;
+  padding:2px 5px;border-radius:3px;cursor:default}
+.np-item .np-x:hover{color:var(--text);background:rgba(148,170,200,.12)}
+.np-empty{padding:24px;text-align:center;color:var(--text-faint);font-size:12px}
+
+/* ---------- AI 侧栏 ---------- */
+#aiside{right:0;top:0;bottom:0;z-index:780}
+#aiside.open{animation:ai-in .18s cubic-bezier(.2,.8,.3,1)}
+@keyframes ai-in{from{opacity:0;transform:translateX(24px)}to{opacity:1;transform:none}}
+.ai-box{width:340px;height:100%;display:flex;flex-direction:column;
+  background:var(--panel-glass);backdrop-filter:blur(24px);
+  border-left:1px solid var(--border-strong);box-shadow:-12px 0 40px rgba(0,0,0,.5)}
+.ai-head{display:flex;align-items:center;gap:10px;padding:12px 14px;
+  border-bottom:1px solid var(--border);font-size:13px;font-weight:600}
+.ai-glyph{width:26px;height:26px;border-radius:var(--radius);background:#9d7fd9;
+  color:#14101e;font:700 12px var(--ui);display:flex;align-items:center;justify-content:center}
+.ai-close{margin-left:auto;color:var(--text-dim);padding:2px 8px;cursor:default}
+.ai-close:hover{color:var(--text)}
+#ai-log{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:10px}
+.ai-msg{max-width:85%;padding:8px 12px;border-radius:var(--radius);font-size:12px;line-height:1.6}
+.ai-msg.bot{align-self:flex-start;background:rgba(157,127,217,.12);
+  border:1px solid rgba(157,127,217,.3);color:#cdb9f0}
+.ai-msg.user{align-self:flex-end;background:var(--accent-dim);
+  border:1px solid rgba(79,156,249,.35);color:#a8ccf5}
+.ai-msg .ai-src{display:block;margin-top:4px;font:10px var(--mono);color:var(--text-faint)}
+.ai-inputrow{display:flex;gap:8px;padding:12px;border-top:1px solid var(--border)}
+.ai-inputrow input{flex:1}
+
+/* ---------- 模态层（关闭拦截 / 确认框）---------- */
+#modallayer{inset:0;z-index:995;background:rgba(5,8,12,.5)}
+.modal-box{position:absolute;left:50%;top:44%;transform:translate(-50%,-50%);
+  width:360px;background:var(--panel);border:1px solid var(--border-strong);
+  border-radius:6px;box-shadow:0 20px 64px rgba(0,0,0,.7);overflow:hidden}
+.modal-title{padding:14px 16px 0;font-size:14px;font-weight:600}
+.modal-body{padding:8px 16px 4px;font-size:12px;color:var(--text-dim)}
+.modal-btns{display:flex;justify-content:flex-end;gap:8px;padding:14px 16px}
+
+/* ---------- 任务栏 ---------- */
+#taskbar{position:fixed;left:0;right:0;bottom:0;height:var(--tbh);z-index:600;
+  display:flex;align-items:center;
+  background:var(--panel-glass);backdrop-filter:blur(24px) saturate(1.2);
+  border-top:1px solid var(--border)}
+.tb-side{flex:1;display:flex;align-items:center;padding:0 12px}
+.tb-right{justify-content:flex-end;gap:4px}
+.tb-center{display:flex;align-items:center;gap:4px}
+.tb-sep{width:1px;height:22px;background:var(--border);margin:0 6px}
+.tb-ico{position:relative;width:38px;height:38px;border-radius:var(--radius);
+  display:flex;align-items:center;justify-content:center;cursor:default;
+  transition:background .12s}
+.tb-ico:hover{background:rgba(148,170,200,.13)}
+.tb-ico .icn-blk{width:28px;height:28px;font-size:13px}
+.tb-start{color:var(--accent)}
+.tb-start-glyph{font:700 16px var(--mono);color:var(--accent);
+  border:1px solid var(--accent);border-radius:var(--radius);
+  width:28px;height:28px;display:flex;align-items:center;justify-content:center}
+.tb-dot{position:absolute;bottom:2px;left:50%;transform:translateX(-50%);
+  width:5px;height:3px;border-radius:2px;background:var(--text-dim);
+  transition:width .15s,background .15s}
+.tb-dot.act{width:14px;background:var(--accent)}
+.tb-badge{position:absolute;top:1px;right:1px;min-width:14px;height:14px;
+  border-radius:7px;background:var(--accent);color:#0b0f14;
+  font:10px/14px var(--mono);text-align:center;padding:0 3px}
+.tray-ico{min-width:30px;height:30px;padding:0 6px;border-radius:var(--radius);
+  display:flex;align-items:center;justify-content:center;
+  font:11px var(--mono);color:var(--text-dim);cursor:default}
+.tray-ico:hover{background:rgba(148,170,200,.13);color:var(--text)}
+.tray-ai{color:#b9a3e8;font-weight:700;border:1px solid rgba(157,127,217,.4)}
+.tray-clock{position:relative;min-width:64px;height:34px;padding:0 10px;
+  border-radius:var(--radius);display:flex;flex-direction:column;
+  align-items:flex-end;justify-content:center;cursor:default}
+.tray-clock:hover{background:rgba(148,170,200,.13)}
+.tc-time{font:12px var(--mono);color:var(--text);line-height:1.3}
+.tc-date{font:10px var(--mono);color:var(--text-faint);line-height:1.3}
+.tc-dot{position:absolute;top:4px;right:4px;width:6px;height:6px;border-radius:50%;
+  background:var(--accent);display:none}
+.tc-dot.on{display:block}
+.tb-ws{font:11px var(--mono);color:var(--text-faint);letter-spacing:.08em;
+  padding:3px 10px;border:1px solid var(--border);border-radius:10px}
+
+/* ---------- 帮助层 ---------- */
+#helpoverlay{inset:0;z-index:960;background:rgba(5,8,12,.72);
+  display:none;overflow:auto;padding:40px 20px}
+#helpoverlay.open{display:block;animation:pop-in .15s}
+.help-wrap{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
+.help-head{display:flex;align-items:center}
+.help-head h2{font-size:16px;font-weight:600;letter-spacing:.04em}
+.help-close{margin-left:auto;color:var(--text-dim);font-size:16px;cursor:default;padding:4px 10px}
+.help-close:hover{color:var(--text)}
+.help-card{background:var(--panel);border:1px solid var(--border-strong);
+  border-radius:var(--radius);padding:16px 20px}
+.help-card h3{font-size:13px;font-weight:600;margin-bottom:10px;color:var(--accent)}
+.help-card table{width:100%;border-collapse:collapse;font-size:12px}
+.help-card td{padding:5px 8px;border-bottom:1px solid var(--border);vertical-align:top}
+.help-card td:first-child{font:11px var(--mono);color:#a8ccf5;white-space:nowrap;width:150px}
+.help-card td:last-child{color:var(--text-dim)}
+.help-note{background:#10161d;border:1px solid var(--border);border-radius:var(--radius);
+  padding:10px 14px;font:12px/1.8 var(--mono);color:#9ec98f;white-space:pre-wrap}
+.help-glist{display:grid;grid-template-columns:1fr 1fr;gap:4px 20px;font-size:12px}
+.help-glist div{padding:4px 0;color:var(--text-dim);border-bottom:1px solid var(--border)}
+.help-glist b{color:var(--accent);font:11px var(--mono)}
+
+/* ---------- 锁屏（Win11 语义：大时钟 → 点击/任意键 → 登录卡片） ---------- */
+#lockscreen{position:fixed;inset:0;z-index:990;display:flex;align-items:center;justify-content:center;
+  background:linear-gradient(160deg,#0b0f14 0%,#0e1420 55%,#0b1018 100%);cursor:pointer;
+  transition:opacity .35s,transform .35s;overflow:hidden}
+#lockscreen.hide{opacity:0;transform:translateY(-18px);pointer-events:none}
+.lk-inner{text-align:center}
+.lk-clock{font:400 72px var(--mono);color:#e6edf6;letter-spacing:.04em;
+  text-shadow:0 2px 24px rgba(0,0,0,.6)}
+.lk-date{margin-top:6px;font-size:16px;color:var(--text-dim);letter-spacing:.06em}
+.lk-hint{margin-top:48px;font:11px var(--mono);color:var(--text-faint);letter-spacing:.14em;
+  animation:breath 2.4s ease-in-out infinite}
+@keyframes breath{0%,100%{opacity:.35}50%{opacity:.9}}
+.lk-bottom{position:absolute;bottom:26px;right:32px;display:flex;gap:14px}
+.lk-tray{font:12px var(--mono);color:var(--text-dim);padding:4px 10px;
+  border:1px solid var(--border);border-radius:var(--radius)}
+
+/* ---------- 登录页（内核 Login.cs + login_check 契约的模拟） ---------- */
+#loginpage{position:fixed;inset:0;z-index:989;display:none;align-items:center;justify-content:center;
+  background:linear-gradient(160deg,#0b0f14 0%,#101724 55%,#0b1018 100%);transition:opacity .3s}
+#loginpage.open{display:flex}
+#loginpage.open::before{content:'';position:absolute;inset:0;
+  background-image:
+    linear-gradient(rgba(148,170,200,.03) 1px,transparent 1px),
+    linear-gradient(90deg,rgba(148,170,200,.03) 1px,transparent 1px);
+  background-size:40px 40px}
+#loginpage.hide{opacity:0;pointer-events:none}
+.lg-center{position:relative}
+.lg-card{width:320px;padding:26px 28px;text-align:center;position:relative;
+  background:var(--panel-glass);backdrop-filter:blur(24px) saturate(1.2);
+  border:1px solid var(--border-strong);border-radius:6px;
+  box-shadow:0 16px 56px rgba(0,0,0,.6)}
+.lg-card.shake{animation:lg-shake .32s}
+@keyframes lg-shake{0%,100%{transform:none}20%{transform:translateX(-8px)}
+  40%{transform:translateX(7px)}60%{transform:translateX(-5px)}80%{transform:translateX(3px)}}
+.lg-tabs{display:flex;gap:8px;justify-content:center;margin-bottom:18px}
+.lg-chip{padding:4px 12px;border:1px solid var(--border);border-radius:12px;
+  font-size:11px;color:var(--text-dim);cursor:default}
+.lg-chip.on{border-color:var(--accent);background:var(--accent-dim);color:#a8ccf5}
+.lg-ava{width:64px;height:64px;margin:0 auto;border-radius:50%;
+  background:#2a3644;border:1px solid var(--border-strong);
+  display:flex;align-items:center;justify-content:center;
+  font:600 26px var(--ui);color:var(--text)}
+.lg-name{margin-top:12px;font-size:17px;font-weight:600}
+.lg-full{margin-top:2px;font:11px var(--mono);color:var(--text-faint)}
+#lg-pass{width:100%;margin-top:16px;text-align:center;letter-spacing:.2em}
+.lg-err{min-height:18px;margin-top:6px;font-size:11px;color:var(--danger)}
+.lg-go{width:100%;margin-top:4px}
+.lg-hint{margin-top:14px;font:10px/1.7 var(--mono);color:var(--text-faint)}
+.lg-bottom{position:absolute;bottom:26px;left:0;right:0;display:flex;justify-content:center;gap:14px}
+.lg-pw{font:12px var(--mono);color:var(--text-dim);padding:4px 12px;
+  border:1px solid var(--border);border-radius:var(--radius);cursor:default}
+.lg-pw:hover{color:var(--text);border-color:var(--border-strong)}
+.lg-bottom .lk-tray{cursor:default}
+
+/* ---------- 资源管理器：路径导航（enter_dir / dir_up / cwd_path 语义） ---------- */
+.exp-bar{display:flex;align-items:center;gap:6px;padding:0 10px;margin-bottom:2px}
+.exp-up{width:24px;height:24px;flex:none;border:1px solid var(--border-strong);border-radius:var(--radius);
+  display:flex;align-items:center;justify-content:center;color:var(--text-dim);cursor:default;
+  font:14px var(--mono)}
+.exp-up:hover{color:var(--text);background:rgba(148,170,200,.12)}
+.exp-crumbs{flex:1;display:flex;align-items:center;gap:2px;overflow:hidden;
+  background:#10161d;border:1px solid var(--border);border-radius:var(--radius);
+  padding:3px 8px;font:11px var(--mono);white-space:nowrap}
+.crumb{padding:1px 5px;border-radius:3px;color:var(--text-dim);cursor:default}
+.crumb:hover{background:rgba(148,170,200,.12);color:var(--text)}
+.crumb.cur{color:var(--accent)}
+.crumb-sep{color:var(--text-faint)}
+.exp-count{font-size:10px;color:var(--text-faint);padding:2px 10px}
+
+/* ---------- Word（execCommand 富文本 · A4 纸张模拟） ---------- */
+.word-pad{padding:0;gap:0;overflow:hidden}
+.wd-toolbar{display:flex;align-items:center;gap:4px;padding:6px 10px;flex:none;flex-wrap:wrap;
+  border-bottom:1px solid var(--border);background:rgba(148,170,200,.05)}
+.wd-toolbar button{min-width:26px;height:24px;border:1px solid var(--border);border-radius:3px;
+  background:transparent;color:var(--text);font:12px var(--ui);cursor:default;padding:0 7px}
+.wd-toolbar button:hover{background:rgba(148,170,200,.14)}
+.wd-toolbar select{background:#10161d;border:1px solid var(--border-strong);border-radius:3px;
+  color:var(--text);font:12px var(--ui);height:24px;padding:0 4px;outline:none}
+.wd-page{flex:1;overflow:auto;margin:14px;padding:32px 40px;background:#f2efe6;color:#20262e;
+  font:14px/1.9 Georgia,'Times New Roman',serif;border-radius:2px;
+  box-shadow:0 4px 20px rgba(0,0,0,.35);
+  user-select:text;-webkit-user-select:text;outline:none;min-height:180px}
+.wd-page h1{font-size:24px;margin:0 0 12px}
+.wd-page h2{font-size:19px;margin:14px 0 8px}
+.wd-page ul{padding-left:22px}
+.wd-status{flex:none;padding:4px 12px;font-size:10px;color:var(--text-faint);
+  border-top:1px solid var(--border)}
+
+/* ---------- Excel（公式栏 + 网格 + 引用求值） ---------- */
+.xl-bar{display:flex;align-items:center;gap:6px;padding:5px 10px;border-bottom:1px solid var(--border);flex:none}
+.xl-ref{min-width:44px;text-align:center;font:12px var(--mono);color:var(--accent);
+  border:1px solid var(--border-strong);border-radius:3px;padding:3px 0;background:#10161d}
+.xl-fx{flex:1;background:#10161d;border:1px solid var(--border);border-radius:3px;
+  color:var(--text);font:12px var(--mono);padding:3px 8px;outline:none}
+.xl-save{margin-left:auto}
+.xl-grid{flex:1;overflow:auto;border-collapse:collapse}
+.xl-grid th{position:sticky;top:0;z-index:2;background:#1a222c;color:var(--text-faint);
+  font:10px var(--mono);border:1px solid var(--border);padding:2px 8px;min-width:74px}
+.xl-grid td.xl-rowh{position:sticky;left:0;background:#1a222c;color:var(--text-faint);
+  font:10px var(--mono);border:1px solid var(--border);padding:2px 6px;text-align:center}
+.xl-grid td[contenteditable]{border:1px solid var(--border);padding:3px 8px;
+  font:12px var(--mono);color:var(--text);outline:none;
+  user-select:text;-webkit-user-select:text}
+.xl-grid td[contenteditable]:hover{border-color:var(--border-strong)}
+.xl-grid td.xl-sel{border-color:var(--accent)!important;background:var(--accent-dim)}
+.xl-grid td.xl-formula{color:#a8ccf5}
+.xl-status{flex:none;padding:4px 12px;font-size:10px;color:var(--text-faint);border-top:1px solid var(--border)}
+
+/* ---------- PPT（缩略侧栏 + 画布 + 三套低饱和主题 + 放映） ---------- */
+.ppt-main{flex:1;display:flex;overflow:hidden}
+.ppt-side{width:116px;flex:none;border-right:1px solid var(--border);overflow:auto;
+  padding:8px;display:flex;flex-direction:column;gap:6px}
+.ppt-thumb{border:1px solid var(--border);border-radius:3px;padding:6px 8px;
+  font:10px var(--mono);color:var(--text-dim);cursor:default;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.ppt-thumb.on{border-color:var(--accent);background:var(--accent-dim);color:#a8ccf5}
+.ppt-stage{flex:1;display:flex;flex-direction:column;padding:12px;gap:8px;overflow:auto}
+.ppt-canvas{flex:1;min-height:180px;border:1px solid var(--border-strong);border-radius:4px;
+  padding:28px 32px;display:flex;flex-direction:column;gap:14px;
+  box-shadow:0 6px 24px rgba(0,0,0,.4)}
+.ppt-canvas.theme0{background:linear-gradient(150deg,#12222b,#0e1a21);color:#bfe3d9}
+.ppt-canvas.theme1{background:linear-gradient(150deg,#231b30,#17121f);color:#d9c6f0}
+.ppt-canvas.theme2{background:linear-gradient(150deg,#2e2418,#1e1810);color:#e8d0b0}
+.ppt-title{font:600 26px/1.4 var(--ui);outline:none;user-select:text;-webkit-user-select:text}
+.ppt-body{font:15px/1.9 var(--ui);white-space:pre-wrap;opacity:.9;
+  outline:none;user-select:text;-webkit-user-select:text}
+.ppt-toolbar{display:flex;gap:6px;padding:8px 12px;border-top:1px solid var(--border);flex:none;flex-wrap:wrap;align-items:center}
+.ppt-page{margin-left:auto;font:11px var(--mono);color:var(--text-faint)}
+
+/* ---------- Markdown（左编辑右预览 · 自研 mini 渲染器） ---------- */
+.md-bar{display:flex;align-items:center;gap:4px;padding:6px 10px;border-bottom:1px solid var(--border);flex:none}
+.md-bar button{height:24px;min-width:30px;border:1px solid var(--border);border-radius:3px;
+  background:transparent;color:var(--text);font:12px var(--mono);cursor:default;padding:0 7px}
+.md-bar button:hover{background:rgba(148,170,200,.14)}
+.md-save{margin-left:auto}
+.md-wrap{flex:1;display:flex;overflow:hidden}
+.md-ed{flex:1;background:#0d1218;border:none;border-right:1px solid var(--border);
+  color:var(--text);font:12.5px/1.8 var(--mono);padding:12px;resize:none;outline:none}
+.md-view{flex:1;overflow:auto;padding:14px 18px;background:#10161d;
+  font-size:13px;line-height:1.8;user-select:text;-webkit-user-select:text}
+.md-view h1{font-size:20px;border-bottom:1px solid var(--border-strong);
+  padding-bottom:6px;margin:10px 0 8px;color:#e6edf6}
+.md-view h2{font-size:16px;margin:14px 0 6px;color:#e6edf6}
+.md-view h3{font-size:14px;margin:12px 0 4px;color:#a8ccf5}
+.md-view p{margin:6px 0;color:var(--text)}
+.md-view ul{padding-left:20px;color:var(--text)}
+.md-view code{background:#1a222c;border:1px solid var(--border);border-radius:3px;
+  padding:1px 5px;font:11.5px var(--mono);color:#9ec98f}
+.md-view .md-code{background:#0a0e12;border:1px solid var(--border);border-radius:4px;
+  padding:10px 12px;margin:8px 0;font:12px/1.7 var(--mono);color:#9ec98f;white-space:pre-wrap}
+.md-view blockquote{border-left:3px solid var(--accent);margin:8px 0;padding:2px 12px;
+  color:var(--text-dim);background:rgba(79,156,249,.06)}
+.md-view hr{border:none;border-top:1px solid var(--border-strong);margin:12px 0}
+.md-view a{color:var(--accent);text-decoration:underline}
+
+/* ---------- PPT 放映层（全屏独占） ---------- */
+#slideshow{position:fixed;inset:0;z-index:970;display:none;
+  align-items:center;justify-content:center;background:rgba(5,8,12,.92)}
+#slideshow.open{display:flex;animation:pop-in .15s}
+.ss-stage{width:min(78vw,980px);aspect-ratio:16/9;border-radius:6px;padding:7% 8%;
+  display:flex;flex-direction:column;gap:6%;
+  border:1px solid var(--border-strong);box-shadow:0 24px 96px rgba(0,0,0,.7)}
+.ss-theme0 .ss-stage{background:linear-gradient(150deg,#12222b,#0e1a21);color:#bfe3d9}
+.ss-theme1 .ss-stage{background:linear-gradient(150deg,#231b30,#17121f);color:#d9c6f0}
+.ss-theme2 .ss-stage{background:linear-gradient(150deg,#2e2418,#1e1810);color:#e8d0b0}
+.ss-title{font:600 44px/1.3 var(--ui)}
+.ss-body{font:22px/1.9 var(--ui);white-space:pre-wrap;opacity:.88}
+.ss-foot{position:absolute;bottom:22px;left:0;right:0;text-align:center;
+  font:11px var(--mono);color:var(--text-faint);letter-spacing:.1em}
+</style>
+</head>
+<body>
+
+<div id="wallpaper">
+  <div class="wp-grid"></div>
+  <div class="wp-glow g1"></div>
+  <div class="wp-glow g2"></div>
+  <div class="wp-mark">NexOS Desktop Interaction 2.0 · prototype build 2026-11-15</div>
+</div>
+
+<div id="hintbar">
+  <b>NexOS 桌面交互 2.0 原型</b>
+  <span>双击图标启动 · 拖窗口到屏幕边缘 <kbd>Snap</kbd> · 悬停最大化按钮 <kbd>Snap Layouts</kbd></span>
+  <span><kbd>Alt+Q</kbd> 切换窗口</span><span><kbd>Ctrl+K</kbd> 命令面板</span><span><kbd>F1</kbd> 键位表</span>
+  <div class="hb-close" id="hint-close">✕</div>
+</div>
+
+<div id="ws-ind">WORKSPACE 1 / 2</div>
+
+<div id="icons"></div>
+<div id="rubber"></div>
+<div id="winlayer"></div>
+
+<div id="snap-preview"><div class="sp-label"></div></div>
+<div id="toasts"></div>
+
+<div id="alttab" class="popup">
+  <div class="at-box">
+    <div class="at-title">切换窗口 — 松开 ALT 确认 / ESC 取消</div>
+    <div id="at-list"></div>
+  </div>
+</div>
+
+<div id="palette" class="popup">
+  <div class="pal-box">
+    <div class="pal-row"><span class="pal-prompt">›</span>
+      <input id="pal-input" placeholder="搜索应用 / 文件，或直接问 AI…" autocomplete="off" spellcheck="false"></div>
+    <div id="pal-list"></div>
+    <div class="pal-foot"><span>↑↓ 选择</span><span>Enter 执行</span><span>Esc 关闭</span><span>Ctrl+K 全局唤起</span></div>
+  </div>
+</div>
+
+<div id="startmenu" class="popup">
+  <div class="sm-box">
+    <div class="sm-search"><input id="sm-search" placeholder="搜索应用（支持拼音首字母，如 jsb → 记事本）" autocomplete="off" spellcheck="false"></div>
+    <div id="sm-results"></div>
+    <div class="sm-sec">固定</div>
+    <div id="sm-pinned" class="sm-grid"></div>
+    <div class="sm-sec">全部应用</div>
+    <div id="sm-all" class="sm-grid"></div>
+    <div class="sm-foot">
+      <div class="sm-user"><div class="sm-ava" id="sm-ava">U</div><span id="sm-username">user@NexOS</span></div>
+      <div class="sm-power" id="sm-power" title="电源">⏻</div>
+    </div>
+    <div id="sm-powermenu" class="sm-pm">
+      <div class="ctx-item" data-pm="shutdown">关机</div>
+      <div class="ctx-item" data-pm="reboot">重启</div>
+      <div class="ctx-item" data-pm="logout">注销</div>
+    </div>
+  </div>
+</div>
+
+<div id="ctxmenu" class="popup"></div>
+<div id="snaplayers" class="popup"><div class="sl-box" id="sl-grid"></div></div>
+<div id="traypop" class="popup"><div class="tp-box" id="tp-box"></div></div>
+
+<div id="notifpanel" class="popup">
+  <div class="np-box">
+    <div class="np-head"><span>通知中心</span>
+      <div class="np-actions">
+        <label><input type="checkbox" id="dnd" style="width:auto"> 勿扰</label>
+        <button id="np-test">测试</button>
+        <button id="np-clear">全部清除</button>
+      </div>
+    </div>
+    <div id="np-list"></div>
+  </div>
+</div>
+
+<div id="aiside" class="popup">
+  <div class="ai-box">
+    <div class="ai-head"><span class="ai-glyph">AI</span><span>NexOS AI 助手</span>
+      <div class="ai-close" id="ai-close">✕</div></div>
+    <div id="ai-log"></div>
+    <div class="ai-inputrow"><input id="ai-input" placeholder="问点什么…（原型模拟）" autocomplete="off" spellcheck="false">
+      <button class="btn primary" id="ai-send">发送</button></div>
+  </div>
+</div>
+
+<div id="lockscreen">
+  <div class="lk-inner">
+    <div class="lk-clock" id="lk-clock">--:--</div>
+    <div class="lk-date" id="lk-date">----年--月--日</div>
+    <div class="lk-hint">点击任意位置或按任意键解锁</div>
+  </div>
+  <div class="lk-bottom">
+    <span class="lk-tray">⌁ 网络</span><span class="lk-tray">♪ 音量</span><span class="lk-tray" id="lk-ime">CN</span>
+  </div>
+</div>
+
+<div id="loginpage">
+  <div class="lg-center">
+    <div class="lg-card" id="lg-card">
+      <div class="lg-tabs" id="lg-tabs"></div>
+      <div class="lg-ava" id="lg-ava">U</div>
+      <div class="lg-name" id="lg-name">user</div>
+      <div class="lg-full" id="lg-full">标准用户 · uid 1000</div>
+      <input type="password" id="lg-pass" placeholder="输入密码" autocomplete="off">
+      <div class="lg-err" id="lg-err"></div>
+      <button class="btn primary lg-go" id="lg-go">登录 →</button>
+      <div class="lg-hint">演示账号：user / 1234 · admin / admin<br>对应内核 login_check / user_name 契约（原型模拟）</div>
+    </div>
+  </div>
+  <div class="lg-bottom">
+    <span class="lg-pw" id="lg-pw">⏻ 电源</span>
+    <span class="lk-tray">⌁ 网络</span>
+    <span class="lk-tray">CN</span>
+  </div>
+</div>
+
+<div id="slideshow">
+  <div class="ss-stage"><div class="ss-title"></div><div class="ss-body"></div></div>
+  <div class="ss-foot">← → 翻页 · ESC 退出 · 点空白处关闭</div>
+</div>
+
+<div id="modallayer" class="popup">
+  <div class="modal-box">
+    <div class="modal-title" id="modal-title"></div>
+    <div class="modal-body" id="modal-body"></div>
+    <div class="modal-btns" id="modal-btns"></div>
+  </div>
+</div>
+
+<div id="taskbar">
+  <div class="tb-side tb-left"><div id="tb-ws" class="tb-ws">WS 1/2</div></div>
+  <div class="tb-center">
+    <div class="tb-ico tb-start" id="startbtn" title="开始 (Ctrl+Alt+S)"><span class="tb-start-glyph">N</span></div>
+    <div class="tb-sep"></div>
+    <div id="tb-pins"></div>
+  </div>
+  <div class="tb-side tb-right">
+    <div class="tray-ico tray-ai" id="tray-ai" title="AI 助手">AI</div>
+    <div class="tray-ico" id="tray-ime" title="输入法 (Shift)">CN</div>
+    <div class="tray-ico" id="tray-net" title="网络">⌁</div>
+    <div class="tray-ico" id="tray-vol" title="音量">♪</div>
+    <div class="tray-clock" id="tray-clock" title="通知中心 (时钟)">
+      <div class="tc-time" id="clk-time">--:--</div>
+      <div class="tc-date" id="clk-date">----/--/--</div>
+      <div class="tc-dot" id="notif-dot"></div>
+    </div>
+  </div>
+</div>
+
+<div id="helpoverlay">
+  <div class="help-wrap">
+    <div class="help-head"><h2>NexOS 桌面交互 2.0 · 键位权威表（策划书 §5）</h2>
+      <div class="help-close" id="help-close">✕ 关闭 (Esc)</div></div>
+
+    <div class="help-card">
+      <h3>网页原型键位映射（浏览器/OS 拦截的键已替换）</h3>
+      <div class="help-note">Alt+Tab   →  Alt+Q   （按住 Alt 连按 Q 循环，松开 Alt 确认切换，Esc 取消）
+Win+方向  →  Ctrl+Alt+方向   （Snap：←/→ 半屏，↑ 最大化，↓ 还原/最小化轮转）
+Win+D     →  Ctrl+Alt+D   （显示桌面 / 还原）
+Win 键    →  Ctrl+Alt+S   （开始菜单）
+Alt+F4    →  Ctrl+Alt+W   （关闭焦点窗口，走关闭拦截）
+Ctrl+方向 →  Ctrl+Alt+[/] （虚拟桌面切换，[ 左 / ] 右）</div>
+    </div>
+
+    <div class="help-card">
+      <h3>桌面级</h3>
+      <table>
+        <tr><td>Ctrl+K</td><td>全局命令面板（应用 / 文件 / AI 三分区，任何状态可唤起）</td></tr>
+        <tr><td>Ctrl+Alt+S</td><td>开始菜单开合（Win tap 的原型替代）</td></tr>
+        <tr><td>Alt+Q</td><td>任务切换器（关闭 G2）</td></tr>
+        <tr><td>Ctrl+Alt+[ / ]</td><td>上 / 下一虚拟桌面</td></tr>
+        <tr><td>Shift（tap）</td><td>IME 中英切换（托盘指示同步）</td></tr>
+        <tr><td>F1</td><td>本键位表</td></tr>
+      </table>
+    </div>
+
+    <div class="help-card">
+      <h3>窗口级（焦点窗口）</h3>
+      <table>
+        <tr><td>Ctrl+Alt+←/→/↑/↓</td><td>Snap：左右半屏 / 最大化 / 还原→最小化轮转（关闭 G1 系列）</td></tr>
+        <tr><td>Ctrl+Alt+W</td><td>关闭焦点窗口（记事本有关未保存内容时弹三选拦截，关闭 G5）</td></tr>
+        <tr><td>Ctrl+Alt+D</td><td>显示桌面 / 还原（全部最小化切换）</td></tr>
+        <tr><td>Esc</td><td>关闭浮层（菜单 / 面板 / 切换器），无浮层时转发窗口</td></tr>
+        <tr><td>鼠标</td><td>边缘/四角 8 向 resize · 双击标题栏最大化 · Shift+双击垂直最大化 · 悬停最大化按钮 500ms 弹 Snap Layouts · 拖到屏幕边缘吸附</td></tr>
+      </table>
+    </div>
+
+    <div class="help-card">
+      <h3>桌面图标级</h3>
+      <table>
+        <tr><td>方向键</td><td>移动图标选择（关闭 G9 网格导航）</td></tr>
+        <tr><td>Enter</td><td>启动选中图标（等价双击）</td></tr>
+        <tr><td>F2</td><td>内联重命名</td></tr>
+        <tr><td>Del</td><td>删除选中图标</td></tr>
+        <tr><td>Ctrl+A</td><td>全选图标</td></tr>
+        <tr><td>鼠标拖拽</td><td>图标拖动后吸附 96×104 网格 · 壁纸区按下拖动 = 橡皮筋框选</td></tr>
+        <tr><td>Shift+单击任务栏图标</td><td>强制新开实例（多实例句柄，关闭 G6）</td></tr>
+      </table>
+    </div>
+
+    <div class="help-card">
+      <h3>策划书缺口对照（本原型可体验项）</h3>
+      <div class="help-glist">
+        <div><b>G1</b> resize — 拖任意窗口边缘/四角</div>
+        <div><b>G2</b> Alt+Tab — Alt+Q 切换器</div>
+        <div><b>G3</b> 通知/托盘 — 时钟打开通知中心，托盘音量/IME/网络</div>
+        <div><b>G4</b> z-order — 点击任意窗口置顶（z 栈）</div>
+        <div><b>G5</b> 关闭拦截 — 记事本输入后点 ✕</div>
+        <div><b>G6</b> 多实例 — Shift+点击任务栏图标 / 资源管理器 Ctrl+K 开两个</div>
+        <div><b>G7</b> 键位权威表 — 本页即策划书 §5</div>
+        <div><b>G8</b> 任务栏右键 — 任务栏图标右键菜单</div>
+        <div><b>G9</b> 桌面框选/网格 — 壁纸拖动框选，图标拖拽吸附</div>
+        <div><b>G10</b> 命令面板 — Ctrl+K 三分区（应用/文件/AI）</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+'use strict';
+/* ============================================================
+   PART 2  数据 / 状态 / 窗口生命周期 / 应用内容 / 通知
+   ============================================================ */
+const $ = id => document.getElementById(id);
+const VW = () => window.innerWidth;
+const VH = () => window.innerHeight - 48;   // 桌面可用高度（扣任务栏）
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+function el(tag, cls, parent){
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+/* ---------- 应用注册表（apps.man 演示子集，py = 拼音首字母） ---------- */
+const APPS = {
+  explorer:{key:'explorer', zh:'文件资源管理器', letter:'E', color:'#5fae8f', py:'wjzyglq', w:560, h:380},
+  terminal:{key:'terminal', zh:'终端',           letter:'>', color:'#5a6472', py:'zd',      w:580, h:340},
+  notepad: {key:'notepad',  zh:'记事本',         letter:'N', color:'#b3a05c', py:'jsb',     w:500, h:380},
+  settings:{key:'settings', zh:'设置',           letter:'S', color:'#7d94a8', py:'sz',      w:520, h:360},
+  taskmgr: {key:'taskmgr',  zh:'任务管理器',     letter:'T', color:'#b38f6b', py:'rwglq',   w:480, h:340},
+  calc:    {key:'calc',     zh:'计算器',         letter:'=', color:'#8f7fb3', py:'jsq',     w:250, h:350},
+  control: {key:'control',  zh:'控制面板',       letter:'C', color:'#6b8fb3', py:'kzmb',    w:520, h:360},
+  browser: {key:'browser',  zh:'浏览器',         letter:'e', color:'#5b8fd9', py:'llq',     w:620, h:430},
+  memopt:  {key:'memopt',   zh:'内存优化器',     letter:'M', color:'#6bb3a8', py:'ncyhq',   w:420, h:280},
+  aiwiz:   {key:'aiwiz',    zh:'AI 设置向导',    letter:'AI',color:'#9d7fd9', py:'aiszxd',  w:460, h:320},
+  about:   {key:'about',    zh:'关于',           letter:'i', color:'#5b9dd9', py:'gy',      w:440, h:300},
+  word:    {key:'word',     zh:'Word 文档',      letter:'W', color:'#4f7fc9', py:'wd',      w:640, h:480},
+  excel:   {key:'excel',    zh:'Excel 表格',     letter:'X', color:'#5a9e7f', py:'bg',      w:640, h:420},
+  ppt:     {key:'ppt',      zh:'PPT 演示',       letter:'P', color:'#c08a5a', py:'ys',      w:660, h:460},
+  markdown:{key:'markdown', zh:'Markdown 编辑器',letter:'#', color:'#8f7fb3', py:'mdbjq',   w:680, h:460},
+};
+const TASKBAR_PINS = ['terminal','explorer','notepad','settings','aiwiz'];
+const START_PINNED = ['terminal','explorer','notepad','settings'];
+const START_ORDER  = ['explorer','terminal','notepad','settings','taskmgr','calc','control','browser','memopt','aiwiz','about','word','excel','ppt','markdown'];
+
+/* ---------- 虚拟文件系统树（enter_dir / dir_up / cwd_path / enter_path icall 语义） ---------- */
+const FS_TREE = {
+  name:'MKFS', kind:'root',
+  children:[
+    {name:'说明.txt', kind:'txt', body:'NexOS 桌面交互 2.0 交互原型\n\n缺口 G1-G10 在本原型中全部可体验：\nG1 resize  — 拖窗口边缘/四角\nG2 Alt+Tab — Alt+Q\nG3 通知托盘 — 时钟 / 右下角\nG4 z-order — 点击窗口置顶\nG5 关闭拦截 — 记事本输入后点 X\nG6 多实例 — Shift+点击任务栏图标\nG7 键位表  — F1\nG8 任务栏右键\nG9 框选/网格 — 壁纸拖动\nG10 Ctrl+K 命令面板'},
+    {name:'todo.txt', kind:'txt', body:'[x] M1 窗口基础 (resize / z-order / 模态)\n[x] M2 全局导航 (Alt+Q / 通知中心 / 托盘)\n[x] 文件夹浏览 (enter_dir / dir_up / 面包屑)\n[x] 登录 / 锁屏 (login_check 契约)\n[ ] Snap Layouts 联调'},
+    {name:'nexos.cfg', kind:'txt', body:'# nexos.cfg\nglass_alpha=90\ntaskbar_h=48\nime_mode=CN'},
+    {name:'demo.mex', kind:'bin'},
+    {name:'apps.man', kind:'txt', body:'# apps.man — 运行时应用清单（唯一真源）\n11|Demo\n20|Controls\n21|Motion\n22|Monitor\n23|Editor\n24|Settings\n25|About\n26|Explorer'},
+    {name:'projects', kind:'dir', children:[
+      {name:'README.md', kind:'txt', body:'# NexOS\nUEFI/BIOS 双引导 · 32/64 双内核 · MiniCLR 托管壳\n自研 PE/Win32 子系统 + 本地 GGUF 推理。'},
+      {name:'gui', kind:'dir', children:[
+        {name:'gui_legacy.cpp', kind:'txt', body:'// Win11Desktop 合成器（节选）\nstruct Win11Window {\n  int x, y, w, h;\n  int anim_state, anim_p;\n  bool minimized, fullscreen, floating, snap;\n};'},
+        {name:'mforms.h', kind:'txt', body:'// MFormsHost 函数表（节选）\nstruct MFormsHost {\n  void (*fill_rect)(int x, int y, int w, int h, uint32_t c);\n  void (*glass)(int x, int y, int w, int h, int r, uint32_t tint, int alpha, int blur);\n};'},
+      ]},
+      {name:'kernel', kind:'dir', children:[
+        {name:'kernel.cpp', kind:'txt', body:'// kmain 主循环（节选）\n// PIC 全屏蔽 → 轮询 i8042：\n// 字节 → MouseEvent/KbdEvent → gui_mouse_move/down/up ...'},
+        {name:'syscall.cpp', kind:'txt', body:'// int 0x80 分发（节选）\n// eax=调用号 ebx/ecx/edx 参数'},
+      ]},
+    ]},
+    {name:'Desktop', kind:'dir', children:[
+      {name:'欢迎.txt', kind:'txt', body:'这是 MKFS/Desktop 文件夹。\n\n双击文件夹即可进入（enter_dir），\n工具栏 ‹ 返回上级（dir_up），\n面包屑可点击跳转任意层级。'},
+      {name:'backup', kind:'dir', children:[
+        {name:'nexos.cfg.bak', kind:'txt', body:'glass_alpha=90\n# 上一次可用配置备份'},
+      ]},
+    ]},
+    {name:'docs', kind:'dir', children:[
+      {name:'会议纪要.md', kind:'md', body:'# 周会纪要\n\n## 结论\n- 桌面交互 2.0 三里程碑按期推进\n- M2 通知中心已合入\n\n## 待办\n- [ ] Snap Layouts 联调\n- [x] Alt+Q 切换器\n\n> 引用：键盘可达性优先 —— 策划书 P-3\n\n---\n\n变更记录见 `todo.txt`。'},
+      {name:'季度报告.docx', kind:'docx', body:'<h1>NexOS 季度报告</h1><p><b>摘要：</b>桌面合成器完成脏矩形优化，帧率稳定 60fps。</p><ul><li><i>渲染：</i>双缓冲 + SVGA-II 2D 加速</li><li><u>下一季度：</u>控件树布局引擎</li></ul>'},
+      {name:'销售数据.xlsx', kind:'xlsx', data:{'A1':'月份','B1':'销售额','C1':'成本','D1':'利润','A2':'一月','B2':'12000','C2':'8000','D2':'=B2-C2','A3':'二月','B3':'13500','C3':'8800','D3':'=B3-C3','A4':'三月','B4':'12800','C4':'8200','D4':'=B4-C4','A5':'四月','B5':'15200','C5':'9600','D5':'=B5-C5','A6':'五月','B6':'16000','C6':'9900','D6':'=B6-C6','A7':'合计','B7':'=SUM(B2:B6)','C7':'=SUM(C2:C6)','D7':'=SUM(D2:D6)'}},
+      {name:'产品介绍.pptx', kind:'pptx', data:[
+        {title:'NexOS 产品介绍', body:'AI 原生操作系统\n轻量 · 模块化 · 本地推理'},
+        {title:'核心能力', body:'UEFI/BIOS 双引导 · 32/64 双内核\n自研 PE/Win32 子系统\n本地 GGUF 推理（Qwen2.5-0.5B）'},
+        {title:'桌面交互 2.0', body:'8 向 resize · Snap Layouts\nAlt+Tab 切换器 · 通知中心\nCtrl+K 命令面板'},
+      ]},
+    ]},
+  ],
+};
+const ROOT_TXT = FS_TREE.children[0];
+const TODO_TXT = FS_TREE.children[1];
+const PROJECTS = FS_TREE.children.find(n => n.name === 'projects');
+const HOME_DIR = FS_TREE.children.find(n => n.name === 'Desktop');
+const DOCS_DIR = FS_TREE.children.find(n => n.name === 'docs');
+function flattenFiles(){
+  const out = [];
+  (function walk(node, path){
+    (node.children || []).forEach(ch => {
+      const p = path.concat([ch]);
+      if (ch.kind === 'dir') walk(ch, p);
+      else out.push({node:ch, path:path});
+    });
+  })(FS_TREE, [FS_TREE]);
+  return out;
+}
+function pathText(pathArr){
+  return pathArr.map(n => n.name).join(' / ');
+}
+function pathTo(node, from){
+  from = from || FS_TREE;
+  if (from === node) return [from];
+  if (from.children){
+    for (let i = 0; i < from.children.length; i++){
+      const sub = pathTo(node, from.children[i]);
+      if (sub) return [from].concat(sub);
+    }
+  }
+  return null;
+}
+
+/* ---------- 状态 ---------- */
+const wins = new Map();          // id -> win
+let zStack = [];                 // 窗口 id 栈，末尾 = 顶
+let nextWinId = 1, nextZ = 100;
+let workspace = 0;
+let imeMode = 'CN';
+let volume = 60;
+let dndOn = false;
+let notifications = [];          // 通知堆栈（上限 32）
+let unread = 0;
+let clipboard = null;            // {label, type, ref}
+let icons = [];
+let gesture = null;              // 手势互斥状态机
+let activeIconIdx = -1;
+let iconSel = new Set();
+let aiOpen = false;
+let switcher = null;             // Alt+Q 切换器状态
+let session = null;              // 当前登录账户（login_check 契约模拟）
+let lgSel = 0;                   // 登录页选中账户索引
+
+/* ---------- 图标数据 ---------- */
+function seedIcons(){
+  icons = [
+    {id:1, label:'文件资源管理器', type:'app',  ref:'explorer', gx:0, gy:0},
+    {id:2, label:'终端',           type:'app',  ref:'terminal', gx:0, gy:1},
+    {id:3, label:'记事本',         type:'app',  ref:'notepad',  gx:0, gy:2},
+    {id:4, label:'AI 设置向导',    type:'app',  ref:'aiwiz',    gx:0, gy:3},
+    {id:5, label:'说明.txt',       type:'file', ref:ROOT_TXT,   gx:1, gy:0},
+    {id:6, label:'todo.txt',       type:'file', ref:TODO_TXT,   gx:1, gy:1},
+    {id:7, label:'projects',       type:'dir',  ref:PROJECTS,   gx:1, gy:2},
+    {id:8, label:'Desktop',        type:'dir',  ref:HOME_DIR,   gx:1, gy:3},
+    {id:9, label:'回收站',         type:'dir',  ref:null,       gx:6, gy:0},
+    {id:10, label:'docs',          type:'dir',  ref:DOCS_DIR,   gx:2, gy:0},
+  ];
+}
+
+function iconVisual(ic){
+  if (ic.type === 'app'){
+    const a = APPS[ic.ref];
+    return {text:a.letter, color:a.color};
+  }
+  if (ic.type === 'dir') return {text:'▣', color:'#4a5866'};
+  return {text:'≡', color:'#3d4a56'};
+}
+function iconBlockHTML(v, small){
+  return '<div class="icn-blk' + (small ? ' small' : '') + '" style="background:' + v.color + '">' + v.text + '</div>';
+}
+
+function renderIcons(){
+  const box = $('icons');
+  box.innerHTML = '';
+  icons.forEach((ic, i) => {
+    const d = el('div', 'icn', box);
+    d.dataset.idx = i;
+    d.style.left = (16 + ic.gx * 96) + 'px';
+    d.style.top  = (16 + ic.gy * 104) + 'px';
+    if (iconSel.has(ic.id)) d.classList.add('sel');
+    d.innerHTML = iconBlockHTML(iconVisual(ic)) + '<div class="icn-label">' + ic.label + '</div>';
+  });
+}
+
+/* ---------- 通知 / Toast（G3） ---------- */
+function notify(appZh, title, body){
+  notifications.unshift({app:appZh, title:title, body:body, t:Date.now()});
+  if (notifications.length > 32) notifications.pop();   // 环 32 条，丢最旧
+  unread++;
+  $('notif-dot').classList.add('on');
+  renderNotifPanel();
+  if (!dndOn) spawnToast(appZh, title, body);
+}
+function spawnToast(appZh, title, body){
+  const box = $('toasts');
+  const t = el('div', 'toast', box);
+  t.innerHTML =
+    '<div class="toast-head"><span class="toast-app">' + appZh + '</span><span>' + title + '</span></div>' +
+    '<div class="toast-body">' + body + '</div>' +
+    '<div class="toast-bar"></div>';
+  setTimeout(() => {
+    t.classList.add('out');
+    setTimeout(() => t.remove(), 180);
+  }, 4000);
+  // 4s 后滑入通知堆栈 = 直接消失（堆栈在通知中心）
+}
+
+/* ---------- 模态框（关闭拦截 / 二级确认，G5） ---------- */
+function showModal(cfg){
+  $('modal-title').textContent = cfg.title;
+  $('modal-body').textContent = cfg.body || '';
+  const btns = $('modal-btns');
+  btns.innerHTML = '';
+  cfg.buttons.forEach(b => {
+    const bt = el('button', 'btn' + (b.cls ? ' ' + b.cls : ''), btns);
+    bt.textContent = b.label;
+    bt.addEventListener('click', () => {
+      $('modallayer').classList.remove('open');
+      if (b.cb) b.cb();
+    });
+  });
+  $('modallayer').classList.add('open');
+}
+
+/* ---------- 窗口生命周期 ---------- */
+function appCount(appKey){
+  let n = 0;
+  wins.forEach(w => { if (w.appKey === appKey) n++; });
+  return n;
+}
+
+function createWindow(appKey, opts){
+  opts = opts || {};
+  const app = APPS[appKey];
+  if (!app) return null;
+  const id = nextWinId++;
+  const n = appCount(appKey);
+  const w = {
+    id:id, appKey:appKey,
+    title: (opts.withFile ? opts.withFile.name + ' - ' : '') + app.zh,
+    x: clamp(90 + (n % 6) * 28, 0, VW() - app.w - 8),
+    y: clamp(70 + (n % 6) * 26, 0, VH() - app.h - 8),
+    w: Math.min(app.w, VW() - 40),
+    h: Math.min(app.h, VH() - 20),
+    min:false, maxed:false, restore:null, ws:workspace, dirty:false,
+    startDir:opts.atDir || null,
+    withFile:opts.withFile || null,
+  };
+  const dom = buildWindowDOM(w, opts);
+  w.el = dom.el; w.body = dom.body;
+  w.el.dataset.wid = id;
+  if (APP_BUILDERS[appKey]) APP_BUILDERS[appKey](dom.body, w);
+  $('winlayer').appendChild(w.el);
+  wins.set(id, w);
+  zStack.push(id);
+  refreshAll();
+  focusWin(id);
+  return w;
+}
+
+function buildWindowDOM(w, opts){
+  const root = el('div', 'win');
+  root.style.cssText = 'left:' + w.x + 'px;top:' + w.y + 'px;width:' + w.w + 'px;height:' + w.h + 'px';
+  const tt = el('div', 'win-title', root);
+  const app = APPS[w.appKey];
+  tt.innerHTML = iconBlockHTML({text:app.letter, color:app.color}, true) +
+    '<div class="win-tt">' + w.title + '</div>';
+  const btns = el('div', 'win-btns', tt);
+  const bMin = el('div', 'wbtn', btns);  bMin.textContent = '—';
+  const bMax = el('div', 'wbtn', btns);  bMax.textContent = '□';  bMax.dataset.maxbtn = '1';
+  const bCls = el('div', 'wbtn close', btns); bCls.textContent = '✕';
+  const body = el('div', 'win-body', root);
+  ['n','s','e','w','ne','nw','se','sw'].forEach(dir => {
+    const rz = el('div', 'rz ' + dir, root);
+    rz.dataset.dir = dir;
+  });
+  return {el:root, body:body, bMin:bMin, bMax:bMax, bCls:bCls, tt:tt};
+}
+
+function updateWinTitle(w){
+  const app = APPS[w.appKey];
+  const t = (w.curFile ? w.curFile.name + ' - ' : '') + app.zh + (w.dirty ? ' *' : '');
+  if (t !== w.title){
+    w.title = t;
+    w.el.querySelector('.win-tt').textContent = t;
+    refreshTaskbar();
+    refreshTaskmgr();
+  }
+}
+
+function applyRect(w, r, animate){
+  if (animate) w.el.classList.add('snapping');
+  w.x = Math.round(r.x); w.y = Math.round(r.y);
+  w.w = Math.round(r.w); w.h = Math.round(r.h);
+  w.el.style.left = w.x + 'px'; w.el.style.top = w.y + 'px';
+  w.el.style.width = w.w + 'px'; w.el.style.height = w.h + 'px';
+  if (animate) setTimeout(() => w.el.classList.remove('snapping'), 230);
+}
+
+function raiseWin(id){
+  const i = zStack.indexOf(id);
+  if (i >= 0) zStack.splice(i, 1);
+  zStack.push(id);
+  zStack.forEach((wid, idx) => {
+    const w = wins.get(wid);
+    if (w) w.el.style.zIndex = 100 + idx;
+  });
+  refreshTaskbar();
+}
+
+function focusWin(id){
+  const w = wins.get(id);
+  if (!w) return;
+  if (w.min) { w.min = false; w.el.classList.remove('min'); }
+  raiseWin(id);
+  wins.forEach(x => x.el.classList.add('inactive'));
+  w.el.classList.remove('inactive');
+  refreshTaskbar();
+}
+
+function activeWinId(){
+  return zStack.length ? zStack[zStack.length - 1] : -1;
+}
+
+function minimizeWin(id){
+  const w = wins.get(id);
+  if (!w) return;
+  w.min = true;
+  w.el.classList.add('min');
+  refreshAll();
+}
+
+function toggleMax(id, verticalOnly){
+  const w = wins.get(id);
+  if (!w) return;
+  if (!w.maxed && !verticalOnly){
+    w.restore = {x:w.x, y:w.y, w:w.w, h:w.h};
+    applyRect(w, {x:0, y:0, w:VW(), h:VH()}, true);
+    w.maxed = true;
+  } else if (verticalOnly && !w.maxed){
+    w.restore = {x:w.x, y:w.y, w:w.w, h:w.h};
+    applyRect(w, {x:w.x, y:0, w:w.w, h:VH()}, true);
+    w.vmaxed = true;
+  } else {
+    const r = w.restore || {x:40, y:40, w:APP_KEYS_W(w), h:APP_KEYS_H(w)};
+    applyRect(w, r, true);
+    w.maxed = false; w.vmaxed = false;
+  }
+}
+function APP_KEYS_W(w){ return APPS[w.appKey].w; }
+function APP_KEYS_H(w){ return APPS[w.appKey].h; }
+
+function closeWindow(id, opts){
+  opts = opts || {};
+  const w = wins.get(id);
+  if (!w) return;
+  if (w.dirty && w.appKey === 'notepad' && !opts.force){
+    showModal({
+      title:'保存对 "' + (w.curFile ? w.curFile.name : '无标题') + '" 的更改?',
+      body:'SetCloseGuard(true) — 未保存的内容将丢失（策划书 §4.1 W4 关闭拦截）。',
+      buttons:[
+        {label:'保存并关闭', cls:'primary', cb(){ saveNotepad(w); removeWin(id); }},
+        {label:'不保存', cb(){ removeWin(id); }},
+        {label:'取消', cb(){}},
+      ]
+    });
+    return;
+  }
+  removeWin(id);
+}
+function removeWin(id){
+  const w = wins.get(id);
+  if (!w) return;
+  w.el.remove();
+  wins.delete(id);
+  zStack = zStack.filter(x => x !== id);
+  if (zStack.length) focusWin(zStack[zStack.length - 1]);
+  refreshAll();
+}
+
+/* ---------- 应用内容构建 ---------- */
+const APP_BUILDERS = {
+
+  explorer(body, w){
+    w.cwd = (w.startDir && pathTo(w.startDir)) || [FS_TREE];
+    body.innerHTML = '<div class="app-pad" style="gap:6px">' +
+      '<div class="exp-bar"><div class="exp-up" data-up title="返回上级 (dir_up)">‹</div><div class="exp-crumbs"></div></div>' +
+      '<div class="exp-list" style="flex:1;overflow:auto"></div>' +
+      '<div class="exp-count mono"></div>' +
+      '<div style="font:11px var(--mono);color:var(--text-faint)">双击进入文件夹 · ‹ 返回上级 · 面包屑跳转 · 右键行见菜单（G6 可多开）</div></div>';
+    body.querySelector('[data-up]').addEventListener('click', () => {
+      if (w.cwd.length > 1){ w.cwd.pop(); expRender(); }
+    });
+    function expRender(){
+      const cur = w.cwd[w.cwd.length - 1];
+      const crumbs = body.querySelector('.exp-crumbs');
+      const list = body.querySelector('.exp-list');
+      const count = body.querySelector('.exp-count');
+      crumbs.innerHTML = '';
+      w.cwd.forEach((n, i) => {
+        if (i){ const s = el('span', 'crumb-sep', crumbs); s.textContent = ' / '; }
+        const c = el('span', 'crumb' + (i === w.cwd.length - 1 ? ' cur' : ''), crumbs);
+        c.textContent = n.name;
+        c.addEventListener('click', () => { w.cwd = w.cwd.slice(0, i + 1); expRender(); });
+      });
+      count.textContent = (cur.children || []).length + ' 项 · ' + pathText(w.cwd) +
+        (cur === FS_TREE ? ' · SFS 只读 + MKFS 可写' : '');
+      list.innerHTML = '';
+      const kids = cur.children || [];
+      if (!kids.length){ list.innerHTML = '<div class="np-empty">（空文件夹）</div>'; return; }
+      kids.forEach(f => {
+        const row = el('div', 'exp-row', list);
+        const vis = f.kind === 'dir' ? {text:'▣', color:'#4a5866'} :
+                    f.kind === 'txt' ? {text:'≡', color:'#3d4a56'} : {text:'⚙', color:'#4a5866'};
+        row.innerHTML = iconBlockHTML(vis, true) +
+          '<span class="exp-name">' + f.name + '</span>' +
+          '<span class="exp-size">' + (f.kind === 'dir' ? (f.children || []).length + ' 项' : (f.body ? (f.body.length + ' B') : '—')) + '</span>';
+        row.addEventListener('dblclick', () => {
+          if (f.kind === 'dir'){ w.cwd.push(f); expRender(); }
+          else if (f.kind === 'txt') openFileWith(f);
+          else notify('文件资源管理器', f.name, '已交给 PE 加载器 / .mex 装载（原型简化）');
+        });
+        row.addEventListener('contextmenu', ev => {
+          ev.preventDefault(); ev.stopPropagation();
+          ctxMenu(ev.clientX, ev.clientY, [
+            {head:'文件操作'},
+            {label:'打开', cb(){
+              if (f.kind === 'dir'){ w.cwd.push(f); expRender(); }
+              else if (f.kind === 'txt') openFileWith(f);
+              else notify('文件资源管理器', f.name, '已打开（模拟）');
+            }},
+            {label:'复制到剪贴板', cb(){ clipboard = {label:f.name, kind:f.kind, node:f}; notify('文件资源管理器', '已复制', f.name + ' — 可在桌面右键粘贴'); }},
+            {sep:true},
+            {label:'属性', cb(){ showModal({title:f.name + ' 属性', body:'类型: ' + f.kind + '\n位置: ' + pathText(w.cwd) + '\n卷: MKFS — 原型模拟', buttons:[{label:'确定', cls:'primary'}]}); }},
+          ]);
+        });
+      });
+    }
+    expRender();
+  },
+
+  terminal(body, w){
+    body.innerHTML = '<div class="term"><div class="t-out t-dim">NexOS Terminal — 输入 help 查看命令（原型模拟，接 kernel.cpp exec_command 通路）</div>' +
+      '<div class="term-input"><span>PS user@NexOS /&gt;</span><input autocomplete="off" spellcheck="false"></div></div>';
+    const term = body.querySelector('.term');
+    const inp = term.querySelector('input');
+    const out = (s, cls) => {
+      const d = el('div', 't-out' + (cls ? ' ' + cls : ''), term);
+      d.textContent = s;
+      term.scrollTop = term.scrollHeight;
+    };
+    inp.addEventListener('keydown', ev => {
+      if (ev.key !== 'Enter') return;
+      ev.stopPropagation();
+      const line = inp.value.trim();
+      inp.value = '';
+      out('PS user@NexOS /> ' + line, 't-cmd');
+      const [cmd, ...rest] = line.split(/\s+/);
+      const arg = rest.join(' ');
+      if (cmd === 'help') out('help  ls  cat <file>  date  echo <s>  notify  ai  clear\n（notify 触发真实通知，ai 唤起 AI 侧栏，cat 仅限根目录文本）');
+      else if (cmd === 'ls') out(FS_TREE.children.map(n => n.name + (n.kind === 'dir' ? '/' : '')).join('  '));
+      else if (cmd === 'cat'){
+        const f = FS_TREE.children.find(n => n.name === arg && n.kind === 'txt');
+        out(f ? f.body : 'cat: ' + (arg || '?') + ': 未找到（目录浏览请用文件资源管理器）');
+      }
+      else if (cmd === 'date') out(new Date().toLocaleString('zh-CN'));
+      else if (cmd === 'echo') out(arg || '');
+      else if (cmd === 'notify') { notify('终端', '命令完成', 'notify 命令已触发一条通知（Host.Notify → mforms_notify）'); }
+      else if (cmd === 'ai') openAI('');
+      else if (cmd === 'clear') { term.querySelectorAll('.t-out').forEach(x => x.remove()); }
+      else if (cmd !== '') out(cmd + ': 未找到命令（原型仅实现 help/ls/date/echo/notify/ai/clear）', 't-dim');
+    });
+  },
+
+  notepad(body, w){
+    body.innerHTML = '<div class="app-pad" style="gap:8px">' +
+      '<div class="app-row"><button class="btn primary np-save">保存</button>' +
+      '<span class="np-hint mono" style="color:var(--text-faint);font-size:11px">Ctrl+S 保存 · 有未保存更改时标题带 * · 关闭弹三选拦截 (G5)</span></div>' +
+      '<textarea class="np-area" spellcheck="false" placeholder="在此输入…（输入即置 dirty，触发关闭拦截）"></textarea></div>';
+    const area = body.querySelector('.np-area');
+    if (w.curFile) area.value = w.curFile.body;
+    area.addEventListener('input', () => { w.dirty = true; updateWinTitle(w); });
+    area.addEventListener('keydown', ev => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's'){
+        ev.preventDefault(); saveNotepad(w);
+      }
+      ev.stopPropagation();
+    });
+    body.querySelector('.np-save').addEventListener('click', () => saveNotepad(w));
+    if (w.curFile) w.dirty = true;   // 打开文件即视为已修改，便于演示拦截
+    updateWinTitle(w);
+  },
+
+  settings(body, w){
+    body.innerHTML = '<div class="app-pad">' +
+      '<div class="app-sec">个性化（原型演示 toggle / 滑条控件）</div>' +
+      '<div class="app-row"><span style="flex:1">窗口动画</span><div class="tgl on" data-k="anim"></div></div>' +
+      '<div class="app-row"><span style="flex:1">通知勿扰（与通知中心同步）</span><div class="tgl" data-k="dnd"></div></div>' +
+      '<div class="app-row"><span style="flex:1">青色强调（低饱和主题切换）</span><div class="tgl" data-k="hue"></div></div>' +
+      '<div class="app-row"><span style="flex:1">音量（与托盘同步）</span><input type="range" min="0" max="100" value="' + volume + '" data-k="vol" style="width:140px"></div>' +
+      '<div class="app-sec">说明</div>' +
+      '<div style="color:var(--text-dim);font-size:12px">真实内核中此页写 nexos.cfg（MFormsHost.write_file），重启保持。原型直接改运行时状态。</div></div>';
+    body.querySelector('[data-k=anim]').addEventListener('click', function(){
+      this.classList.toggle('on');
+      document.body.classList.toggle('no-anim', !this.classList.contains('on'));
+    });
+    body.querySelector('[data-k=dnd]').addEventListener('click', function(){
+      this.classList.toggle('on');
+      setDnd(this.classList.contains('on'));
+    });
+    body.querySelector('[data-k=hue]').addEventListener('click', function(){
+      this.classList.toggle('on');
+      document.documentElement.style.setProperty('--accent',
+        this.classList.contains('on') ? '#4fc9b0' : '#4f9cf9');
+      document.documentElement.style.setProperty('--accent-dim',
+        this.classList.contains('on') ? 'rgba(79,201,176,.16)' : 'rgba(79,156,249,.16)');
+    });
+    body.querySelector('[data-k=vol]').addEventListener('input', function(){ volume = +this.value; });
+  },
+
+  taskmgr(body, w){
+    body.innerHTML = '<div class="app-pad"><div class="app-sec">运行窗口（结束任务走 closeWindow — 真实联动）</div>' +
+      '<div class="tm-list" style="flex:1"></div></div>';
+    refreshTaskmgr();
+  },
+
+  calc(body, w){
+    body.innerHTML = '<div class="calc-disp">0</div><div class="calc-grid"></div>';
+    const disp = body.querySelector('.calc-disp');
+    const grid = body.querySelector('.calc-grid');
+    const keys = ['C','±','%','÷','7','8','9','×','4','5','6','−','1','2','3','+','0','.','='];
+    let a = null, op = null, fresh = true;
+    const show = v => { disp.textContent = v; };
+    keys.forEach(k => {
+      const b = el('div', 'calc-btn' + ('÷×−+='.includes(k) ? (k === '=' ? ' eq' : ' op') : ''), grid);
+      b.textContent = k;
+      if (k === '0') b.style.gridColumn = 'span 2';
+      b.addEventListener('click', () => {
+        const cur = disp.textContent;
+        if (k >= '0' && k <= '9'){ show(fresh || cur === '0' ? k : cur + k); fresh = false; }
+        else if (k === '.'){ if (!cur.includes('.')) show(cur + '.'); fresh = false; }
+        else if (k === 'C'){ a = null; op = null; fresh = true; show('0'); }
+        else if (k === '±'){ show(cur.startsWith('-') ? cur.slice(1) : '-' + cur); }
+        else if (k === '%'){ show(String(parseFloat(cur) / 100)); }
+        else if (k === '='){
+          if (op && a !== null){
+            const bv = parseFloat(cur); let r = 0;
+            if (op === '÷') r = bv === 0 ? NaN : a / bv;
+            else if (op === '×') r = a * bv;
+            else if (op === '−') r = a - bv;
+            else if (op === '+') r = a + bv;
+            show(Number.isInteger(r) ? String(r) : String(+r.toFixed(8)));
+            a = null; op = null; fresh = true;
+          }
+        } else { a = parseFloat(cur); op = k; fresh = true; }
+      });
+    });
+  },
+
+  control(body, w){
+    body.innerHTML = '<div class="app-pad"><div class="app-sec">分类</div><div class="cp-list"></div></div>';
+    const list = body.querySelector('.cp-list');
+    ['个性化','任务栏','显示','网络','账户'].forEach(c => {
+      const row = el('div', 'exp-row', list);
+      row.innerHTML = '<span class="exp-name">' + c + '</span><span class="exp-size">›</span>';
+      row.addEventListener('click', () => notify('控制面板', c, '子页设置（原型占位）— Shell.OpenSettings("' + c + '")'));
+    });
+    const btn = el('button', 'btn primary', body.querySelector('.app-pad'));
+    btn.textContent = '打开「设置」应用';
+    btn.addEventListener('click', () => createWindow('settings'));
+  },
+
+  browser(body, w){
+    body.innerHTML = '<div class="app-pad" style="gap:8px">' +
+      '<div class="app-row"><input class="br-url" style="flex:1" value="nexos://welcome" spellcheck="false"><button class="btn br-go">打开</button></div>' +
+      '<div class="br-page" style="flex:1;overflow:auto;background:#10161d;border:1px solid var(--border);border-radius:4px;padding:14px;font:12px/1.8 var(--mono);color:#9ec98f">NexOS Browser（原型模拟）\n\n真实内核：优先加载 WinPE 风格 PE 二进制 iexplore.exe，\n缺失时回退托管 BrowserApp（图标不死路）。\nHTTP 走 net.cpp 栈 → MFormsHost.http_get 同步 GET。\n\n修改地址栏回车查看模拟请求。</div></div>';
+    const page = body.querySelector('.br-page');
+    const url = body.querySelector('.br-url');
+    const go = () => {
+      page.textContent += '\n> GET ' + url.value + ' → 200 OK (simulated, ' + (64 + (url.value.length % 200)) + ' bytes)';
+      page.scrollTop = page.scrollHeight;
+    };
+    body.querySelector('.br-go').addEventListener('click', go);
+    url.addEventListener('keydown', ev => { ev.stopPropagation(); if (ev.key === 'Enter') go(); });
+  },
+
+  memopt(body, w){
+    body.innerHTML = '<div class="app-pad"><div class="app-row"><span style="flex:1">托管堆压力</span><span class="mo-pct mono">64%</span></div>' +
+      '<div style="height:6px;background:#2a3644;border-radius:3px;overflow:hidden"><div class="mo-bar" style="height:100%;width:64%;background:var(--accent);transition:width .8s"></div></div>' +
+      '<button class="btn primary mo-go" style="align-self:flex-start">优化内存</button>' +
+      '<div style="color:var(--text-dim);font-size:12px">对应 MFormsHost.optimize_memory / mforms_heap_pct（MiniCLR 堆每帧回卷）。</div></div>';
+    body.querySelector('.mo-go').addEventListener('click', () => {
+      const bar = body.querySelector('.mo-bar'), pct = body.querySelector('.mo-pct');
+      let p = 64;
+      const iv = setInterval(() => {
+        p -= 4;
+        if (p <= 21){ p = 21; clearInterval(iv);
+          notify('内存优化器', '优化完成', '托管堆压力 64% → 21%');
+        }
+        bar.style.width = p + '%'; pct.textContent = p + '%';
+      }, 90);
+    });
+  },
+
+  aiwiz(body, w){
+    body.innerHTML = '<div class="app-pad"><div class="app-sec">AI 一键开启向导</div>' +
+      '<div style="color:var(--text-dim);font-size:12px;line-height:1.8">本地 GGUF 推理（Qwen2.5-0.5B 已验证）。\n开启后桌面出现 AI halo，Ctrl+K 可直接问 AI。</div>' +
+      '<button class="btn primary aw-go" style="align-self:flex-start">一键启用 AI</button></div>';
+    body.querySelector('.aw-go').addEventListener('click', function(){
+      this.textContent = '启用中…';
+      setTimeout(() => {
+        this.textContent = '已启用 ✓';
+        notify('AI 设置向导', 'AI 已启用', '本地 GGUF 引擎就绪 — Ctrl+K 或任务栏 AI 图标唤起');
+        $('tray-ai').classList.add('tray-ai');
+      }, 900);
+    });
+  },
+
+  about(body, w){
+    body.innerHTML = '<div class="app-pad"><div class="app-sec">系统信息</div>' +
+      '<div class="tp-line"><span>系统</span><b>NexOS 2.0（桌面交互 2.0 原型）</b></div>' +
+      '<div class="tp-line"><span>内核</span><b>x86_64 · MiniCLR 托管壳</b></div>' +
+      '<div class="tp-line"><span>合成器</span><b>gui_legacy.cpp · 双缓冲 + 脏矩形</b></div>' +
+      '<div class="tp-line"><span>策划书</span><b>docs/桌面交互2.0-策划书.md</b></div>' +
+      '<div class="tp-line"><span>本原型</span><b>prototypes/html/desktop20.html · 2026-11-15</b></div></div>';
+  },
+
+  /* ========== Word：execCommand 富文本 + A4 纸张模拟 ========== */
+  word(body, w){
+    if (w.withFile) w.curFile = w.withFile;
+    body.innerHTML = '<div class="app-pad word-pad">' +
+      '<div class="wd-toolbar">' +
+      '<select class="wd-fs"><option value="1">小</option><option value="2">中</option><option value="3" selected>标准</option><option value="4">大</option><option value="5">特大</option><option value="6">标题</option><option value="7">巨幅</option></select>' +
+      '<button data-cmd="bold"><b>B</b></button>' +
+      '<button data-cmd="italic"><i>I</i></button>' +
+      '<button data-cmd="underline"><u>U</u></button>' +
+      '<button data-cmd="justifyLeft" title="左对齐">⇤</button>' +
+      '<button data-cmd="justifyCenter" title="居中">⇔</button>' +
+      '<button data-cmd="justifyRight" title="右对齐">⇥</button>' +
+      '<button data-cmd="insertUnorderedList" title="项目符号">≡ 列表</button>' +
+      '<button class="wd-save" style="margin-left:auto;color:#a8ccf5;border-color:var(--accent)">保存</button></div>' +
+      '<div class="wd-page" contenteditable="true" spellcheck="false"></div>' +
+      '<div class="wd-status mono"></div></div>';
+    const page = body.querySelector('.wd-page');
+    const status = body.querySelector('.wd-status');
+    if (w.curFile && w.curFile.body) page.innerHTML = w.curFile.body;
+    else page.innerHTML = '<h1>无标题文档</h1><p>在此输入 — <b>加粗</b>、<i>斜体</i>、<u>下划线</i> 均可用工具栏控制，选中文字后点字号切换大小。</p><p>保存后写回 MKFS 卷（write_file icall 语义），可从文件资源管理器 docs 文件夹再次双击打开。</p>';
+    const stat = () => { status.textContent = '字数 ' + page.innerText.replace(/\s/g, '').length + ' · A4 纸张模拟 · execCommand 富文本'; };
+    body.querySelectorAll('.wd-toolbar button[data-cmd]').forEach(b => {
+      b.addEventListener('click', () => {
+        page.focus();
+        document.execCommand(b.dataset.cmd, false, null);
+        w.dirty = true; updateWinTitle(w);
+      });
+    });
+    body.querySelector('.wd-fs').addEventListener('change', function(){
+      page.focus();
+      document.execCommand('fontSize', false, this.value);
+      w.dirty = true; updateWinTitle(w);
+    });
+    page.addEventListener('input', () => { w.dirty = true; updateWinTitle(w); stat(); });
+    page.addEventListener('keydown', ev => ev.stopPropagation());
+    body.querySelector('.wd-save').addEventListener('click', () => {
+      const html = page.innerHTML;
+      if (w.curFile) w.curFile.body = html;
+      else w.curFile = fsAddFile('文档.docx', 'docx', html);
+      w.dirty = false; updateWinTitle(w);
+      notify('Word 文档', '已保存', w.curFile.name + ' → MKFS 卷（write_file icall）');
+    });
+    stat();
+  },
+
+  /* ========== Excel：公式栏 + 网格 + 引用/SUM/AVG/MIN/MAX 求值 ========== */
+  excel(body, w){
+    const COLS = ['A','B','C','D','E','F'], ROWS = 15;
+    w.xlCells = {};
+    if (w.withFile){
+      w.curFile = w.withFile;
+      if (w.withFile.data) Object.keys(w.withFile.data).forEach(r => { w.xlCells[r] = {raw:String(w.withFile.data[r])}; });
+    }
+    w.xlSel = 'A1';
+    let tbl = '<table class="xl-grid"><thead><tr><th style="min-width:34px"></th>';
+    COLS.forEach(c => { tbl += '<th>' + c + '</th>'; });
+    tbl += '</tr></thead><tbody>';
+    for (let r = 1; r <= ROWS; r++){
+      tbl += '<tr><td class="xl-rowh">' + r + '</td>';
+      COLS.forEach(c => { tbl += '<td contenteditable="true" spellcheck="false" data-ref="' + c + r + '"></td>'; });
+      tbl += '</tr>';
+    }
+    tbl += '</tbody></table>';
+    body.innerHTML = '<div style="display:flex;flex-direction:column;height:100%">' +
+      '<div class="xl-bar"><div class="xl-ref"></div><input class="xl-fx" placeholder="公式：=B2-C2 · =SUM(B2:B6) · =AVG(B2:B6)（Enter 提交）" spellcheck="false">' +
+      '<button class="btn xl-save">保存</button></div>' +
+      tbl + '<div class="xl-status mono"></div></div>';
+    const fx = body.querySelector('.xl-fx');
+    const refBox = body.querySelector('.xl-ref');
+    const status = body.querySelector('.xl-status');
+    const tds = Array.from(body.querySelectorAll('td[data-ref]'));
+    const tdOf = ref => body.querySelector('[data-ref="' + ref + '"]');
+    function updateSelInfo(){
+      refBox.textContent = w.xlSel;
+      const cell = w.xlCells[w.xlSel];
+      fx.value = cell ? cell.raw : '';
+      status.textContent = w.xlSel + ' · ' + (cell ? ('raw: ' + cell.raw) : '空单元格') + ' · 支持引用与 SUM/AVG/MIN/MAX';
+    }
+    function selectRef(ref){        // 点击选中：公式单元格回填 raw 进入编辑态
+      w.xlSel = ref;
+      tds.forEach(t => t.classList.toggle('xl-sel', t.dataset.ref === ref));
+      const cell = w.xlCells[ref];
+      if (cell) tdOf(ref).textContent = cell.raw;
+      updateSelInfo();
+    }
+    tds.forEach(td => {
+      td.addEventListener('focus', () => selectRef(td.dataset.ref));
+      td.addEventListener('blur', () => {        // 提交：此刻 textContent 即 raw（公式或值）
+        const ref = td.dataset.ref;
+        const raw = td.textContent.trim();
+        if (raw === '') delete w.xlCells[ref];
+        else w.xlCells[ref] = {raw:raw};
+        xlRecalc(w);
+        w.dirty = true; updateWinTitle(w);
+        updateSelInfo();
+      });
+      td.addEventListener('keydown', function(ev){
+        ev.stopPropagation();
+        if (ev.key === 'Enter'){ ev.preventDefault(); this.blur(); }
+        if (ev.key === 'Escape'){ ev.preventDefault(); this.blur(); }
+      });
+    });
+    fx.addEventListener('keydown', function(ev){
+      ev.stopPropagation();
+      if (ev.key === 'Enter'){
+        const ref = w.xlSel;
+        if (this.value.trim() === '') delete w.xlCells[ref];
+        else w.xlCells[ref] = {raw:this.value.trim()};
+        xlRecalc(w);
+        w.dirty = true; updateWinTitle(w);
+      }
+    });
+    body.querySelector('.xl-save').addEventListener('click', () => {
+      if (!w.curFile) w.curFile = fsAddFile('表格.xlsx', 'xlsx', {});
+      w.curFile.data = {};
+      Object.keys(w.xlCells).forEach(r => { w.curFile.data[r] = w.xlCells[r].raw; });
+      w.dirty = false; updateWinTitle(w);
+      notify('Excel 表格', '已保存', w.curFile.name + ' · ' + Object.keys(w.xlCells).length + ' 个单元格 → MKFS 卷');
+    });
+    Object.keys(w.xlCells).forEach(ref => {
+      const td = tdOf(ref);
+      if (td) td.textContent = w.xlCells[ref].raw;
+    });
+    xlRecalc(w);
+    selectRef('A1');
+  },
+
+  /* ========== PPT：缩略侧栏 + 画布编辑 + 三套主题 + 全屏放映 ========== */
+  ppt(body, w){
+    if (w.withFile){
+      w.curFile = w.withFile;
+      w.slides = (w.withFile.data || []).map(s => ({title:s.title, body:s.body}));
+    }
+    if (!w.slides || !w.slides.length){
+      w.slides = [{title:'新演示文稿', body:'双击标题或正文直接编辑\n工具栏：新页 / 删除 / 主题 / ▶ 放映'}];
+    }
+    w.pptIdx = 0;
+    w.pptTheme = 0;
+    body.innerHTML = '<div style="display:flex;flex-direction:column;height:100%">' +
+      '<div class="ppt-toolbar"><button class="btn ppt-add">+ 新页</button>' +
+      '<button class="btn danger ppt-del">删除本页</button>' +
+      '<button class="btn ppt-theme">切换主题</button>' +
+      '<button class="btn ppt-save">保存</button>' +
+      '<button class="btn primary ppt-play">▶ 放映</button>' +
+      '<span class="ppt-page"></span></div>' +
+      '<div class="ppt-main"><div class="ppt-side"></div>' +
+      '<div class="ppt-stage"><div class="ppt-canvas theme0">' +
+      '<div class="ppt-title" contenteditable="true" spellcheck="false"></div>' +
+      '<div class="ppt-body" contenteditable="true" spellcheck="false"></div>' +
+      '</div></div></div></div>';
+    const canvas = body.querySelector('.ppt-canvas');
+    const tt = canvas.querySelector('.ppt-title');
+    const tb = canvas.querySelector('.ppt-body');
+    const commit = () => {
+      const s = w.slides[w.pptIdx];
+      if (s){ s.title = tt.textContent.trim(); s.body = tb.textContent; }
+    };
+    function render(){
+      const side = body.querySelector('.ppt-side');
+      side.innerHTML = '';
+      w.slides.forEach((s, i) => {
+        const th = el('div', 'ppt-thumb' + (i === w.pptIdx ? ' on' : ''), side);
+        th.textContent = (i + 1) + ' · ' + (s.title || '（无标题）');
+        th.addEventListener('click', () => { commit(); w.pptIdx = i; render(); });
+      });
+      const s = w.slides[w.pptIdx] || {title:'', body:''};
+      tt.textContent = s.title;
+      tb.textContent = s.body;
+      canvas.className = 'ppt-canvas theme' + w.pptTheme;
+      body.querySelector('.ppt-page').textContent = (w.pptIdx + 1) + ' / ' + w.slides.length;
+    }
+    tt.addEventListener('input', () => { commit(); w.dirty = true; updateWinTitle(w); });
+    tb.addEventListener('input', () => { commit(); w.dirty = true; updateWinTitle(w); });
+    tt.addEventListener('keydown', ev => ev.stopPropagation());
+    tb.addEventListener('keydown', ev => ev.stopPropagation());
+    body.querySelector('.ppt-add').addEventListener('click', () => {
+      commit();
+      w.slides.push({title:'新幻灯片', body:''});
+      w.pptIdx = w.slides.length - 1;
+      render(); w.dirty = true; updateWinTitle(w);
+    });
+    body.querySelector('.ppt-del').addEventListener('click', () => {
+      if (w.slides.length <= 1) return;
+      commit();
+      w.slides.splice(w.pptIdx, 1);
+      w.pptIdx = Math.max(0, w.pptIdx - 1);
+      render(); w.dirty = true; updateWinTitle(w);
+    });
+    body.querySelector('.ppt-theme').addEventListener('click', () => { w.pptTheme = (w.pptTheme + 1) % 3; render(); });
+    body.querySelector('.ppt-play').addEventListener('click', () => { commit(); ssOpen(w.slides, w.pptIdx, w.pptTheme); });
+    body.querySelector('.ppt-save').addEventListener('click', () => {
+      commit();
+      if (!w.curFile) w.curFile = fsAddFile('演示.pptx', 'pptx', []);
+      w.curFile.data = w.slides.map(s => ({title:s.title, body:s.body}));
+      w.dirty = false; updateWinTitle(w);
+      notify('PPT 演示', '已保存', w.curFile.name + ' · ' + w.slides.length + ' 页 → MKFS 卷');
+    });
+    render();
+  },
+
+  /* ========== Markdown：左编辑右预览（自研 mini 渲染器，HTML 转义防注入） ========== */
+  markdown(body, w){
+    if (w.withFile) w.curFile = w.withFile;
+    body.innerHTML = '<div style="display:flex;flex-direction:column;height:100%">' +
+      '<div class="md-bar"><button data-ins-key="h1">H1</button><button data-ins-key="h2">H2</button><button data-ins-key="h3">H3</button>' +
+      '<button data-ins-key="bold"><b>B</b></button><button data-ins-key="code">&lt;/&gt;</button>' +
+      '<button data-ins-key="list">列表</button><button data-ins-key="fence">代码块</button>' +
+      '<button class="md-save">保存</button></div>' +
+      '<div class="md-wrap"><textarea class="md-ed" spellcheck="false"></textarea><div class="md-view"></div></div>' +
+      '<div class="wd-status mono"></div></div>';
+    const ed = body.querySelector('.md-ed');
+    const view = body.querySelector('.md-view');
+    const status = body.querySelector('.wd-status');
+    if (w.curFile && w.curFile.body) ed.value = w.curFile.body;
+    else ed.value = '# Markdown 编辑器\n\n左侧编辑，**右侧实时预览**。\n\n## 语法支持\n- `行内代码`\n- **粗体** 与 *斜体*\n- [链接](nexos://local)\n\n```\nconst os = "NexOS";\n```\n\n> 引用：纯文本双向编辑\n\n---\n\n保存写回 MKFS 卷，可从资源管理器 docs 文件夹再次打开。';
+    const render = () => {
+      view.innerHTML = renderMD(ed.value);
+      status.textContent = ed.value.length + ' 字符 · ' + ed.value.split('\n').length + ' 行 · 保存 write_file → MKFS';
+    };
+    ed.addEventListener('input', () => { w.dirty = true; updateWinTitle(w); render(); });
+    ed.addEventListener('keydown', ev => ev.stopPropagation());
+    body.querySelectorAll('[data-ins-key]').forEach(b => {
+      b.addEventListener('click', () => {
+        const ins = MD_INS[b.dataset.insKey] || '';
+        const pos = ed.selectionStart || 0;
+        const end = ed.selectionEnd || pos;
+        ed.value = ed.value.slice(0, pos) + ins + ed.value.slice(end);
+        ed.focus();
+        ed.selectionStart = ed.selectionEnd = pos + ins.length;
+        render(); w.dirty = true; updateWinTitle(w);
+      });
+    });
+    body.querySelector('.md-save').addEventListener('click', () => {
+      if (w.curFile) w.curFile.body = ed.value;
+      else w.curFile = fsAddFile('笔记.md', 'md', ed.value);
+      w.dirty = false; updateWinTitle(w);
+      notify('Markdown', '已保存', w.curFile.name + ' → MKFS 卷（write_file icall）');
+    });
+    render();
+  },
+};
+
+/* ---------- 办公工具辅助：markdown 渲染 / excel 求值 / PPT 放映层 ---------- */
+const MD_INS = {h1:'# ', h2:'## ', h3:'### ', bold:'**粗体**', code:'`code`', list:'\n- 项目\n', fence:'\n```\n代码块\n```\n'};
+function escHtml(s){
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+function mdInline(s){
+  return s
+    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+    .replace(/\*([^*]+)\*/g, '<i>$1</i>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" onclick="return false">$1</a>');
+}
+function renderMD(src){
+  const lines = escHtml(src).split('\n');
+  let html = '', inCode = false, codeBuf = [], inList = false, inQuote = false;
+  const closeList = () => { if (inList){ html += '</ul>'; inList = false; } };
+  const closeQuote = () => { if (inQuote){ html += '</blockquote>'; inQuote = false; } };
+  lines.forEach(line => {
+    if (line.trim().slice(0, 3) === '```'){
+      if (inCode){ html += '<pre class="md-code">' + codeBuf.join('\n') + '</pre>'; codeBuf = []; inCode = false; }
+      else { closeList(); closeQuote(); inCode = true; }
+      return;
+    }
+    if (inCode){ codeBuf.push(line); return; }
+    const t = line.trim();
+    if (/^#{1,3} /.test(t)){
+      closeList(); closeQuote();
+      const lv = t.match(/^#+/)[0].length;
+      html += '<h' + lv + '>' + mdInline(t.slice(lv + 1)) + '</h' + lv + '>';
+    } else if (/^[-*] /.test(t)){
+      closeQuote();
+      if (!inList){ html += '<ul>'; inList = true; }
+      html += '<li>' + mdInline(t.slice(2)) + '</li>';
+    } else if (t.slice(0, 1) === '>'){
+      closeList();
+      if (!inQuote){ html += '<blockquote>'; inQuote = true; }
+      html += '<p>' + mdInline(t.slice(1)) + '</p>';
+    } else if (t === '---' || t === '***'){
+      closeList(); closeQuote();
+      html += '<hr>';
+    } else if (t === ''){
+      closeList(); closeQuote();
+    } else {
+      closeList(); closeQuote();
+      html += '<p>' + mdInline(t) + '</p>';
+    }
+  });
+  if (inCode) html += '<pre class="md-code">' + codeBuf.join('\n') + '</pre>';
+  closeList(); closeQuote();
+  return html;
+}
+function xlRange(a, b, get){
+  const c1 = a.charCodeAt(0), c2 = b.charCodeAt(0);
+  const r1 = parseInt(a.slice(1), 10), r2 = parseInt(b.slice(1), 10);
+  const out = [];
+  for (let c = Math.min(c1, c2); c <= Math.max(c1, c2); c++){
+    for (let r = Math.min(r1, r2); r <= Math.max(r1, r2); r++){
+      const v = parseFloat(get(String.fromCharCode(c) + r));
+      if (!isNaN(v)) out.push(v);
+    }
+  }
+  return out;
+}
+function xlEval(raw, get){
+  if (typeof raw !== 'string' || raw.charAt(0) !== '=') return raw;
+  let expr = raw.slice(1).toUpperCase();
+  expr = expr.replace(/(SUM|AVG|MIN|MAX)\(([A-F][0-9]{1,2}):([A-F][0-9]{1,2})\)/g, function(_, fn, a, b){
+    const vals = xlRange(a, b, get);
+    if (!vals.length) return '0';
+    if (fn === 'SUM') return String(vals.reduce((s, v) => s + v, 0));
+    if (fn === 'AVG') return String(vals.reduce((s, v) => s + v, 0) / vals.length);
+    if (fn === 'MIN') return String(Math.min.apply(null, vals));
+    return String(Math.max.apply(null, vals));
+  });
+  expr = expr.replace(/\b([A-F])([0-9]{1,2})\b/g, function(_, c, r){
+    return String(parseFloat(get(c + r)) || 0);
+  });
+  if (!/^[0-9+\-*/(). ]+$/.test(expr)) return '#ERR';
+  try {
+    const v = Function('return (' + expr + ')')();
+    if (typeof v === 'number' && isFinite(v)) return +v.toFixed(4);
+    return '#ERR';
+  } catch (e) { return '#ERR'; }
+}
+function xlRecalc(w){
+  const cells = w.xlCells || {};
+  const cache = {};
+  const get = (ref, depth) => {
+    if (cache[ref] !== undefined) return cache[ref];
+    const cell = cells[ref];
+    if (!cell) return 0;
+    const v = (depth || 0) > 8 ? '#ERR' : xlEval(cell.raw, r => get(r, (depth || 0) + 1));
+    const num = parseFloat(v);
+    cache[ref] = isNaN(num) ? 0 : num;
+    return cache[ref];
+  };
+  Object.keys(cells).forEach(ref => {
+    const td = w.body.querySelector('[data-ref="' + ref + '"]');
+    if (!td) return;
+    const v = xlEval(cells[ref].raw, r => get(r, 0));
+    td.textContent = v;
+    td.classList.toggle('xl-formula', cells[ref].raw.charAt(0) === '=');
+  });
+}
+let slideshowOn = false, ssSlides = [], ssIdx = 0;
+function ssOpen(slides, idx, theme){
+  ssSlides = slides;
+  ssIdx = clamp(idx, 0, slides.length - 1);
+  slideshowOn = true;
+  $('slideshow').className = 'open ss-theme' + (theme || 0);
+  ssRender();
+}
+function ssRender(){
+  const s = ssSlides[ssIdx] || {title:'', body:''};
+  $('slideshow').querySelector('.ss-title').textContent = s.title;
+  $('slideshow').querySelector('.ss-body').textContent = s.body;
+  $('slideshow').querySelector('.ss-foot').textContent = '← → 翻页 · ESC 退出 · ' + (ssIdx + 1) + ' / ' + ssSlides.length;
+}
+function ssNext(d){
+  ssIdx = clamp(ssIdx + d, 0, ssSlides.length - 1);
+  ssRender();
+}
+function ssClose(){
+  slideshowOn = false;
+  $('slideshow').className = '';
+}
+$('slideshow').addEventListener('click', ev => { if (!ev.target.closest('.ss-stage')) ssClose(); });
+
+function saveNotepad(w){
+  w.dirty = false;
+  if (w.curFile && w.body){
+    const area = w.body.querySelector('.np-area');
+    if (area) w.curFile.body = area.value;
+  }
+  notify('记事本', '已保存', (w.curFile ? w.curFile.name : '无标题') + ' → MKFS 卷（write_file icall）');
+  updateWinTitle(w);
+}
+function openNotepadWith(f){
+  const w = createWindow('notepad');
+  if (!w) return;
+  w.curFile = f;
+  const area = w.body.querySelector('.np-area');
+  if (area){ area.value = f.body || ''; w.dirty = true; updateWinTitle(w); }
+}
+/* 按文件类型分发到对应办公应用（.md/.docx/.xlsx/.pptx → 专属编辑器，其余 → 记事本） */
+function openFileWith(node){
+  if (!node) return;
+  const map = {md:'markdown', docx:'word', xlsx:'excel', pptx:'ppt'};
+  const app = map[node.kind];
+  if (app) createWindow(app, {withFile:node});
+  else openNotepadWith(node);
+}
+function fsAddFile(name, kind, payload){
+  const n = {name:name, kind:kind};
+  if (kind === 'xlsx' || kind === 'pptx') n.data = payload;
+  else n.body = payload;
+  FS_TREE.children.push(n);
+  return n;
+}
+
+/* ---------- 任务栏渲染（G8：右键菜单在 PART4 绑定） ---------- */
+function refreshTaskbar(){
+  const box = $('tb-pins');
+  if (!box.children.length){
+    TASKBAR_PINS.forEach(key => {
+      const app = APPS[key];
+      const d = el('div', 'tb-ico', box);
+      d.dataset.app = key;
+      d.title = app.zh;
+      d.innerHTML = iconBlockHTML({text:app.letter, color:app.color}, false) +
+        '<div class="tb-dot"></div><div class="tb-badge" style="display:none"></div>';
+    });
+  }
+  Array.from(box.children).forEach(d => {
+    const key = d.dataset.app;
+    const n = appCount(key);
+    const dot = d.querySelector('.tb-dot');
+    const badge = d.querySelector('.tb-badge');
+    dot.style.display = n ? 'block' : 'none';
+    dot.classList.toggle('act', n > 0 && zStack.length && wins.get(activeWinId()) && wins.get(activeWinId()).appKey === key);
+    if (n > 1){ badge.style.display = 'block'; badge.textContent = n; }
+    else badge.style.display = 'none';
+  });
+}
+
+function refreshTaskmgr(){
+  wins.forEach(w => {
+    if (w.appKey !== 'taskmgr') return;
+    const list = w.body.querySelector('.tm-list');
+    if (!list) return;
+    list.innerHTML = '';
+    wins.forEach(x => {
+      if (x.appKey === 'taskmgr') return;
+      const row = el('div', 'tm-row', list);
+      const app = APPS[x.appKey];
+      row.innerHTML = iconBlockHTML({text:app.letter, color:app.color}, true) +
+        '<span class="tm-name">' + x.title + '</span>' +
+        '<span class="tm-state">' + (x.min ? 'minimized' : (zStack[zStack.length - 1] === x.id ? 'active' : 'running')) + '</span>';
+      const btn = el('button', 'btn danger', row);
+      btn.textContent = '结束任务';
+      btn.style.marginLeft = 'auto';
+      btn.addEventListener('click', () => closeWindow(x.id, {force:true}));
+    });
+    if (!list.children.length) list.innerHTML = '<div class="np-empty">没有其他运行中的窗口</div>';
+  });
+}
+
+function refreshAll(){
+  refreshTaskbar();
+  refreshTaskmgr();
+}
+
+/* ---------- 时钟 ---------- */
+function clockTick(){
+  const d = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  $('clk-time').textContent = pad(d.getHours()) + ':' + pad(d.getMinutes());
+  $('clk-date').textContent = d.getFullYear() + '/' + pad(d.getMonth() + 1) + '/' + pad(d.getDate());
+  const wk = ['日','一','二','三','四','五','六'];
+  $('lk-clock').textContent = pad(d.getHours()) + ':' + pad(d.getMinutes());
+  $('lk-date').textContent = d.getFullYear() + '年' + pad(d.getMonth() + 1) + '月' + pad(d.getDate()) + '日 · 星期' + wk[d.getDay()];
+}
+
+/* ============================================================
+   PART 3  手势状态机 / Snap / Snap Layouts / Alt+Q 切换器
+   一次只允许一个手势（策划书 §4.6 g_gesture）
+   ============================================================ */
+const MIN_W = 320, MIN_H = 200;   // resize 最小尺寸（策划书 §4.1 W1）
+
+function snapZoneRect(zone){
+  const W = VW(), H = VH();
+  if (zone === 'left') return {x:0, y:0, w:W/2, h:H};
+  if (zone === 'right') return {x:W/2, y:0, w:W/2, h:H};
+  if (zone === 'max') return {x:0, y:0, w:W, h:H};
+  if (zone === 'tl') return {x:0, y:0, w:W/2, h:H/2};
+  if (zone === 'tr') return {x:W/2, y:0, w:W/2, h:H/2};
+  if (zone === 'bl') return {x:0, y:H/2, w:W/2, h:H/2};
+  if (zone === 'br') return {x:W/2, y:H/2, w:W/2, h:H/2};
+  return null;
+}
+function detectSnapZone(mx, my){
+  const W = VW(), H = VH();
+  if (mx < 12 && my < 12) return 'tl';
+  if (mx > W - 12 && my < 12) return 'tr';
+  if (mx < 12 && my > H - 12) return 'bl';
+  if (mx > W - 12 && my > H - 12) return 'br';
+  if (mx < 10) return 'left';
+  if (mx > W - 10) return 'right';
+  if (my < 8) return 'max';
+  return null;
+}
+const ZONE_LABEL = {left:'半屏 · 左', right:'半屏 · 右', max:'最大化', tl:'四分之一 · 左上', tr:'四分之一 · 右上', bl:'四分之一 · 左下', br:'四分之一 · 右下'};
+
+function showSnapPreview(zone){
+  const p = $('snap-preview');
+  const r = snapZoneRect(zone);
+  if (!r){ hideSnapPreview(); return; }
+  p.style.display = 'block';
+  p.style.left = r.x + 'px'; p.style.top = r.y + 'px';
+  p.style.width = r.w + 'px'; p.style.height = r.h + 'px';
+  p.querySelector('.sp-label').textContent = ZONE_LABEL[zone] || zone;
+}
+function hideSnapPreview(){ $('snap-preview').style.display = 'none'; }
+
+/* ---------- Snap Layouts 弹层（G1 系列 · 悬停最大化按钮 500ms） ---------- */
+let slTimer = null, slWinId = -1;
+const SL_LAYOUTS = [
+  {name:'两栏', cols:'1fr 1fr', rows:'1fr', cells:[['left','right']]},
+  {name:'三栏', cols:'1fr 1fr 1fr', rows:'1fr', cells:[['t1','t2','t3']]},
+  {name:'四宫格', cols:'1fr 1fr', rows:'1fr 1fr', cells:[['tl','tr'],['bl','br']]},
+  {name:'全屏', cols:'1fr', rows:'1fr', cells:[['max']]},
+];
+function slRectFor(zone){
+  const W = VW(), H = VH();
+  if (zone === 't1') return {x:0, y:0, w:W/3, h:H};
+  if (zone === 't2') return {x:W/3, y:0, w:W/3, h:H};
+  if (zone === 't3') return {x:W*2/3, y:0, w:W/3, h:H};
+  return snapZoneRect(zone);
+}
+function openSnapLayouts(w, anchorRect){
+  slWinId = w.id;
+  const grid = $('sl-grid');
+  grid.innerHTML = '';
+  SL_LAYOUTS.forEach(lay => {
+    const box = el('div', 'sl-lay', grid);
+    box.title = lay.name;
+    box.style.gridTemplateColumns = lay.cols;
+    box.style.gridTemplateRows = lay.rows;
+    lay.cells.flat().forEach(zone => {
+      const cell = el('div', 'sl-cell', box);
+      cell.dataset.zone = zone;
+    });
+  });
+  const sp = $('snaplayers');
+  sp.classList.add('open');
+  const bw = sp.offsetWidth || 420;
+  sp.style.left = clamp(anchorRect.x + anchorRect.w / 2 - bw / 2, 8, VW() - bw - 8) + 'px';
+  sp.style.top = (anchorRect.y + anchorRect.h + 6) + 'px';
+}
+function closeSnapLayouts(){
+  slWinId = -1;
+  $('snaplayers').classList.remove('open');
+}
+function commitSnap(zone, id){
+  const w = wins.get(id);
+  if (!w) return;
+  const r = slRectFor(zone);
+  if (!r) return;
+  if (!w.restore) w.restore = {x:w.x, y:w.y, w:w.w, h:w.h};
+  w.maxed = (zone === 'max');
+  w.vmaxed = false;
+  applyRect(w, r, true);
+  focusWin(w.id);
+}
+$('sl-grid').addEventListener('click', ev => {
+  const cell = ev.target.closest('.sl-cell');
+  if (cell && slWinId > 0){ commitSnap(cell.dataset.zone, slWinId); }
+  closeSnapLayouts();
+});
+$('snaplayers').addEventListener('mouseleave', closeSnapLayouts);
+$('snaplayers').addEventListener('mouseenter', () => { if (slTimer) clearTimeout(slTimer); });
+
+/* ---------- Alt+Q 任务切换器（G2 · 语义模拟 Alt+Tab） ---------- */
+function swOpen(){
+  const list = zStack.slice().reverse();
+  if (!list.length) return;
+  switcher = {list:list, idx:list.length > 1 ? 1 : 0};
+  swRender();
+  $('alttab').classList.add('open');
+}
+function swRender(){
+  if (!switcher) return;
+  const box = $('at-list');
+  box.innerHTML = '';
+  switcher.list.forEach((id, i) => {
+    const w = wins.get(id);
+    if (!w) return;
+    const app = APPS[w.appKey];
+    const d = el('div', 'at-item' + (i === switcher.idx ? ' on' : ''), box);
+    d.innerHTML = iconBlockHTML({text:app.letter, color:app.color}, false) +
+      '<div class="at-name">' + w.title + '</div>';
+    d.addEventListener('click', () => {
+      switcher.idx = i;
+      swCommit();
+    });
+  });
+}
+function swMove(delta){
+  if (!switcher) return;
+  const n = switcher.list.length;
+  if (!n) return;
+  switcher.idx = (switcher.idx + delta + n) % n;
+  swRender();
+}
+function swCommit(){
+  if (!switcher) return;
+  const target = switcher.list[switcher.idx];
+  switcher = null;
+  $('alttab').classList.remove('open');
+  const w = wins.get(target);
+  if (!w) return;
+  if (w.ws !== workspace) setWorkspace(w.ws, target.id);
+  else focusWin(target.id);
+}
+function swCancel(){
+  switcher = null;
+  $('alttab').classList.remove('open');
+}
+
+/* ---------- 桌面图标：网格吸附（G9） ---------- */
+function gridFree(gx, gy, excludeIdx){
+  if (gx < 0 || gy < 0 || gx > 11 || gy > 5) return false;
+  return !icons.some((ic, i) => i !== excludeIdx && ic.gx === gx && ic.gy === gy);
+}
+function nearestFreeCell(gx, gy, excludeIdx){
+  if (gridFree(gx, gy, excludeIdx)) return {gx, gy};
+  for (let r = 1; r <= 8; r++){
+    for (let dy = -r; dy <= r; dy++){
+      for (let dx = -r; dx <= r; dx++){
+        if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+        if (gridFree(gx + dx, gy + dy, excludeIdx)) return {gx:gx + dx, gy:gy + dy};
+      }
+    }
+  }
+  return null;
+}
+
+/* ---------- 图标重命名（F2，走 mforms_desktop_key 通道语义） ---------- */
+function iconRename(idx){
+  const node = $('icons').children[idx];
+  if (!node) return;
+  const label = node.querySelector('.icn-label');
+  label.innerHTML = '';
+  const inp = el('input', '', label);
+  inp.value = icons[idx].label;
+  inp.focus(); inp.select();
+  let done = false;
+  const commit = () => {
+    if (done) return;
+    done = true;
+    const v = inp.value.trim();
+    if (v) icons[idx].label = v;
+    renderIcons();
+  };
+  inp.addEventListener('keydown', ev => {
+    ev.stopPropagation();
+    if (ev.key === 'Enter') commit();
+    if (ev.key === 'Escape'){ done = true; renderIcons(); }
+  });
+  inp.addEventListener('blur', commit);
+  inp.addEventListener('dblclick', ev => ev.stopPropagation());
+}
+
+/* ---------- 图标启动 ---------- */
+function launchIcon(ic){
+  if (ic.type === 'app') createWindow(ic.ref);
+  else if (ic.type === 'file') openNotepadWith(ic.ref);
+  else if (ic.ref) createWindow('explorer', {atDir:ic.ref});
+  else notify('桌面', ic.label, '系统文件夹（原型占位）— enter_path icall 语义');
+}
+
+/* ---------- 图标键盘导航（策划书 §4.5 / §5.4） ---------- */
+function iconKeyNav(key, ctrl){
+  if (!icons.length) return;
+  if (ctrl && key.toLowerCase() === 'a'){
+    iconSel = new Set(icons.map(ic => ic.id));
+    renderIcons();
+    return;
+  }
+  if (key === 'Escape'){ iconSel.clear(); activeIconIdx = -1; renderIcons(); return; }
+  if (activeIconIdx < 0) activeIconIdx = 0;
+  else if (key === 'ArrowRight') activeIconIdx = Math.min(icons.length - 1, activeIconIdx + 1);
+  else if (key === 'ArrowLeft') activeIconIdx = Math.max(0, activeIconIdx - 1);
+  else if (key === 'ArrowDown') activeIconIdx = Math.min(icons.length - 1, activeIconIdx + 2);
+  else if (key === 'ArrowUp') activeIconIdx = Math.max(0, activeIconIdx - 2);
+  else if (key === 'Enter'){ launchIcon(icons[activeIconIdx]); return; }
+  else if (key === 'F2'){ iconRename(activeIconIdx); return; }
+  else if (key === 'Delete'){
+    const ic = icons.splice(activeIconIdx, 1)[0];
+    iconSel.delete(ic.id);
+    notify('桌面', '已删除', ic.label + '（Del 键 — 原型直接删除）');
+    activeIconIdx = -1;
+    renderIcons();
+    return;
+  } else return;
+  iconSel = new Set([icons[activeIconIdx].id]);
+  renderIcons();
+}
+
+/* ---------- 全局手势分发 ---------- */
+document.addEventListener('mousedown', ev => {
+  // 1) 点击 popup 外部 → 关闭全部轻浮层（Win11 语义：点外部即关）
+  if (!ev.target.closest('.popup') && !ev.target.closest('#taskbar')) closeAllPopups();
+  if (ev.button !== 0) return;
+
+  const mx = ev.clientX, my = ev.clientY;
+
+  // 2) resize 热区（G1）
+  const rz = ev.target.closest('.rz');
+  if (rz){
+    const root = rz.closest('.win');
+    const w = wins.get(+root.dataset.wid);
+    if (w){
+      focusWin(w.id);
+      gesture = {type:'resize', dir:rz.dataset.dir, id:w.id,
+                 sx:mx, sy:my, r:{x:w.x, y:w.y, w:w.w, h:w.h}};
+      ev.preventDefault();
+      return;
+    }
+  }
+
+  // 3) 标题栏拖动（W1）/ Snap（W3）
+  const tt = ev.target.closest('.win-title');
+  if (tt){
+    const root = tt.closest('.win');
+    const w = wins.get(+root.dataset.wid);
+    if (w){
+      focusWin(w.id);
+      let dx = mx - w.x, dy = my - w.y;
+      if (w.maxed || w.vmaxed){
+        const r = w.restore || {w:APPS[w.appKey].w, h:APPS[w.appKey].h};
+        const ratio = clamp(mx / VW(), 0.1, 0.9);
+        w.maxed = false; w.vmaxed = false;
+        applyRect(w, {x:mx - r.w * ratio, y:my - 16, w:r.w, h:r.h}, false);
+        dx = r.w * ratio; dy = 16;
+      }
+      gesture = {type:'drag', id:w.id, dx:dx, dy:dy};
+      ev.preventDefault();
+      return;
+    }
+  }
+
+  // 4) 窗口其他区域 → 仅 raise（G4 z-order）
+  const winRoot = ev.target.closest('.win');
+  if (winRoot){
+    const w = wins.get(+winRoot.dataset.wid);
+    if (w && zStack[zStack.length - 1] !== w.id) focusWin(w.id);
+    return;
+  }
+
+  // 5) 桌面图标（选择 + 拖拽吸附 G9）
+  const icn = ev.target.closest('.icn');
+  if (icn){
+    const idx = +icn.dataset.idx;
+    activeIconIdx = idx;
+    const ic = icons[idx];
+    if (ev.ctrlKey){
+      if (iconSel.has(ic.id)) iconSel.delete(ic.id); else iconSel.add(ic.id);
+    } else {
+      iconSel = new Set([ic.id]);
+    }
+    renderIcons();
+    gesture = {type:'icon', idx:idx, sx:mx, sy:my, moved:false, ox:ic.gx, oy:ic.gy,
+               node:$('icons').children[idx]};
+    return;
+  }
+
+  // 6) 壁纸空白 → 橡皮筋框选（G9）
+  if (ev.target.id === 'icons' || ev.target.closest('#wallpaper')){
+    iconSel.clear(); activeIconIdx = -1; renderIcons();
+    gesture = {type:'rubber', sx:mx, sy:my};
+    const rb = $('rubber');
+    rb.style.display = 'block';
+    rb.style.left = mx + 'px'; rb.style.top = my + 'px';
+    rb.style.width = '0px'; rb.style.height = '0px';
+    return;
+  }
+});
+
+document.addEventListener('mousemove', ev => {
+  if (!gesture) return;
+  const mx = ev.clientX, my = ev.clientY;
+
+  if (gesture.type === 'drag'){
+    const w = wins.get(gesture.id);
+    if (!w){ gesture = null; hideSnapPreview(); return; }
+    w.x = mx - gesture.dx;
+    w.y = clamp(my - gesture.dy, 0, VH() - 40);
+    w.el.style.left = w.x + 'px';
+    w.el.style.top = w.y + 'px';
+    const zone = detectSnapZone(mx, my);
+    if (zone) showSnapPreview(zone); else hideSnapPreview();
+    return;
+  }
+
+  if (gesture.type === 'resize'){
+    const w = wins.get(gesture.id);
+    if (!w){ gesture = null; return; }
+    const d = gesture.dir, r = gesture.r;
+    const dx = mx - gesture.sx, dy = my - gesture.sy;
+    let nx = r.x, ny = r.y, nw = r.w, nh = r.h;
+    if (d.includes('e')) nw = Math.max(MIN_W, r.w + dx);
+    if (d.includes('s')) nh = Math.max(MIN_H, r.h + dy);
+    if (d.includes('w')){ nw = Math.max(MIN_W, r.w - dx); nx = r.x + (r.w - nw); }
+    if (d.includes('n')){ nh = Math.max(MIN_H, r.h - dy); ny = r.y + (r.h - nh); }
+    w.maxed = false; w.vmaxed = false;
+    applyRect(w, {x:nx, y:ny, w:nw, h:nh}, false);
+    return;
+  }
+
+  if (gesture.type === 'icon'){
+    if (!gesture.moved && Math.abs(mx - gesture.sx) + Math.abs(my - gesture.sy) > 6){
+      gesture.moved = true;
+      gesture.node.classList.add('dragging');
+    }
+    if (gesture.moved){
+      gesture.node.style.left = (mx - 48) + 'px';
+      gesture.node.style.top = (my - 30) + 'px';
+    }
+    return;
+  }
+
+  if (gesture.type === 'rubber'){
+    const rb = $('rubber');
+    const x = Math.min(mx, gesture.sx), y = Math.min(my, gesture.sy);
+    rb.style.left = x + 'px'; rb.style.top = y + 'px';
+    rb.style.width = Math.abs(mx - gesture.sx) + 'px';
+    rb.style.height = Math.abs(my - gesture.sy) + 'px';
+    gesture.cx = mx; gesture.cy = my;
+    return;
+  }
+});
+
+document.addEventListener('mouseup', ev => {
+  if (!gesture) return;
+  const g = gesture;
+  gesture = null;
+  const mx = ev.clientX, my = ev.clientY;
+
+  if (g.type === 'drag'){
+    hideSnapPreview();
+    const w = wins.get(g.id);
+    if (!w) return;
+    const zone = detectSnapZone(mx, my);
+    if (zone === 'max'){ toggleMax(w.id); }
+    else if (zone){
+      if (!w.restore) w.restore = {x:w.x, y:w.y, w:w.w, h:w.h};
+      applyRect(w, snapZoneRect(zone), true);
+      w.maxed = false; w.vmaxed = false;
+    }
+    return;
+  }
+
+  if (g.type === 'icon'){
+    const ic = icons[g.idx];
+    if (!ic){ renderIcons(); return; }
+    g.node.classList.remove('dragging');
+    if (g.moved){
+      const gx = Math.round((mx - 48 - 16) / 96);
+      const gy = Math.round((my - 30 - 16) / 104);
+      const cell = nearestFreeCell(gx, gy, g.idx);
+      if (cell){ ic.gx = cell.gx; ic.gy = cell.gy; }
+      renderIcons();
+    }
+    return;
+  }
+
+  if (g.type === 'rubber'){
+    $('rubber').style.display = 'none';
+    if (g.cx === undefined) return;
+    const x0 = Math.min(g.sx, g.cx), x1 = Math.max(g.sx, g.cx);
+    const y0 = Math.min(g.sy, g.cy), y1 = Math.max(g.sy, g.cy);
+    icons.forEach((ic, i) => {
+      const ix = 16 + ic.gx * 96, iy = 16 + ic.gy * 104;
+      if (ix + 96 > x0 && ix < x1 && iy + 104 > y0 && iy < y1) iconSel.add(ic.id);
+    });
+    if (iconSel.size) activeIconIdx = icons.findIndex(ic => iconSel.has(ic.id));
+    renderIcons();
+    return;
+  }
+});
+
+/* ---------- 双击标题栏：最大化 / Shift+双击垂直最大化（W1） ---------- */
+document.addEventListener('dblclick', ev => {
+  const tt = ev.target.closest('.win-title');
+  if (tt && !ev.target.closest('.wbtn')){
+    const w = wins.get(+(tt.closest('.win').dataset.wid));
+    if (w) toggleMax(w.id, ev.shiftKey);
+    return;
+  }
+  const icn = ev.target.closest('.icn');
+  if (icn && !ev.target.closest('input')) launchIcon(icons[+icn.dataset.idx]);
+});
+
+/* ---------- 窗口按钮事件委托 ---------- */
+$('winlayer').addEventListener('click', ev => {
+  const bCls = ev.target.closest('.wbtn.close');
+  const bMin = ev.target.closest('.wbtn:not(.close):not([data-maxbtn])');
+  const bMax = ev.target.closest('[data-maxbtn]');
+  const root = ev.target.closest('.win');
+  if (!root) return;
+  const id = +root.dataset.wid;
+  if (bCls) closeWindow(id);
+  else if (bMin) minimizeWin(id);
+  else if (bMax) toggleMax(id);
+});
+
+/* ---------- 最大化按钮悬停 500ms → Snap Layouts（W3） ---------- */
+$('winlayer').addEventListener('mouseover', ev => {
+  const bMax = ev.target.closest('[data-maxbtn]');
+  if (!bMax) return;
+  const root = bMax.closest('.win');
+  const w = wins.get(+root.dataset.wid);
+  if (!w) return;
+  const rect = bMax.getBoundingClientRect();
+  if (slTimer) clearTimeout(slTimer);
+  slTimer = setTimeout(() => openSnapLayouts(w, rect), 500);
+});
+$('winlayer').addEventListener('mouseout', ev => {
+  if (ev.target.closest('[data-maxbtn]') && slTimer){
+    clearTimeout(slTimer);
+    slTimer = null;
+  }
+});
+
+/* ---------- 任务栏按钮（点击 / Shift 新实例 G6 / 右键 G8） ---------- */
+$('tb-pins').addEventListener('click', ev => {
+  const d = ev.target.closest('.tb-ico');
+  if (!d) return;
+  const key = d.dataset.app;
+  const ids = [];
+  wins.forEach(w => { if (w.appKey === key) ids.push(w.id); });
+  if (ev.shiftKey){ createWindow(key, {newInstance:true}); return; }   // G6 强制新实例
+  if (!ids.length){ createWindow(key); return; }
+  const active = activeWinId();
+  const topId = ids.reduce((a, b) => (zStack.indexOf(a) > zStack.indexOf(b) ? a : b));
+  if (active === topId && !wins.get(topId).min) minimizeWin(topId);
+  else focusWin(topId);
+});
+
+$('tb-pins').addEventListener('contextmenu', ev => {
+  const d = ev.target.closest('.tb-ico');
+  if (!d) return;
+  ev.preventDefault(); ev.stopPropagation();
+  const key = d.dataset.app;
+  const app = APPS[key];
+  const n = appCount(key);
+  ctxMenu(ev.clientX, ev.clientY - 10, [
+    {head:app.zh},
+    {label:'打开新实例' + (n ? '（现有 ' + n + ' 个窗口）' : ''), cb(){ createWindow(key, {newInstance:true}); }},
+    {sep:true},
+    {label:'关闭所有窗口', dis:!n, cb(){ wins.forEach(w => { if (w.appKey === key) closeWindow(w.id, {force:true}); }); }},
+  ]);
+});
+
+/* ============================================================
+   PART 4  命令面板 / 开始菜单 / 托盘 / 通知中心 / AI / 键盘总控
+   ============================================================ */
+
+/* ---------- 浮层管理 ---------- */
+const LIGHT_POPUPS = ['ctxmenu','snaplayers','traypop','palette','startmenu','notifpanel'];
+function closeAllPopups(){
+  LIGHT_POPUPS.forEach(id => $(id).classList.remove('open'));
+  $('sm-powermenu').classList.remove('open');
+}
+
+/* ---------- 右键菜单构建器（G8） ---------- */
+function ctxMenu(x, y, items){
+  const m = $('ctxmenu');
+  m.innerHTML = '';
+  items.forEach(it => {
+    if (it.sep){ el('div', 'ctx-sep', m); return; }
+    if (it.head){ const h = el('div', 'ctx-head', m); h.textContent = it.head; return; }
+    const d = el('div', 'ctx-item' + (it.dis ? ' dis' : ''), m);
+    d.textContent = it.label;
+    if (!it.dis) d.addEventListener('click', () => { m.classList.remove('open'); it.cb(); });
+  });
+  m.classList.add('open');
+  const mw = m.offsetWidth || 160, mh = m.offsetHeight || 100;
+  m.style.left = clamp(x, 4, VW() - mw - 4) + 'px';
+  m.style.top = clamp(y, 4, VH() - mh - 4) + 'px';
+}
+
+/* ---------- 拼音首字母 / 名称匹配（G10 · 开始菜单与命令面板共用） ---------- */
+function matchApp(q){
+  const ql = q.toLowerCase();
+  const out = [];
+  START_ORDER.forEach(key => {
+    const a = APPS[key];
+    if (a.zh.includes(q) || a.py.startsWith(ql) || a.key.includes(ql)) out.push(key);
+  });
+  return out;
+}
+function matchFile(q){
+  return flattenFiles().filter(x => x.node.name.includes(q));
+}
+
+/* ---------- Ctrl+K 命令面板（G10） ---------- */
+let palItems = [], palIdx = 0;
+function palOpen(prefill){
+  $('palette').classList.add('open');
+  $('startmenu').classList.remove('open');
+  const inp = $('pal-input');
+  inp.value = prefill || '';
+  palIdx = 0;
+  palRender();
+  inp.focus();
+  inp.select();
+}
+function palClose(){ $('palette').classList.remove('open'); }
+function palRender(){
+  const q = $('pal-input').value.trim();
+  const list = $('pal-list');
+  list.innerHTML = '';
+  palItems = [];
+  const addSec = t => {
+    const s = el('div', 'pal-sec', list);
+    s.textContent = t;
+  };
+  const addItem = (iconHTML, main, hint, kind, payload) => {
+    const idx = palItems.length;
+    const d = el('div', 'pal-item' + (idx === palIdx ? ' on' : ''), list);
+    d.innerHTML = iconHTML + '<span>' + main + '</span><span class="pi-hint">' + hint + '</span>';
+    d.addEventListener('click', () => palExec(kind, payload));
+    palItems.push({kind:kind, payload:payload});
+  };
+  const apps = q ? matchApp(q) : START_ORDER.slice(0, 5);
+  if (apps.length){ addSec('应用'); apps.forEach(k => addItem(iconBlockHTML({text:APPS[k].letter, color:APPS[k].color}, true), APPS[k].zh, '应用 · Enter 打开', 'app', k)); }
+  const files = q ? matchFile(q) : flattenFiles().slice(0, 3);
+  if (files.length){ addSec('文件'); files.forEach(x => addItem(iconBlockHTML({text:'≡', color:'#3d4a56'}, true), x.node.name, pathText(x.path) + (x.node.kind === 'txt' ? ' · Enter 打开' : ''), 'file', x.node)); }
+  if (q){ addSec('AI'); addItem('<div class="icn-blk small" style="background:#9d7fd9">AI</div>', '问 AI：' + q, 'nexos_ai 引擎 · Enter', 'ai', q); }
+  if (!palItems.length){
+    const d = el('div', 'pal-empty', list);
+    d.textContent = '无匹配 — 按 Enter 直接问 AI';
+    palItems.push({kind:'ai', payload:q});
+    palIdx = 0;
+  }
+  if (palIdx >= palItems.length) palIdx = palItems.length - 1;
+}
+function palExec(kind, payload){
+  palClose();
+  if (kind === 'app') createWindow(payload);
+  else if (kind === 'file') openFileWith(payload);
+  else if (kind === 'ai') openAI(payload);
+}
+$('pal-input').addEventListener('input', () => { palIdx = 0; palRender(); });
+$('pal-input').addEventListener('keydown', ev => {
+  ev.stopPropagation();
+  if (ev.key === 'ArrowDown'){ ev.preventDefault(); palIdx = Math.min(palItems.length - 1, palIdx + 1); palRender(); }
+  else if (ev.key === 'ArrowUp'){ ev.preventDefault(); palIdx = Math.max(0, palIdx - 1); palRender(); }
+  else if (ev.key === 'Enter'){ ev.preventDefault(); if (palItems[palIdx]) palExec(palItems[palIdx].kind, palItems[palIdx].payload); }
+});
+
+/* ---------- 开始菜单 2.0（搜索聚焦 / 拼音首字母 / 固定区 / 电源二级确认） ---------- */
+function smOpen(){
+  closeAllPopups();
+  $('startmenu').classList.add('open');
+  $('sm-results').innerHTML = '';
+  $('sm-search').value = '';
+  smRenderGrids();
+  $('sm-search').focus();
+}
+function smClose(){ $('startmenu').classList.remove('open'); $('sm-powermenu').classList.remove('open'); }
+function smRenderGrids(){
+  const pin = $('sm-pinned'), all = $('sm-all');
+  pin.innerHTML = ''; all.innerHTML = '';
+  const mk = (key, parent) => {
+    const a = APPS[key];
+    const d = el('div', 'sm-app', parent);
+    d.innerHTML = iconBlockHTML({text:a.letter, color:a.color}, false) + '<div class="sm-name">' + a.zh + '</div>';
+    d.addEventListener('click', () => { smClose(); createWindow(key); });
+  };
+  START_PINNED.forEach(k => mk(k, pin));
+  START_ORDER.forEach(k => mk(k, all));
+}
+function smSearch(q){
+  const res = $('sm-results');
+  res.innerHTML = '';
+  const hasQ = q.trim().length > 0;
+  $('sm-pinned').parentElement.querySelectorAll('.sm-sec, .sm-grid').forEach(n => n.style.display = hasQ ? 'none' : '');
+  if (!hasQ) return;
+  const apps = matchApp(q);
+  const files = matchFile(q);
+  apps.forEach(k => {
+    const a = APPS[k];
+    const d = el('div', 'pal-item', res);
+    d.innerHTML = iconBlockHTML({text:a.letter, color:a.color}, true) + '<span>' + a.zh + '</span><span class="pi-hint">应用</span>';
+    d.addEventListener('click', () => { smClose(); createWindow(k); });
+  });
+  files.forEach(x => {
+    const d = el('div', 'pal-item', res);
+    d.innerHTML = iconBlockHTML({text:'≡', color:'#3d4a56'}, true) + '<span>' + x.node.name + '</span><span class="pi-hint">' + pathText(x.path) + '</span>';
+    d.addEventListener('click', () => { smClose(); openFileWith(x.node); });
+  });
+  if (apps.length || files.length){
+    const sep = el('div', 'ctx-sep', res);
+    sep.style.margin = '8px 4px';
+  }
+  const ai = el('div', 'sm-search-ai', res);
+  ai.innerHTML = '<div class="icn-blk small" style="background:#9d7fd9">AI</div><span>问 AI：' + (q || '…') + '</span>';
+  ai.addEventListener('click', () => { smClose(); openAI(q); });
+}
+$('sm-search').addEventListener('input', function(){ smSearch(this.value.trim()); });
+$('sm-search').addEventListener('keydown', function(ev){
+  ev.stopPropagation();
+  if (ev.key === 'Enter'){
+    const first = $('sm-results').querySelector('.pal-item, .sm-search-ai');
+    if (first) first.click();
+  }
+});
+$('sm-power').addEventListener('click', ev => {
+  ev.stopPropagation();
+  $('sm-powermenu').classList.toggle('open');
+});
+$('sm-powermenu').addEventListener('click', ev => {
+  const it = ev.target.closest('[data-pm]');
+  if (!it) return;
+  ev.stopPropagation();
+  $('sm-powermenu').classList.remove('open');
+  const pm = it.dataset.pm;
+  smClose();
+  if (pm === 'logout'){ lockShow(); return; }   // 注销 → 清会话回登录页
+  const names = {shutdown:'关机', reboot:'重启'};
+  showModal({
+    title:names[pm] + '确认',
+    body:'电源按钮二级确认（策划书 §4.4）— 原型模拟，不触达 shutdown() icall。',
+    buttons:[
+      {label:'确认', cls:'danger', cb(){ notify('系统', names[pm], '已确认（原型模拟）'); }},
+      {label:'取消', cb(){}},
+    ]
+  });
+});
+
+/* ---------- 托盘浮层（G3） ---------- */
+function trayPop(html, anchorId){
+  const tp = $('traypop');
+  $('tp-box').innerHTML = html;
+  tp.classList.add('open');
+  const a = $(anchorId).getBoundingClientRect();
+  const bw = tp.offsetWidth || 220;
+  tp.style.left = clamp(a.right - bw, 8, VW() - bw - 8) + 'px';
+  tp.style.top = (VH() - tp.offsetHeight - 8) + 'px';
+}
+$('tray-vol').addEventListener('click', () => {
+  trayPop('<div class="tp-title">音量</div><input type="range" min="0" max="100" value="' + volume + '" id="vol-slider" style="width:100%">', 'tray-vol');
+  $('vol-slider').addEventListener('input', function(){ volume = +this.value; });
+});
+$('tray-net').addEventListener('click', () => {
+  trayPop('<div class="tp-title">网络</div>' +
+    '<div class="tp-line"><span>网卡</span><b>NE2000（模拟）</b></div>' +
+    '<div class="tp-line"><span>地址</span><b class="mono">10.0.2.15/24</b></div>' +
+    '<div class="tp-line"><span>状态</span><b style="color:var(--ok)">已连接</b></div>', 'tray-net');
+});
+$('tray-ime').addEventListener('click', () => toggleIME());
+function updateImeTray(){ $('tray-ime').textContent = imeMode; }
+function toggleIME(){
+  imeMode = imeMode === 'CN' ? 'EN' : 'CN';
+  updateImeTray();
+  notify('输入法', '已切换到 ' + imeMode, 'Shift tap 切换（mforms_set_ime 指示同步）');
+}
+
+/* ---------- 通知中心（G3） ---------- */
+function renderNotifPanel(){
+  const list = $('np-list');
+  list.innerHTML = '';
+  if (!notifications.length){
+    list.innerHTML = '<div class="np-empty">没有通知</div>';
+    return;
+  }
+  notifications.forEach((n, i) => {
+    const d = el('div', 'np-item', list);
+    const t = new Date(n.t);
+    const pad = x => String(x).padStart(2, '0');
+    d.innerHTML = '<div class="np-item-head"><span class="np-item-app">' + n.app + '</span>' +
+      '<span class="np-item-time">' + pad(t.getHours()) + ':' + pad(t.getMinutes()) + '</span></div>' +
+      '<div class="np-item-title">' + n.title + '</div><div class="np-item-body">' + n.body + '</div>' +
+      '<div class="np-x" data-i="' + i + '">✕</div>';
+    d.querySelector('.np-x').addEventListener('click', () => {
+      notifications.splice(i, 1);
+      renderNotifPanel();
+    });
+  });
+}
+function clearUnread(){
+  unread = 0;
+  $('notif-dot').classList.remove('on');
+}
+$('tray-clock').addEventListener('click', () => {
+  const np = $('notifpanel');
+  if (np.classList.contains('open')) np.classList.remove('open');
+  else {
+    closeAllPopups();
+    np.classList.add('open');
+    clearUnread();
+    renderNotifPanel();
+  }
+});
+$('np-clear').addEventListener('click', () => { notifications = []; renderNotifPanel(); });
+$('np-test').addEventListener('click', () => notify('通知中心', '测试通知', 'Host.Notify → mforms_notify → Toast 4s → 堆栈（环 32 条）'));
+function setDnd(v){
+  dndOn = v;
+  $('dnd').checked = v;
+  wins.forEach(w => {
+    if (w.appKey === 'settings' && w.body){
+      const t = w.body.querySelector('[data-k=dnd]');
+      if (t) t.classList.toggle('on', v);
+    }
+  });
+}
+$('dnd').addEventListener('change', function(){ setDnd(this.checked); });
+
+/* ---------- AI 侧栏（G10 的 AI 分区落地） ---------- */
+function openAI(prefill){
+  $('aiside').classList.add('open');
+  aiOpen = true;
+  const log = $('ai-log');
+  if (!log.children.length){
+    const m = el('div', 'ai-msg bot', log);
+    m.innerHTML = '你好，我是 NexOS AI 助手（原型模拟）。<span class="ai-src">真实内核：nexos_ai.cpp · gguf_infer · MCP 工具总线 apps.json</span>';
+  }
+  if (prefill){ $('ai-input').value = prefill; setTimeout(aiSend, 60); }
+  else $('ai-input').focus();
+}
+function aiSend(){
+  const inp = $('ai-input');
+  const q = inp.value.trim();
+  if (!q) return;
+  inp.value = '';
+  const log = $('ai-log');
+  const u = el('div', 'ai-msg user', log);
+  u.textContent = q;
+  setTimeout(() => {
+    const b = el('div', 'ai-msg bot', log);
+    b.innerHTML = '（原型模拟回复）已收到：「' + q + '」。<span class="ai-src">真实链路：Ctrl+K AI 分区 → nexos_ai 引擎 → Terminal ask 通路</span>';
+    log.scrollTop = log.scrollHeight;
+  }, 500);
+  log.scrollTop = log.scrollHeight;
+}
+$('ai-send').addEventListener('click', aiSend);
+$('ai-input').addEventListener('keydown', function(ev){ ev.stopPropagation(); if (ev.key === 'Enter') aiSend(); });
+$('ai-close').addEventListener('click', () => { $('aiside').classList.remove('open'); aiOpen = false; });
+$('tray-ai').addEventListener('click', () => openAI(''));
+
+/* ---------- 虚拟桌面（Ctrl+方向 → 原型 Ctrl+Alt+[ ]） ---------- */
+function setWorkspace(n, focusId){
+  if (n === workspace && focusId === undefined) return;
+  workspace = clamp(n, 0, 1);
+  const layer = $('winlayer');
+  layer.style.opacity = '.25';
+  setTimeout(() => {
+    wins.forEach(w => {
+      w.el.style.display = (w.ws === workspace && !w.min) ? 'flex' : 'none';
+    });
+    layer.style.opacity = '1';
+    $('tb-ws').textContent = 'WS ' + (workspace + 1) + '/2';
+    const ind = $('ws-ind');
+    ind.textContent = 'WORKSPACE ' + (workspace + 1) + ' / 2';
+    ind.classList.add('show');
+    setTimeout(() => ind.classList.remove('show'), 900);
+    if (focusId !== undefined && wins.get(focusId)) focusWin(focusId);
+    else {
+      let topVisible = -1;
+      for (let i = zStack.length - 1; i >= 0; i--){
+        const w = wins.get(zStack[i]);
+        if (w && w.ws === workspace && !w.min){ topVisible = w.id; break; }
+      }
+      if (topVisible >= 0) focusWin(topVisible);
+    }
+  }, 140);
+}
+
+/* ---------- 帮助层（G7 键位权威表） ---------- */
+function helpToggle(force){
+  const h = $('helpoverlay');
+  const open = force !== undefined ? force : !h.classList.contains('open');
+  h.classList.toggle('open', open);
+}
+$('help-close').addEventListener('click', () => helpToggle(false));
+$('helpoverlay').addEventListener('click', ev => { if (ev.target.id === 'helpoverlay') helpToggle(false); });
+
+/* ---------- 桌面右键菜单（G9 扩充项） ---------- */
+document.addEventListener('contextmenu', ev => {
+  if (ev.target.closest('.popup')) return;               // 浮层内部自理
+  ev.preventDefault();
+  const mx = ev.clientX, my = ev.clientY;
+
+  const tt = ev.target.closest('.win-title');
+  if (tt){
+    const w = wins.get(+(tt.closest('.win').dataset.wid));
+    if (!w) return;
+    ctxMenu(mx, my, [
+      {label:'最小化', cb(){ minimizeWin(w.id); }},
+      {label:w.maxed ? '还原' : '最大化', cb(){ toggleMax(w.id); }},
+      {sep:true},
+      {label:'关闭窗口 (Ctrl+Alt+W)', cb(){ closeWindow(w.id); }},
+    ]);
+    return;
+  }
+  if (ev.target.closest('.win')) return;                  // 应用内容区自带菜单或忽略
+
+  const icn = ev.target.closest('.icn');
+  if (icn){
+    const idx = +icn.dataset.idx;
+    const ic = icons[idx];
+    ctxMenu(mx, my, [
+      {label:'打开', cb(){ launchIcon(ic); }},
+      {label:'重命名 (F2)', cb(){ iconRename(idx); }},
+      {sep:true},
+      {label:'删除 (Del)', cb(){ icons.splice(idx, 1); iconSel.delete(ic.id); renderIcons(); }},
+    ]);
+    return;
+  }
+  // 桌面空白
+  ctxMenu(mx, my, [
+    {label:'刷新', cb(){ renderIcons(); notify('桌面', '已刷新', 'renderIcons() — 原型模拟'); }},
+    {label:'新建文件夹', cb(){
+      let n = 1, gx = 0, gy = 0;
+      outer:
+      for (gy = 0; gy <= 5; gy++) for (gx = 0; gx <= 11; gx++)
+        if (gridFree(gx, gy, -1)) break outer;
+      icons.push({id:Date.now() % 100000, label:'新建文件夹' + (n > 1 ? ' (' + n + ')' : ''), type:'dir', ref:null, gx:gx, gy:gy});
+      renderIcons();
+    }},
+    {label:'粘贴', dis:!clipboard, cb(){
+      if (!clipboard) return;
+      icons.push({id:Date.now() % 100000, label:clipboard.label + ' - 副本', type:clipboard.kind === 'dir' ? 'dir' : 'file', ref:clipboard.node, gx:2, gy:0});
+      renderIcons();
+      notify('桌面', '已粘贴', clipboard.label + ' → 副本图标（move_file / copy_range icall 语义）');
+    }},
+    {sep:true},
+    {label:'显示设置', cb(){ createWindow('settings'); }},
+    {label:'键位权威表 (F1)', cb(){ helpToggle(true); }},
+  ]);
+});
+
+/* ---------- 键盘总控（策划书 §5 权威表 · 原型映射见 F1 帮助层） ---------- */
+document.addEventListener('keydown', ev => {
+  const key = ev.key;
+
+  // --- 登录态拦截（lockscreen → loginpage；登录后此分支不再命中）---
+  if (!$('lockscreen').classList.contains('hide')){
+    ev.preventDefault();
+    lockToLogin();
+    return;
+  }
+  const lgOpen = $('loginpage').classList.contains('open') && !$('loginpage').classList.contains('hide');
+  if (lgOpen){
+    if (key === 'Enter'){ ev.preventDefault(); lgAttempt(); }
+    else if (key === 'Escape'){ ev.preventDefault(); }
+    return;
+  }
+
+  // --- PPT 放映模式独占键盘（← → 翻页 / Esc 退出）---
+  if (slideshowOn){
+    if (key === 'ArrowRight'){ ev.preventDefault(); ssNext(1); return; }
+    if (key === 'ArrowLeft'){ ev.preventDefault(); ssNext(-1); return; }
+    if (key === 'Escape'){ ev.preventDefault(); ssClose(); return; }
+    ev.preventDefault();
+    return;
+  }
+
+  // --- Alt+Q 任务切换器（模拟 Alt+Tab：按住 Alt 连按，松开确认）---
+  if (ev.altKey && !ev.ctrlKey && (ev.code === 'KeyQ' || key === 'q' || key === 'Q')){
+    ev.preventDefault();
+    if (switcher) swMove(ev.shiftKey ? -1 : 1);
+    else swOpen();
+    return;
+  }
+  if (key === 'Tab' && switcher){ ev.preventDefault(); swMove(ev.shiftKey ? -1 : 1); return; }
+
+  // --- Ctrl+K 全局命令面板（任何状态可唤起，含输入框内）---
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && key.toLowerCase() === 'k'){
+    ev.preventDefault();
+    if ($('palette').classList.contains('open')) palClose();
+    else palOpen('');
+    return;
+  }
+
+  // --- Ctrl+Alt 组合（原型中替代 Win 键）---
+  if (ev.ctrlKey && ev.altKey){
+    const kl = key.toLowerCase();
+    if (key === 'ArrowLeft' || key === 'ArrowRight' || key === 'ArrowUp' || key === 'ArrowDown'){
+      ev.preventDefault();
+      const id = activeWinId();
+      if (id > 0){
+        const w = wins.get(id);
+        const r = w.restore || {x:w.x, y:w.y, w:w.w, h:w.h};
+        if (key === 'ArrowLeft') applyRect(w, {x:0, y:0, w:VW()/2, h:VH()}, true);
+        else if (key === 'ArrowRight') applyRect(w, {x:VW()/2, y:0, w:VW()/2, h:VH()}, true);
+        else if (key === 'ArrowUp'){ if (!w.restore) w.restore = {x:w.x, y:w.y, w:w.w, h:w.h}; applyRect(w, {x:0, y:0, w:VW(), h:VH()}, true); w.maxed = true; }
+        else if (key === 'ArrowDown'){
+          if (w.maxed || w.vmaxed){ w.maxed = false; w.vmaxed = false; applyRect(w, r, true); }
+          else minimizeWin(id);
+        }
+      }
+      return;
+    }
+    if (kl === 'd'){ ev.preventDefault();   // 显示桌面 / 还原
+      let anyVisible = false;
+      wins.forEach(w => { if (w.ws === workspace && !w.min) anyVisible = true; });
+      wins.forEach(w => {
+        if (w.ws !== workspace) return;
+        if (anyVisible){ w.min = true; w.el.classList.add('min'); }
+        else { w.min = false; w.el.classList.remove('min'); }
+      });
+      refreshAll();
+      return;
+    }
+    if (kl === 's'){ ev.preventDefault();
+      if ($('startmenu').classList.contains('open')) smClose(); else smOpen();
+      return;
+    }
+    if (kl === 'w'){ ev.preventDefault();
+      const id = activeWinId();
+      if (id > 0) closeWindow(id);
+      return;
+    }
+    if (key === '['){ ev.preventDefault(); setWorkspace(workspace - 1); return; }
+    if (key === ']'){ ev.preventDefault(); setWorkspace(workspace + 1); return; }
+    return;
+  }
+
+  // --- F1 帮助 ---
+  if (key === 'F1'){ ev.preventDefault(); helpToggle(); return; }
+
+  // --- 浮层内部 ---
+  const paletteOpen = $('palette').classList.contains('open');
+  const startOpen = $('startmenu').classList.contains('open');
+  if (paletteOpen){
+    if (key === 'Escape'){ ev.preventDefault(); palClose(); }
+    return;   // ↑↓/Enter 已由 pal-input 自己处理
+  }
+  if (startOpen && key === 'Escape'){ ev.preventDefault(); smClose(); return; }
+  if ($('helpoverlay').classList.contains('open') && key === 'Escape'){ ev.preventDefault(); helpToggle(false); return; }
+  if ($('modallayer').classList.contains('open')){
+    if (key === 'Escape'){ ev.preventDefault(); $('modallayer').classList.remove('open'); }
+    return;
+  }
+
+  // --- 输入框内放行（应用级输入自行 stopPropagation）---
+  const tag = ev.target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+
+  // --- 桌面层（无输入焦点、无浮层）---
+  if (key === 'Escape'){
+    if (aiOpen){ $('aiside').classList.remove('open'); aiOpen = false; return; }
+    if (switcher){ swCancel(); return; }
+    iconKeyNav('Escape', false);
+    return;
+  }
+  if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Enter','F2','Delete'].includes(key)){
+    ev.preventDefault();
+    iconKeyNav(key, false);
+    return;
+  }
+  if (ev.ctrlKey && key.toLowerCase() === 'a'){
+    ev.preventDefault();
+    iconKeyNav('a', true);
+    return;
+  }
+});
+
+/* --- 松开 Alt 确认切换（Alt+Tab 语义核心） --- */
+document.addEventListener('keyup', ev => {
+  if (ev.key === 'Alt' && switcher) swCommit();
+});
+
+/* ---------- 锁屏 / 登录界面（login_check / user_name 契约模拟，支持注销回环） ---------- */
+const ACCOUNTS = [
+  {user:'user',  pass:'1234',  uid:1000, letter:'U', full:'标准用户 · uid 1000'},
+  {user:'admin', pass:'admin', uid:0,    letter:'A', full:'管理员 · uid 0 (root)'},
+];
+function lockShow(){
+  session = null;
+  updateSessionUI();
+  $('lockscreen').classList.remove('hide');
+  $('loginpage').classList.remove('open');
+  $('loginpage').classList.remove('hide');
+}
+function lockToLogin(){
+  if ($('lockscreen').classList.contains('hide')) return;
+  $('lockscreen').classList.add('hide');
+  renderLgTabs();
+  lgSelect(lgSel);
+  $('loginpage').classList.add('open');
+  setTimeout(() => $('lg-pass').focus(), 100);
+}
+function renderLgTabs(){
+  const tabs = $('lg-tabs');
+  tabs.innerHTML = '';
+  ACCOUNTS.forEach((a, i) => {
+    const c = el('div', 'lg-chip' + (i === lgSel ? ' on' : ''), tabs);
+    c.textContent = a.user;
+    c.addEventListener('click', () => lgSelect(i));
+  });
+}
+function lgSelect(i){
+  lgSel = i;
+  const a = ACCOUNTS[i];
+  $('lg-ava').textContent = a.letter;
+  $('lg-name').textContent = a.user;
+  $('lg-full').textContent = a.full;
+  renderLgTabs();
+  $('lg-pass').value = '';
+  $('lg-err').textContent = '';
+  $('lg-pass').focus();
+}
+function lgAttempt(){
+  const a = ACCOUNTS[lgSel];
+  if ($('lg-pass').value === a.pass){          // login_check(user, pass) → uid
+    session = a;
+    $('loginpage').classList.add('hide');
+    updateSessionUI();
+    setTimeout(() => {
+      notify('NexOS', '欢迎, ' + a.user, 'uid ' + a.uid + ' 已登录 · F1 键位表 · Ctrl+K 面板 · Alt+Q 切窗');
+      setTimeout(() => notify('系统', '文件夹浏览已可用', '双击 projects / Desktop 文件夹进入（enter_dir / dir_up 语义）'), 1800);
+    }, 250);
+  } else {
+    $('lg-err').textContent = '密码不正确，请重试';
+    const card = $('lg-card');
+    card.classList.remove('shake');
+    void card.offsetWidth;
+    card.classList.add('shake');
+  }
+}
+function updateSessionUI(){
+  const u = session ? session.user : 'user';
+  $('sm-username').textContent = u + '@NexOS';
+  $('sm-ava').textContent = session ? session.letter : 'U';
+}
+
+/* ---------- 启动 ---------- */
+(function boot(){
+  seedIcons();
+  renderIcons();
+  refreshAll();
+  clockTick();
+  setInterval(clockTick, 1000);
+  updateImeTray();
+
+  $('startbtn').addEventListener('click', () => {
+    if ($('startmenu').classList.contains('open')) smClose(); else smOpen();
+  });
+  $('hint-close').addEventListener('click', () => $('hintbar').classList.add('hide'));
+  setTimeout(() => $('hintbar').classList.add('hide'), 14000);
+
+  /* --- 登录界面事件绑定 --- */
+  $('lockscreen').addEventListener('click', lockToLogin);
+  $('lg-go').addEventListener('click', lgAttempt);
+  $('lg-pass').addEventListener('keydown', function(ev){
+    ev.stopPropagation();
+    if (ev.key === 'Enter') lgAttempt();
+  });
+  $('lg-pw').addEventListener('click', () => {
+    showModal({
+      title:'电源',
+      body:'登录页电源按钮 — 真实内核调用 shutdown() / reboot() icall（原型模拟）。',
+      buttons:[{label:'知道了', cls:'primary'}]
+    });
+  });
+})();
+</script>
+</body>
+</html>

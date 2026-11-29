@@ -25,9 +25,9 @@
     <Compile Include="../../../NexOS.Core/Sys.cs" />
     <Compile Include="../../../NexOS.Core/SystemAlgo.cs" />
     <Compile Include="../../../NexOS.Forms/Forms.cs" />
+    <Compile Include="../../../NexOS.Forms/UiApi.cs" />
     <Compile Include="../../../NexOS.Forms/Anim.cs" />
     <Compile Include="../Shared/Shim.cs" />
-    <Compile Include="../../standalone/parts/AboutApp.cs" />
-    <Compile Include="Main.cs" />
+    <Compile Include="../../standalone/About/Program.cs" />
   </ItemGroup>
 </Project>

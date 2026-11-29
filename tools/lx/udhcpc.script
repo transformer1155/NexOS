@@ -1,0 +1,14 @@
+#!/bin/busybox sh
+# udhcpc event hook.  BusyBox exports ip/router/dns into this script's
+# environment; only bound/renew may change the interface.  Every command is
+# "busybox <applet>": the initramfs has no /bin symlink farm.
+case "$1" in
+    bound|renew)
+        busybox ip addr flush dev eth0
+        busybox ip addr add $ip/24 dev eth0
+        # On renew the default route may already exist; that is not fatal.
+        busybox ip route add default via $router 2>/dev/null
+        echo "[udp] bound ip=$ip router=$router dns=$dns"
+        ;;
+esac
+exit 0

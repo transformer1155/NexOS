@@ -21,6 +21,12 @@ extern "C" void sys_dispatch(SysRegs* r);
 // user process exits. Caller must set g_current to the user Process first.
 extern "C" int  enter_user(uint32_t entry, uint32_t stack_top);
 
+// Last ring-3 process exit code (as seen by the kernel after enter_user
+// returns), and the user-fault exit path invoked by isr_common_c.
+extern "C" int  sys_last_exit_code(void);
+extern "C" int  sys_user_fault_exit(int vec);   // 0xF000+vec, does not return in ring-3
+extern "C" int  sys_exit_current(int code);     // non-syscall exit (DOS INT 21h etc.)
+
 // Linux i386 syscall numbers (subset we implement).
 #define SYS_EXIT   1
 #define SYS_READ   3

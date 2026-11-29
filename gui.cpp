@@ -18,6 +18,13 @@
 //    * the extern "C" bridge signatures must never change (the C# layer
 //      links against them)
 //    * new modules get their own translation unit under src/gui/
+//
+//  EXCEPTION: gui_selftest.cpp must be INCLUDED here, not compiled as its
+//  own .o.  struct Graphics lives in gui_legacy.cpp's anonymous namespace
+//  (internal linkage), so only a same-TU inclusion can call fill_rect /
+//  draw_rounded_rect / draw_text_utf8 directly.  See the header comment in
+//  gui_selftest.cpp.  It is a no-op under the 32-bit build.
 // =====================================================================
 
 #include "src/gui/gui_legacy.cpp"
+#include "gui_selftest.cpp"

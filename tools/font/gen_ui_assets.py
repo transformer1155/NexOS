@@ -21,11 +21,10 @@ Outputs (into build/ui/):
   icons_settings.png    6 settings category tiles
   chrome_taskbar.png     taskbar + context-menu + window-chrome colours
 
-All colour values are transcribed from (file:line):
+All colour values are transcribed from the UI toolkit / Demo:
   csharp/NexOS.Forms/Forms.cs
-  csharp/apps/Shell/Desktop.cs
-  csharp/apps/Shell/Apps.cs
-  csharp/winhost/ShellForm.cs
+  csharp/apps/Shell/Demo.cs
+  (the old Desktop.cs / Apps.cs / winhost shell were removed)
 """
 
 import os

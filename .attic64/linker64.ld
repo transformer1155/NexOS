@@ -27,11 +27,13 @@ SECTIONS
         *(.data.*)
     }
 
-    /* .bss is relocated to 0x300000 -- deliberately NOT contiguous with .data.
-       It is NOBITS, so moving it costs nothing in the flat binary, and it keeps
-       the 0x100000..0x240000 window free for the 64-bit blit target (see
-       K64_STAGE_FLOOR in kernel.cpp, which must match this address). */
-    . = 0x240000;
+    /* .bss follows .data on a page boundary instead of a hard-coded floor.
+       It used to sit at a fixed 0x240000, which silently became an overlap
+       the moment .rodata grew past that line: the linker then emitted both
+       sections at the same address and the only symptom was "section .bss
+       overlaps .data" from ld.  Page-aligning after .data cannot drift out
+       of sync with how much code the kernel actually has. */
+    . = ALIGN(0x1000);
 
     .bss : {
         __bss_start = .;
@@ -50,12 +52,12 @@ SECTIONS
        what happened when the AI modules pushed .bss past HEAP_START: a
        200-second mystery instead of a one-line build error.
 
-       SECOND SOURCE OF TRUTH: HEAP_START is a C++ constant in kernel64.cpp:2381
-       (0x500000), not a linker symbol.  If you change one, change BOTH.  The
+       SECOND SOURCE OF TRUTH: HEAP_START is a C++ constant in kernel64.cpp
+       (currently 0x610000), not a linker symbol.  If you change one, change BOTH.  The
        durable fix (have the constant reference this symbol) is deliberate
        technical debt, not an oversight. */
-    ASSERT(__bss_end <= 0x600000,
-        "kernel64 .bss overruns HEAP_START (see kernel64.cpp:2381) -- raise HEAP_START or shrink .bss")
+    ASSERT(__bss_end <= 0x610000,
+        "kernel64 .bss overruns HEAP_START (see kernel64.cpp HEAP_START) -- raise HEAP_START or shrink .bss")
 
     /DISCARD/ : {
         *(.comment)

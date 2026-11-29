@@ -10379,7 +10379,25 @@ static IdtPtr   g_idtp;
     "    add $4, %esp\n" \
     "    iret\n"
 
+#define ISR_STUB_NOERR(NAME, VEC) \
+    "    .globl " NAME "\n" \
+    "    " NAME ":\n" \
+    "    pushl $0\n" \
+    "    pushl $" VEC "\n" \
+    "    jmp isr_common\n"
+
 extern "C" void isr_common_c(uint32_t* esp);
+
+extern "C" void isr_noerr_0(void);   // #DE divide by zero
+extern "C" void isr_noerr_1(void);   // #DB debug
+extern "C" void isr_noerr_3(void);   // #BP breakpoint
+extern "C" void isr_noerr_4(void);   // #OF overflow
+extern "C" void isr_noerr_5(void);   // #BR bound range
+extern "C" void isr_noerr_6(void);   // #UD invalid opcode
+extern "C" void isr_noerr_7(void);   // #NM device not available
+extern "C" void isr_noerr_9(void);   // #CO coproc seg overrun
+extern "C" void isr_noerr_16(void);  // #MF x87 FPU error
+extern "C" void isr_noerr_19(void);  // #XM SIMD FPU error
 
 extern "C" void isr_err_8(void);   // #DF has error code
 extern "C" void isr_err_10(void);  // #TS
@@ -10393,6 +10411,8 @@ extern "C" void isr_err_30(void);  // #SX
 __asm__ (
     ".global isr_common_c\n"
     ".global isr_err_8,isr_err_10,isr_err_11,isr_err_12,isr_err_13,isr_err_14,isr_err_17,isr_err_30\n"
+    "isr_common:\n"              // all no-error-code stubs jump here
+    ISR_STUB_BODY
     "isr_err_8:  pushl $8;"  ISR_STUB_BODY
     "isr_err_10: pushl $10;" ISR_STUB_BODY
     "isr_err_11: pushl $11;" ISR_STUB_BODY
@@ -10401,9 +10421,24 @@ __asm__ (
     "isr_err_14: pushl $14;" ISR_STUB_BODY
     "isr_err_17: pushl $17;" ISR_STUB_BODY
     "isr_err_30: pushl $30;" ISR_STUB_BODY
+    ISR_STUB_NOERR("isr_noerr_0", "0")
+    ISR_STUB_NOERR("isr_noerr_1", "1")
+    ISR_STUB_NOERR("isr_noerr_3", "3")
+    ISR_STUB_NOERR("isr_noerr_4", "4")
+    ISR_STUB_NOERR("isr_noerr_5", "5")
+    ISR_STUB_NOERR("isr_noerr_6", "6")
+    ISR_STUB_NOERR("isr_noerr_7", "7")
+    ISR_STUB_NOERR("isr_noerr_9", "9")
+    ISR_STUB_NOERR("isr_noerr_16", "16")
+    ISR_STUB_NOERR("isr_noerr_19", "19")
 );
 
 extern "C" void isr_dummy(void);
+// isr_dummy: plain EOI + return.  Used for hardware IRQs (>= 32) and for
+// RESERVED exception vectors (kept at DPL 0): a ring-3 process cannot hit
+// one of those directly - `int <vec>` on a DPL-0 gate raises #GP, which the
+// #GP handler turns into a user-fault exit.  This stub never sees a
+// user-mode frame, so it needs no fault-recovery logic of its own.
 __asm__ (
     ".global isr_dummy\n"
     "isr_dummy:\n"
@@ -10446,6 +10481,9 @@ static const char* const g_exc_name[32] = {
 // (The canonical definition/declaration of boot_beacon lives in gui.cpp and
 // is also declared near kmain, but isr_common_c precedes that.)
 extern "C" void boot_beacon(uint8_t, uint8_t, uint8_t);
+// Terminate the current ring-3 process after a user-mode CPU fault instead
+// of halting the whole kernel (see syscall.cpp). Defined in syscall.cpp.
+extern "C" int sys_user_fault_exit(int vec);
 
 // 32-bit kernel: diag_step is a no-op.  The 32-bit kernel has its own ISR
 // framework (isr_common_c) and does not use the 64-bit IDT / disk-record
@@ -10474,6 +10512,31 @@ extern "C" void isr_common_c(uint32_t* esp){
     uint32_t edi   = esp[7];
     uint32_t cr2;
     __asm__ __volatile__("mov %%cr2, %0" : "=r"(cr2));
+
+    // -----------------------------------------------------------------
+    //  User-mode fault: recover instead of halting.
+    // -----------------------------------------------------------------
+    //  If the faulting CS is a ring-3 selector (0x1B ucode) the fault came
+    //  from a user process: a bad-pointer #PF, a user-mode #GP, an invalid
+    //  opcode, ... Terminate THAT process via the same sys_exit unwind path
+    //  (mini_longjmp back into enter_user) and let the kernel shell live on.
+    //  Without this branch the whole kernel halts (GRAY beacon).
+    //
+    //  isr_common_c() itself always runs on the ring-0 stack (the TSS
+    //  switches on the ring change), so it is safe to call back into
+    //  syscall.cpp from here.  #DF (8) and #MC (18) are NOT recoverable --
+    //  they indicate kernel-side corruption -- and are excluded.
+    uint32_t fcs = esp[11];
+    if ((fcs & 3) == 3 && vec != 8 && vec != 18){
+        serial_puts("\n*** USER-MODE FAULT (kernel survives) vec=");
+        serial_putdec((int)vec);
+        serial_puts(" ("); serial_puts(g_exc_name[vec < 32 ? vec : 31]); serial_puts(")\n");
+        serial_puts("EIP="); serial_hex(eip); serial_puts(" ERR="); serial_hex(err);
+        serial_puts(" CR2="); serial_hex(cr2); serial_puts(" CS="); serial_hex(fcs);
+        serial_puts("\n");
+        sys_user_fault_exit((int)vec);      // mini_longjmp into enter_user()
+        __builtin_unreachable();
+    }
 
     serial_puts("\n*** EXCEPTION ");
     char nb[4]; nb[0] = (char)('0' + vec/10); nb[1] = (char)('0' + vec%10); nb[2] = ' '; nb[3] = 0;
@@ -10519,17 +10582,44 @@ extern "C" void isr_common_c(uint32_t* esp){
 
 static void idt_init(){
     // Exceptions 0-31 -> useful handlers.
+    // All exception gates are DPL 0 (flags 0x8E).  This is CORRECT and the
+    // only safe choice:
+    //   * Real CPU faults (#PF/#GP/#UD/#DE/...) are generated internally by
+    //     the CPU, so the gate DPL is NOT consulted -- a DPL-0 gate catches a
+    //     faulting instruction in ring 3 just as well as a DPL-3 gate.
+    //   * A DPL-3 gate on an ERROR-CODE vector (e.g. #PF=14) is an attack
+    //     surface: `int 14` from ring 3 is then permitted, but the CPU pushes
+    //     a frame WITHOUT an error code ([14][EIP][CS][EFLAGS]...).  Our
+    //     isr_err_14 stub pushes its own vector, so isr_common_c sees
+    //     esp[11] = EFLAGS instead of CS; (EFLAGS & 3) == 2 != 3 and the
+    //     kernel takes the GRAY-HALT path -- user code could kill the whole
+    //     machine with one `int` instruction.  With DPL-0 gates, `int <vec>`
+    //     from ring 3 raises #GP AT THE GATE, which the real #GP handler
+    //     turns into a clean user-fault exit.
+    // The no-error-code stubs (isr_noerr_*) are still required so REAL #DE/
+    // #UD/#NM/... faults reach isr_common_c (isr_dummy would just EOI+iret
+    // and the faulting instruction would refire forever).
     for (int i = 0; i < 32; i++){
         uint32_t handler = (uint32_t)&isr_dummy;
+        if (i == 0)  handler = (uint32_t)&isr_noerr_0; // #DE
+        if (i == 1)  handler = (uint32_t)&isr_noerr_1; // #DB
+        if (i == 3)  handler = (uint32_t)&isr_noerr_3; // #BP
+        if (i == 4)  handler = (uint32_t)&isr_noerr_4; // #OF
+        if (i == 5)  handler = (uint32_t)&isr_noerr_5; // #BR
+        if (i == 6)  handler = (uint32_t)&isr_noerr_6; // #UD
+        if (i == 7)  handler = (uint32_t)&isr_noerr_7; // #NM
         if (i == 8)  handler = (uint32_t)&isr_err_8;   // #DF
-        if (i == 10) handler = (uint32_t)&isr_err_10;
-        if (i == 11) handler = (uint32_t)&isr_err_11;
-        if (i == 12) handler = (uint32_t)&isr_err_12;
-        if (i == 13) handler = (uint32_t)&isr_err_13;
-        if (i == 14) handler = (uint32_t)&isr_err_14;
-        if (i == 17) handler = (uint32_t)&isr_err_17;
-        if (i == 30) handler = (uint32_t)&isr_err_30;
-        idt_set_gate((uint8_t)i, handler, 0x08, 0x8E);
+        if (i == 9)  handler = (uint32_t)&isr_noerr_9; // #CO
+        if (i == 10) handler = (uint32_t)&isr_err_10;  // #TS
+        if (i == 11) handler = (uint32_t)&isr_err_11;  // #NP
+        if (i == 12) handler = (uint32_t)&isr_err_12;  // #SS
+        if (i == 13) handler = (uint32_t)&isr_err_13;  // #GP
+        if (i == 14) handler = (uint32_t)&isr_err_14;  // #PF
+        if (i == 16) handler = (uint32_t)&isr_noerr_16; // #MF
+        if (i == 17) handler = (uint32_t)&isr_err_17;  // #AC
+        if (i == 19) handler = (uint32_t)&isr_noerr_19; // #XM
+        if (i == 30) handler = (uint32_t)&isr_err_30;  // #SX
+        idt_set_gate((uint8_t)i, handler, 0x08, 0x8E); // P,DPL0,32-bit intr
     }
     // Vectors 32-255 -> dummy handler (hardware IRQs, spurious interrupts).
     for (int i = 32; i < 256; i++)

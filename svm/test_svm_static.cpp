@@ -8,12 +8,11 @@
 //        fail to compile otherwise);
 //    2. the runtime layout numbers match what the assertions claim
 //       (printed, so a mismatch is visible rather than assumed);
-//    3. svm_probe() behaves correctly on THIS host -- including the
-//       expected failure path, since this WSL2 machine has no SVM.
+//    3. the CPL3-safe CPUID part of svm_probe() behaves correctly on
+//       THIS host (it must never execute RDMSR in user space).
 //
-//  Point 3 is the important one: a detector that reports "unsupported"
-//  on a machine that genuinely lacks SVM is correct behaviour, and we
-//  can demonstrate that here WITHOUT any risk.
+//  Point 3 is the important one: the detector must report exactly what
+//  CPUID says, whether SVM is present or absent, without risking a #GP.
 // =====================================================================
 #include <stdio.h>
 #include <string.h>
@@ -102,9 +101,13 @@ int main(void) {
     CHECK(SVM_NESTED_CTL_NP_ENABLE == 1ull, "NP_ENABLE is nested_ctl bit0");
 
     // ---- 5. the live probe on THIS host ----
-    printf("\n[live probe on this host]\n");
+    // Use the CPUID-only subset here: the full svm_probe() reads VM_CR /
+    // VM_HSAVE_PA / EFER with RDMSR, which is a privileged instruction and
+    // would #GP in this user-space harness now that WSL actually exposes
+    // the SVM feature bit.  Kernel callers still use the full probe.
+    printf("\n[live probe on this host (CPUID-only, CPL3-safe)]\n");
     svm_caps caps;
-    int rc = svm_probe(&caps);
+    int rc = svm_probe_cpuid(&caps);
     printf("  result          = %d (%s)\n", rc, svm_probe_str(rc));
     printf("  vendor is AMD   = %u\n", caps.is_amd);
     printf("  CPUID ext ECX   = 0x%08X\n", caps.cpuid_ext_features_ecx);
@@ -117,17 +120,16 @@ int main(void) {
 
     CHECK(caps.is_amd == 1, "host CPU is AuthenticAMD");
 
-    // This machine (WSL2 on Hyper-V) does not expose SVM.  The detector
-    // MUST report that clearly rather than pretending support exists.
+    // WSL2 now exposes real nested AMD-V.  Either answer is valid; what
+    // matters is that the CPUID facts and the convenience answer agree.
     if (rc != SVM_OK) {
-        printf("  NOTE: SVM unavailable here -- this is the EXPECTED result\n");
-        printf("        on WSL2 (Hyper-V: Nested features: 0x0).\n");
+        printf("  NOTE: CPUID reports no usable SVM on this host.\n");
         CHECK(caps.has_svm == 0, "has_svm correctly reported as 0");
-        CHECK(svm_is_supported() == 0, "svm_is_supported() agrees: not supported");
+        CHECK(svm_is_supported_cpuid() == 0, "CPUID support answer agrees: not supported");
     } else {
-        printf("  SVM appears available on this host.\n");
+        printf("  SVM is advertised by this host's CPUID.\n");
         CHECK(caps.has_svm == 1, "has_svm reported as 1");
-        CHECK(svm_is_supported() == 1, "svm_is_supported() agrees: supported");
+        CHECK(svm_is_supported_cpuid() == 1, "CPUID support answer agrees: supported");
     }
 
     // ---- 6. failure paths must be honest ----

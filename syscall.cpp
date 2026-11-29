@@ -93,6 +93,35 @@ extern "C" int sys_exit_current(int code){
 extern "C" int sys_last_exit_code(void){ return g_last_exit_code; }
 
 // ---------------------------------------------------------------------
+//  sys_user_fault_exit: terminate the current ring-3 process after a CPU
+//  fault (e.g. a bad-pointer #PF / user-mode #GP / invalid opcode).
+// ---------------------------------------------------------------------
+//  isr_common_c() detects an exception whose saved CS is a ring-3
+//  selector and calls this INSTEAD of halting the whole kernel.  It reuses
+//  the exact SYS_EXIT unwind path: mini_longjmp back into enter_user(),
+//  so the shell survives and can report the fault as a process exit code.
+//
+//  Returns the exit code (0x"F00"+vec => 0xF00E for a #PF bad pointer) to
+//  any ring-0 caller that does not have a ring-3 context active; never
+//  returns while a ring-3 process is running.
+// ---------------------------------------------------------------------
+extern "C" int sys_user_fault_exit(int vec){
+    int code = 0xF000 + vec;
+    g_last_exit_code = code;
+    serial_puts("[sys] user fault vec=");
+    serial_putdec(vec);
+    serial_puts(" -> exit code 0x");
+    serial_hex((uint32_t)code);
+    serial_puts("\n");
+
+    if (g_current && g_current->ring == 3){
+        mini_longjmp(&g_user_ctx, 1);
+        __builtin_unreachable();
+    }
+    return code;
+}
+
+// ---------------------------------------------------------------------
 //  enter_user: switch ring 0 -> ring 3
 // ---------------------------------------------------------------------
 extern "C" int enter_user(uint32_t entry, uint32_t stack_top){
@@ -121,9 +150,9 @@ extern "C" int enter_user(uint32_t entry, uint32_t stack_top){
 
     serial_puts("[enter_user] unwound back to ring 0\n");
 
-    // Returned here via mini_longjmp (sys_exit). Back in ring 0.
+    // Returned here via mini_longjmp (sys_exit / user fault). Back in ring 0.
     if (g_current) g_current->ring = 0;
-    return 0;
+    return sys_last_exit_code();
 }
 
 // ---------------------------------------------------------------------
@@ -139,8 +168,10 @@ extern "C" void sys_dispatch(SysRegs* r){
                 serial_puts(" uid=");
                 serial_putdec((int)g_current->uid);
                 serial_puts("\n");
+                int code = (int)r->ebx;
+                r->eax = 0;
                 // Unwind straight back into enter_user() (the setjmp return).
-                mini_longjmp(&g_user_ctx, 1);
+                sys_exit_current(code);
                 __builtin_unreachable();
             }
             case SYS_WRITE: {

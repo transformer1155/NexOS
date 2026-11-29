@@ -356,6 +356,12 @@ void blend_rect(int x, int y, int w, int h, Color c, int alpha);
     //  edge that lets the desktop / window behind show through.)
     inline void blend_pixel(int x, int y, Color c, int alpha) {
         if (alpha <= 0) return;
+        // HARD CLAMP.  draw_rounded_rect()/draw_circle() used to hand us
+        // coverage=256; (255 - alpha) then went negative and a bright
+        // foreground overflowed into bit 24, writing illegal 0x01RRGGBB
+        // pixels.  Coverage is defined as 0..255 everywhere else in the
+        // engine, so enforce that contract here as well.
+        if (alpha > 255) alpha = 255;
         if ((uint32_t)x >= width || (uint32_t)y >= height) return;
         uint32_t d = backbuffer[y * width + x];
         int dr = (int)((d >> 16) & 0xFF), dg = (int)((d >> 8) & 0xFF), db = (int)(d & 0xFF);
@@ -539,6 +545,12 @@ void draw_text_utf8(int x, int y, const char* s, Color fg, Color bg);
 
     // Same but transparent (CJK glyphs only draw fg pixels).
 void draw_text_utf8_transparent(int x, int y, const char* s, Color fg);
+
+    // Clean weighted text: single rasterisation + coverage-domain horizontal
+    // swell (no double-blend grime).  weight 0=normal 1=bold 2=bold+tracking.
+    // UTF-8 aware; CJK keeps true coverage (no dilation) so Chinese stays sharp.
+int  draw_char_weighted(int x, int y, char ch, Color fg, int weight);
+void draw_text_weighted(int x, int y, const char* s, Color fg, int weight);
 
 void clear_screen(Color c);
 
