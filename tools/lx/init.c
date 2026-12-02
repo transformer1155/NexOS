@@ -32,9 +32,15 @@
 #include <sys/sysmacros.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <poll.h>      /* watchdog around the busybox proxy pipe */
+#include <signal.h>    /* SIGKILL, kill() for the watchdog */
+#include <errno.h>     /* EINTR handling in the watchdog loop */
 
 static int g_out = -1;
 static int g_pf  = -1;   /* /dev/port (char 1:4): kernel-side inb, 0x620  */
+
+static unsigned long long now_ms(void);   /* defined below run_sh() */
+static void put_dec(unsigned long v);     /* defined below run_sh() */
 
 /* ---- console mailbox (GPA 0xC0000000 via /dev/mem) -------------------
  * The VMM aliases the first 2 MiB page of the device hole to real memory.
@@ -118,18 +124,40 @@ static void vput(const char* s, unsigned int n){
 
 static void put(const char* s);   /* defined below */
 
+/* ---- watchdog bounds for the busybox proxy --------------------------
+ * This kernel has CONFIG_DEVMEM off, so init's console mailbox is offline
+ * and every output byte costs one OUT on 0x621 (measured ~0.25-0.3 guest
+ * seconds/byte).  A command may legitimately emit nothing for a long
+ * stretch, so the idle cap is deliberately generous; the total budget
+ * bounds a wedged command (net.sh needs ~366 guest s for ~1500 B).
+ * On timeout we kill the child's process group and return -2, so the
+ * caller still prints [exit=127] instead of hanging silently. */
+#define RUNSH_IDLE_MS     60000u    /* 60 s idle cap for normal commands   */
+#define RUNSH_BOOT_IDLE_MS 300000u  /* /boot.sh loads ext4.ko (~190 s silent) */
+#define RUNSH_TOTAL_MS   600000u    /* 10 min total wall-clock budget      */
+
 /* Run one line through busybox sh and echo its output byte-for-byte.
  * Shared by the boot script and by every command nxsh does not implement
  * itself, so both paths print identically. */
 static int run_sh(const char* line){
+    unsigned long long t0 = now_ms();
+
     int pfd[2];
     if (pipe(pfd) != 0){ put("nxsh: pipe failed"); flush_line(); return -1; }
     pid_t p = fork();
     if (p == 0){
+        /* Own process group: on timeout kill(-p, SIGKILL) reaps the whole
+         * tree, including a grandchild that inherited fd 1/2 and would
+         * otherwise keep the pipe write end open forever. */
+        (void)setpgid(0, 0);
         (void)close(pfd[0]);
         (void)!dup2(pfd[1], 1);
         (void)!dup2(pfd[1], 2);
         (void)close(pfd[1]);
+        /* PID1's private /dev/port and /dev/kmsg fds must not leak into
+         * the command process.  Never close 0/1/2. */
+        if (g_out > 2) (void)close(g_out);
+        if (g_pf  > 2) (void)close(g_pf);
         char* const av[] = { (char*)"/bin/busybox", (char*)"sh",
                              (char*)"-c", (char*)line, 0 };
         char* const ev[] = { (char*)"PATH=/bin", 0 };
@@ -137,13 +165,70 @@ static int run_sh(const char* line){
         _exit(127);
     }
     (void)close(pfd[1]);
+
+    /* /boot.sh's insmod ext4.ko runs ~190 s with no output (measured in
+     * stor_con_1.log: "insmod ext4" -> "filesystem stack loaded" spans
+     * t=124 -> t=318 guest seconds), so the generic 60 s idle cap would
+     * kill a healthy data-disk boot.  Give that one script more room. */
+    unsigned long long idle_cap = RUNSH_IDLE_MS;
+    if (line[0]=='/' && line[1]=='b' && line[2]=='o' && line[3]=='o' &&
+        line[4]=='t' && line[5]=='.' && line[6]=='s' && line[7]=='h' &&
+        line[8]==0) idle_cap = RUNSH_BOOT_IDLE_MS;
+
     char rbuf[64];
-    ssize_t n;
-    while ((n = read(pfd[0], rbuf, sizeof rbuf)) > 0)
-        vput(rbuf, (unsigned int)n);
+    unsigned long long last_out = now_ms();
+    int timed_out = 0;
+    for (;;){
+        unsigned long long now = now_ms();
+        unsigned long long run = now - t0;
+        if (run >= RUNSH_TOTAL_MS){ timed_out = 1; break; }
+        unsigned long long idle = now - last_out;
+        unsigned long long idle_left = idle < idle_cap ? idle_cap - idle : 0u;
+        unsigned long long total_left = RUNSH_TOTAL_MS - run;
+        int wait_ms = (int)(idle_left < total_left ? idle_left : total_left);
+        if (wait_ms < 1) wait_ms = 1;
+        struct pollfd pw = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
+        int pr = poll(&pw, 1, wait_ms);
+        if (pr > 0){
+            if (pw.revents & POLLIN){
+                ssize_t n = read(pfd[0], rbuf, sizeof rbuf);
+                if (n > 0){
+                    vput(rbuf, (unsigned int)n);
+                    last_out = now_ms();
+                    continue;
+                }
+                if (n == 0) break;               /* EOF: all writers gone */
+                if (errno == EINTR) continue;
+                break;                           /* hard read error */
+            }
+            if (pw.revents & (POLLHUP | POLLERR)) break;
+            continue;
+        }
+        if (pr == 0){
+            now = now_ms();
+            if (now - t0 >= RUNSH_TOTAL_MS || now - last_out >= idle_cap)
+                timed_out = 1;
+            if (timed_out) break;
+            continue;
+        }
+        if (errno == EINTR) continue;
+        break;                                   /* poll error */
+    }
+    if (timed_out){
+        (void)kill(-p, SIGKILL);
+        put("[RUNSH] timeout: kill(-"); put_dec((unsigned long)p);
+        put(")"); flush_line();
+    }
     (void)close(pfd[0]);
     int st = 0;
     waitpid(p, &st, 0);
+    if (timed_out){
+        /* Diagnostic only: the normal path prints ZERO extra bytes (every
+         * byte costs one OUT on 0x621 and burns VMM timer quota here). */
+        put("[RUNSH] end rc=-2 t="); put_dec((unsigned long)(now_ms() - t0));
+        put("ms"); flush_line();
+        return -2;
+    }
     return WEXITSTATUS(st);
 }
 

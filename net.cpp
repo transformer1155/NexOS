@@ -3809,6 +3809,12 @@ int net_init(void){
     if (g_bridge_enabled){
         // L1 is a transparent pipe here: no local IP ownership, no ARP of
         // its own, and no HTTP server on the address the guest DHCPs.
+        // Relinquish the SLIRP default: bridge mode means L1 owns no IPv4
+        // address, so a stale 10.0.2.15 must never answer an ARP, accept a
+        // packet, or source one (e.g. from a late httpc/ssh state machine
+        // or a future net_get_ip() caller) on the guest's behalf.  The
+        // non-bridge path keeps 10.0.2.15 byte-for-byte unchanged.
+        our_ip = 0;
         g_net_up = true;
         net_serial("[NET] Bridge mode: L1 not claiming 10.0.2.15\n");
         return 0;
