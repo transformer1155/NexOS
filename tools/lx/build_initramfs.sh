@@ -94,6 +94,7 @@ python3 tools/lx/mk_initramfs.py build/lx/init build/lx/initramfs.cpio \
     tools/lx/boot.sh:/boot.sh tools/lx/net.sh:/net.sh \
     tools/lx/tcp.sh:/tcp.sh tools/lx/ipv6.sh:/ipv6.sh \
     tools/lx/udp.sh:/udp.sh tools/lx/udhcpc.script:/udhcpc.script \
+    tools/lx/resolv.conf:/etc/resolv.conf \
     build/lx/udp_echo:/udp_echo $MODS
 # Fail loudly if the cpio is somehow stale: the acceptance runs boot exactly
 # this file, and a silent stale init costs hours of phantom debugging.

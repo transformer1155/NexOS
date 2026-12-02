@@ -9,6 +9,19 @@ case "$1" in
         # On renew the default route may already exist; that is not fatal.
         busybox ip route add default via $router 2>/dev/null
         echo "[udp] bound ip=$ip router=$router dns=$dns"
+        # The initramfs ships /etc/resolv.conf with 10.0.2.2 (the synthetic
+        # peer's DNS).  On a real lease that answer is wrong: QEMU SLIRP
+        # hands out 10.0.2.3 and a tap bridge is served by the host's DNS.
+        # Replace, never append -- busybox uses the first nameserver first,
+        # so a stale entry would blackhole every lookup.  Zero extra output
+        # bytes: the console path costs ~0.25 guest s per byte here.
+        if [ -n "$dns" ]; then
+            busybox mkdir -p /etc
+            : > /etc/resolv.conf
+            for ns in $dns; do
+                busybox printf 'nameserver %s\n' "$ns" >> /etc/resolv.conf
+            done
+        fi
         ;;
 esac
 exit 0

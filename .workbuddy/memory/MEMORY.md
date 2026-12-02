@@ -48,7 +48,7 @@
 - 内核盘在 **IDE 次级 master**（`if=ide,index=2`，base 0x170，drv 0xE0）。**只能逐扇区读**：多扇区 READ 会静默返回第 1 扇区正确、其余全 0。14.5MB ≈ 60s。
 - LX NPT **不是 identity**：GPA 0..256MiB → HPA 0x01A00000；GPA 0xC0000000..4GiB → 同一 2MiB 零页（“设备不存在读回 0”，否则 HPET 探测 NPF）。
 - 64 位入口靠 guest 内 26 字节 trampoline 设 RSI/RBX/RBP（VMCB 只存 RAX/RSP）。
-- cmdline 必须含 `no-kvmclock`（否则 pvclock_tsc_khz 除零 #DE）+ `acpi=off pci=off nosmp rdinit=/init`。
+- cmdline **现行**（2026-11-22 起，`.attic64/kernel64.cpp:12916-12931`）：`console=ttyS0,115200 earlycon=uart,io,0x3f8,115200n8 ignore_loglevel nokaslr no-kvmclock rdinit=/init pci=off maxcpus=<N> nox2apic no_timer_check apic=debug panic=1 loglevel=7 tsc_early_khz=<...>`。**`acpi=off` 与 `nosmp` 早已移除**——`nosmp` 会禁用整个 APIC 初始化，绝不能出现；`maxcpus` 才是受支持的 CPU 数旋钮，且必须与 MADT 一致。`no-kvmclock` 仍必需（否则 pvclock_tsc_khz 除零 #DE）。旧记录"cmdline 必须含 acpi=off pci=off nosmp"已作废。
 - initrd：盘上 LBA 32768 自描述块（`LXR1`+u32 size）→ GPA 0x05000000；newc cpio，`tools/lx/`。
 - 虚拟 8259/8254 已打通（2026-11-21 阶段 9）：PIT ch0 250Hz → `pit_poll()` → 8259 IRQ0 → 注入 vector 0x30，guest 的 `mask_and_ack_8259A` 真读 ISR/写 EOI。guest 侧证据是 `/init` 的 5×nanosleep 全部返回；VMM 侧 `injected == eoi`。
 - **中断投递必须用 EVENTINJ（VMCB 0x0A8 = `0x80000000 | type<<8 | vector`）**，不要用 `int_ctl` 的 V_IRQ：嵌套环境下 V_IRQ `injected=3330 / eoi=0`，补 V_IGN_TPR/V_INTR_PRIO 也无效；EVENTINJ 在 VMRUN 入口确定性注入，实测 100% 送达。仍须"只在 RFLAGS.IF=1 时 armed、每次 exit 清掉"。
@@ -57,6 +57,7 @@
 - **第 13 阶段（2026-11-27）TCP/HTTP 已通**：复用 VIO1，仅 `lx_net_ipv4()` 加 `ip[9]==6` 分派；4 槽状态机、固定 ISN、20 字节 TCP 头、BE 序号 helper、伪首部网络序校验；对端 10.0.2.2:80 回固定 `NEXOS-TCP-OK`。两个坑：①回 SYN|ACK 的**目的 IP 必须取入向帧的源地址 `ip+12`**，用 `ip+16` 会写成 10.0.2.2 自己，guest 重传 SYN 不握手（校验和是对的，只能看原始帧）；②initramfs 无 `/tmp`，busybox wget 需在脚本里先 `mkdir -p /tmp`，否则 TCP 全通但 body 空。验收 `tools/verify/run_linux_guest_tcp_kvm.sh`（15 断言，单启动约 7.5 分钟）。
 - **`lx_run_guest` GPR 槽位必须按架构序**（RAX0/RCX1/RDX2/RBX3/…RBP5/RSI6/RDI7/R8-15）；曾把前三个错位，guest 无感但 C 侧读 RCX 得到 RBX。
 - MSR_PROT 位图只覆盖 0x0000-0x1FFF 与 0xC0000000-0xC0001FFF，**其余 MSR 恒被拦截** → 未知 MSR 必须读回 0/忽略写，不能停机。
-- LAPIC timer 模型完备但未被内核选中（`lvt_timer=0x10000 icr=0`）：acpi=off 无 MADT/MP → 内核选 PIT 当 clockevent。要让它被选中需造 MADT。
+- **MADT + LAPIC timer 早已打通（2026-11-22 起，旧记录"未被选中/需造 MADT"作废）**：`svm/acpi_tables.h:186-321` 构建完整 RSDP/XSDT/FADT/MADT/DSDT，`.attic64/kernel64.cpp:12888-12889` 调 `acpi_build_n()`；MADT 含 IOAPIC@0xFEC00000 + IRQ0→GSI2 override（`:248-294`）。guest 广告 TSC-deadline（CPUID.1 ECX bit 24）并建模 MSR 0x6E0，内核 LAPIC timer 直驱 TSC，实测 `lvt_active=0x000400EC`（mode bits=10）。`tools/verify/run_linux_guest_kvm.sh:110-155` 含 3 条 ACPI/APIC 断言 + LAPIC timer 编程/开火断言。PIOAPIC 路由 GSI2 成功即旁路 8259 fallback。
+- **MSI/MSI-X 不可行（第 20D 调研，2026-12-02）**：guest 设备是 **virtio-mmio**（DSDT VIO0/VIO1，GSI5/6），非 PCI；`kernel64.cpp:10206` 注释明确 `no PCI config space, no MSI-X, one interrupt line`。virtio-mmio 规范无 MSI capability（只在 PCI 配置空间），cmdline `pci=off` 且无 config space 可放 capability。0xCF8/0xCFC 拦截是 Route B 直通代理（转发到宿主真 PCI），不是 guest 虚拟设备配置空间。强行做需虚拟 PCI config space + virtio-pci 设备模型 + 重建 guest 内核/initramfs（触硬约束），而收益≈0：现有每次中断只是 `ioapic_route()` 两次数组读 + LAPIC IRR/ISR 置位 + 一次 EVENTINJ，MSI 省不掉 VMEXIT/EVENTINJ 开销。若真要做须单独立项，不与常规阶段耦合。
 - guest `/init`：**不要 mount("proc")**（挂了之后所有输出消失）；用 /dev/kmsg 整行一次写出（printk 会按换行拆记录）。
 - 报告：build/lx/linux_guest_report.md；验收：tools/verify/run_linux_guest_kvm.sh（11 项，含 sleep 证据与 injected==eoi）、run_multi_vcpu_kvm.sh（实验性）；host 单测 `svm/test_mmio.cpp` 94/94。

@@ -216,12 +216,41 @@ static int run_sh(const char* line){
     }
     if (timed_out){
         (void)kill(-p, SIGKILL);
+        /* setpgid() runs in the child.  If the timeout fires before it does,
+         * -p does not exist yet and kill(-p) returns ESRCH -- kill the leader
+         * directly as well so that race cannot leave a live child behind. */
+        (void)kill(p, SIGKILL);
         put("[RUNSH] timeout: kill(-"); put_dec((unsigned long)p);
         put(")"); flush_line();
     }
     (void)close(pfd[0]);
     int st = 0;
-    waitpid(p, &st, 0);
+    /* Bounded reap: a child wedged in uninterruptible kernel sleep (D state)
+     * ignores SIGKILL until the kernel call unwinds, and a plain blocking
+     * waitpid() would wedge PID1 -- the very failure this watchdog exists to
+     * stop.  WNOHANG + 20 ms poll with a hard 5 s ceiling.  Normal commands
+     * have already exited at EOF and are reaped on the first call: zero
+     * extra output bytes, at most one sleep interval of extra latency. */
+    {
+        unsigned long long wt0 = now_ms();
+        for (;;){
+            pid_t wr = waitpid(p, &st, WNOHANG);
+            if (wr == p || wr == (pid_t)-1) break;
+            if (now_ms() - wt0 >= 5000u){
+                st = 0;
+                if (!timed_out){
+                    put("[RUNSH] wait timeout: kill("); put_dec((unsigned long)p);
+                    put(")"); flush_line();
+                    (void)kill(-p, SIGKILL);
+                    (void)kill(p, SIGKILL);
+                }
+                timed_out = 1;
+                break;
+            }
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000L };
+            (void)nanosleep(&ts, NULL);
+        }
+    }
     if (timed_out){
         /* Diagnostic only: the normal path prints ZERO extra bytes (every
          * byte costs one OUT on 0x621 and burns VMM timer quota here). */
