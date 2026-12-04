@@ -46,7 +46,7 @@ timeout -s KILL "$TIMEOUT" qemu-system-x86_64 \
     -drive format=raw,file="$VMM",cache=writeback,if=ide,index=0 \
     -drive format=raw,file="$GDISK",cache=writeback,if=ide,index=2 \
     -device loader,addr=0x5023,data=1,data-len=1 \
-    -device loader,addr=0x5025,data=1,data-len=1 \
+    ${LXSMP:+-device loader,addr=0x5025,data=1,data-len=1} \
     -device isa-debug-exit,iobase=0x501,iosize=0x04 \
     -m 2048 -display none -no-reboot \
     -serial "file:/tmp/ipv6_ser_$TAG.log" \

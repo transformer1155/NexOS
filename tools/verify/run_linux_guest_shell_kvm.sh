@@ -91,7 +91,7 @@ timeout -s TERM "$TIMEOUT" qemu-system-x86_64 \
     -drive format=raw,file="$IMG",cache=writeback,if=ide,index=0 \
     -drive format=raw,file="$DISK",cache=writeback,if=ide,index=2 \
     -device loader,addr=0x5023,data=1,data-len=1 \
-    -device loader,addr=0x5025,data=1,data-len=1 \
+    ${LXSMP:+-device loader,addr=0x5025,data=1,data-len=1} \
     -device isa-debug-exit,iobase=0x501,iosize=0x04 \
     -m 2048 -display none -no-reboot \
     -serial "file:$SER" -serial "file:$SER2" >"$QERR" 2>&1
@@ -112,7 +112,13 @@ check() { if grep -aFq "$1" "$SER" "$SER2"; then echo "PASS: $2"; else echo "FAI
 checkre() { if grep -aEq "$1" "$SER" "$SER2"; then echo "PASS: $2"; else echo "FAIL: $2"; rc=1; fi; }
 check "[LX] bzImage: v"                    "bzImage setup header parsed"
 check "Linux version"                      "the real kernel printed its banner"
-check "smp: Brought up 1 node, 2 CPUs"     "both vCPUs came up (SMP path)"
+# Only meaningful when LXSMP=1 actually gave the guest a second vCPU; with the
+# default single-vCPU guest the kernel correctly reports one.
+if [ "${LXSMP:-0}" = "1" ]; then
+    check "smp: Brought up 1 node, 2 CPUs" "both vCPUs came up (SMP path)"
+else
+    check "smp: Brought up 1 node, 1 CPU"  "guest came up as a single CPU"
+fi
 check "[LX] vkbd:"                         "VMM attached the virtual keyboard"
 check "keyboard attached; entering nxsh"   "guest entered the interactive shell"
 check "nxsh> echo NEXOS-SHELL-OK"          "host keystrokes echoed by the shell"

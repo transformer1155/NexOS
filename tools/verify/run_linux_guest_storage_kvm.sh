@@ -52,7 +52,7 @@ boot() {   # $1 = commands file, $2 = tag
         -drive format=raw,file="$GDISK",cache=writeback,if=ide,index=2 \
         -drive format=raw,file="$DATA",cache=writeback,if=ide,index=3 \
         -device loader,addr=0x5023,data=1,data-len=1 \
-        -device loader,addr=0x5025,data=1,data-len=1 \
+        ${LXSMP:+-device loader,addr=0x5025,data=1,data-len=1} \
         -device isa-debug-exit,iobase=0x501,iosize=0x04 \
         -m 2048 -display none -no-reboot \
         -serial "file:/tmp/stor_ser_$tag.log" \

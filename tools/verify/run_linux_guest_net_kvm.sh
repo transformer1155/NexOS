@@ -17,6 +17,14 @@
 #  No data disk is attached on purpose: /boot.sh short-circuits the ext4
 #  stack when there is no disk, so the test costs one short boot instead of
 #  two 14-minute ones.
+#
+#  Single vCPU by default, for speed: this test is about the virtio-net path,
+#  not about SMP, and a second vCPU doubles HLT exits and roughly triples the
+#  wall time.  Run with LXSMP=1 to attach the 0x5025 magic; 2-vCPU guests now
+#  boot all the way to /init (run_linux_guest_smp_kvm.sh asserts CPU1 coming up
+#  and the AP VMCB being built on the SIPI, which needs the LAPIC ICR
+#  destination-mode handling in lx_route_ipi(): Linux sends IPIs in flat
+#  LOGICAL mode, so ICR[19:12] is a cpu bitmap and not a physical apic id).
 # ============================================================================
 cd /mnt/e/NexOS/NexOS || exit 9
 mkdir -p build/lxstor
@@ -45,7 +53,7 @@ timeout -s KILL "$TIMEOUT" qemu-system-x86_64 \
     -drive format=raw,file="$VMM",cache=writeback,if=ide,index=0 \
     -drive format=raw,file="$GDISK",cache=writeback,if=ide,index=2 \
     -device loader,addr=0x5023,data=1,data-len=1 \
-    -device loader,addr=0x5025,data=1,data-len=1 \
+    ${LXSMP:+-device loader,addr=0x5025,data=1,data-len=1} \
     -device isa-debug-exit,iobase=0x501,iosize=0x04 \
     -m 2048 -display none -no-reboot \
     -serial "file:/tmp/net_ser_$TAG.log" \
