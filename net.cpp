@@ -50,6 +50,18 @@ extern "C" {
 }
 static bool g_use_virtio = false;
 
+// ---- Stage-21B transport: optional RTL8139 PCI NIC (net_rtl8139.cpp) ----
+// Included at the end of this TU, so declare its entry points here.  A real
+// PCI NIC is the first transport that can work on bare metal; virtio stays
+// preferred in VMs and NE2000 ISA remains the last-resort fallback.
+extern "C" {
+    int  rtl8139_probe(void);
+    void rtl8139_send(const uint8_t* data, int len);
+    int  rtl8139_recv(uint8_t* buf, int maxlen);
+    const uint8_t* rtl8139_mac(void);
+}
+static bool g_use_rtl = false;
+
 // ---- Optional idle hook -------------------------------------------------
 // Pumped from net_http_get's blocking poll loop below.  The 32-bit kernel
 // installs its early boot animation here (see bootsplash.cpp) so the spinner
@@ -312,6 +324,7 @@ static void nic_init(){
 
 static void nic_send(const uint8_t* data, int len){
     if (g_use_virtio){ virtio_net_send(data, len); return; }
+    if (g_use_rtl){ rtl8139_send(data, len); return; }
     if (!nic_present || len <= 0) return;
     if (len > 1514) len = 1514;
     if (len < 60) len = 60;  // minimum Ethernet frame
@@ -400,6 +413,7 @@ static void tx_flush(void){
 
 static int nic_receive(uint8_t* buf, int maxlen){
     if (g_use_virtio) return virtio_net_recv(buf, maxlen);
+    if (g_use_rtl) return rtl8139_recv(buf, maxlen);
     if (!nic_present) return 0;
 
     uint8_t bnry = ninb(NE_BASE + NE_BNRY);
@@ -3790,8 +3804,9 @@ int net_init(void){
     // promiscuous RCR bit is applied in the same init pass.
     g_bridge_enabled = (*(volatile uint8_t*)0x5026u == 1u);
 
-    // Stage-1 transport: prefer virtio-net PCI when present, else NE2000 ISA.
-    // Bridge mode always picks the NE2000 (the L1 NIC the VMM pumps) and never
+    // Transport priority: virtio-net PCI (VMs), then RTL8139 PCI (real
+    // hardware), then NE2000 ISA (legacy / bridge L1).  Bridge mode skips
+    // both PCI drivers and always picks the NE2000 the VMM pumps, and never
     // claims 10.0.2.15 for itself -- that address belongs to the L2 guest.
     if (!g_bridge_enabled && virtio_net_probe() != 0){
         g_use_virtio = true;
@@ -3799,6 +3814,12 @@ int net_init(void){
         for (int i = 0; i < 6; i++) nic_mac[i] = m[i];
         nic_present = true;
         net_serial("[NET] Using virtio-net PCI driver\n");
+    } else if (!g_bridge_enabled && rtl8139_probe() != 0){
+        g_use_rtl = true;
+        const uint8_t* m = rtl8139_mac();
+        for (int i = 0; i < 6; i++) nic_mac[i] = m[i];
+        nic_present = true;
+        net_serial("[NET] Using RTL8139 PCI driver\n");
     } else if (!nic_detect()){
         net_serial("[NET] NE2000 not detected!\n");
         return -1;
@@ -5444,3 +5465,7 @@ extern "C" __attribute__((weak)) void term_clear_ssh_sink(void){}
 // Compiled as part of net.o; probe-gated in net_init() via g_use_virtio, so the
 // default "-net nic,model=ne2k_isa" build is completely unaffected.
 #include "net_virtio.cpp"
+
+// Stage-21B: RTL8139 PCI NIC for real hardware.  Same #include pattern as
+// above; probe-gated in net_init() so no-PCI / bridge builds are unaffected.
+#include "net_rtl8139.cpp"
