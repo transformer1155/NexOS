@@ -4029,6 +4029,8 @@ static void cmd_help(){
     term.write("  Web UI:     http://10.0.2.15:8080 (from host: localhost:8080)\n");
     term.write("\nKernel switching:\n");
     term.write("  switch      Switch to 32-bit kernel (loads from LBA 33)\n");
+    term.write("  lxguest     Boot Linux bzImage as SVM guest (root, one-shot)\n");
+    term.write("              poweroff inside the guest returns to NexOS\n");
     term.write("\nSecurity (login + rwx permissions + consent engine):\n");
     term.write("  whoami      Show current user\n");
     term.write("  id          Show uid/gid of current user\n");
@@ -4424,6 +4426,20 @@ static void cmd_fatinfo(){
 // ----- Script runner -----
 static bool g_in_script = false;
 static void run_command(const char* line);  // forward declaration
+
+// ---- Stage 21A: QEMU-independent Linux-guest entry -----------------------
+// The QEMU boot flags (0x5023/0x5024/...) are read in kmain64 BEFORE the
+// shell exists.  On real hardware nobody writes them, so a root operator
+// starts the kernel's own bzImage/VMRUN path explicitly.  One-shot by
+// design: svm_lx_bringup() leaves the guest RAM window allocated (:15117),
+// so repeating it inside one boot would leak a large physical range.
+static bool     g_lx_manual_used   = false;   // consumed the one-shot
+static bool     g_lx_manual_active = false;   // guest running via CLI/hotkey
+static bool     g_lx_f12_down      = false;   // i8042 auto-repeat latch
+static bool     g_lx_f12_armed     = false;   // first tap of a double tap
+static uint32_t g_lx_f12_ts        = 0;
+static int  svm_lx_bringup(void);   // defined at :14471
+static void cmd_lxguest(void);      // defined just before run_command()
 
 static void run_script(const char* content, int size){
     char line[HIST_LEN];
@@ -5823,7 +5839,7 @@ static const char* g_cmd_table[] = {
     "lsfs", "catfs", "part", "mount", "lsfat", "fatinfo",
     "run", "runfs", "ai", "generate", "agent",
     "netinfo", "netstat", "netstart",
-    "switch", "shutdown", "reboot", "exit",
+    "switch", "shutdown", "reboot", "exit", "lxguest",
     "gui", "nogui", "voice", "appnotepad", "apms"
 };
 static const int g_cmd_count = sizeof(g_cmd_table)/sizeof(g_cmd_table[0]);
@@ -6934,6 +6950,47 @@ extern "C" void cmd_distnet(const char* args);
 // pmm_*, heap_*, g_cwd).  See .attic64/apms.inc for the design notes.
 #include "apms.inc"
 
+// ---- Stage 21A: start the in-kernel Linux-guest VMM from the shell --------
+// No QEMU `loader` magic, no isa-debug-exit.  The guest comes back through
+// its own port-0x623 power-off handshake (:13972-13978 -> :13844-13849),
+// which ends the VMRUN loop and returns from svm_lx_bringup().
+static void cmd_lxguest(void){
+    if (!is_root()){
+        term.write("lxguest: root required (use sudo lxguest)\n");
+        return;
+    }
+    if (g_lx_manual_active){
+        term.write("lxguest: a Linux guest is already running\n");
+        return;
+    }
+    if (g_lx_manual_used){
+        term.write("lxguest: one-shot only; reboot to start another Linux guest\n");
+        return;
+    }
+    if (g_in_script){
+        term.write("lxguest: interactive only (scripted launch refused)\n");
+        return;
+    }
+
+    g_lx_manual_used   = true;
+    g_lx_manual_active = true;
+    g_lx_f12_down      = false;
+    g_lx_f12_armed     = false;
+    term.write("Booting Linux bzImage as an SVM guest...\n");
+    term.write("Type 'poweroff' inside the guest to return to NexOS.\n");
+    term.render();
+
+    int rc = svm_lx_bringup();
+
+    /* svm_lx_bringup() re-enables interrupts at :15038 before reporting.
+     * Restore the shell's known IF=0 state before returning to the prompt. */
+    __asm__ __volatile__("cli");
+    g_lx_manual_active = false;
+    if (rc == 0) term.write("Linux guest exited; NexOS shell resumed.\n");
+    else         term.write("Linux guest bring-up failed (see COM1 log).\n");
+    term.render();
+}
+
 static void run_command(const char* line){
     auto_ask_backdoor();
     while(*line==' ') line++;
@@ -6999,6 +7056,7 @@ static void run_command(const char* line){
     else if(!strcmp_(cmd,"distnet"))                         cmd_distnet(args);
     // Kernel switching
     else if(!strcmp_(cmd,"switch")||!strcmp_(cmd,"switch32")) cmd_switch32();
+    else if(!strcmp_(cmd,"lxguest")) cmd_lxguest();
     // GUI
     else if(!strcmp_(cmd,"gui"))  cmd_gui(args);
     else if(!strcmp_(cmd,"appnotepad")) cmd_appnotepad(args);
@@ -10165,6 +10223,27 @@ static void lx_kbd_poll(void){
         g_lx_live_bytes++;
     }
 }
+
+/* ---- Stage 21A: host escape from a manually started Linux guest --------
+ * Consulted ONLY while g_lx_manual_active is true, so the QEMU magic path
+ * keeps its exact old I/O behaviour.  A double tap of F12 (set-1 make 0x58,
+ * break 0xD8) within three seconds stops the VMRUN loop and hands control
+ * back to the NexOS shell.  rtc_seconds() is defined at :6662. */
+static bool lx_host_esc_poll(void){
+    uint8_t st = inb(0x64);
+    if (st == 0xFFu || !(st & 0x01u) || (st & 0x20u)) return false;
+    uint8_t sc = inb(0x60);
+    if (sc == 0xD8u){ g_lx_f12_down = false; return false; }
+    if (sc != 0x58u || g_lx_f12_down) return false;
+    g_lx_f12_down = true;
+    uint32_t now = (uint32_t)rtc_seconds();
+    bool twice = g_lx_f12_armed && (now >= g_lx_f12_ts) &&
+                 (now - g_lx_f12_ts <= 3u);
+    g_lx_f12_armed = !twice;
+    g_lx_f12_ts = now;
+    return twice;
+}
+
 #define LX_CMDLINE_MAX       1024u
 /* PAUSE is intercepted (as an interrupt window), so a guest that spins in
  * cpu_relax() burns exits much faster than one that only traps on I/O.  The
@@ -14905,6 +14984,10 @@ static int svm_lx_bringup(void){
         }
         lx_mailbox_poll();   /* drain guest console bytes (zero VMEXITs) */
         lx_kbd_poll();       /* drain typed bytes from the live 16550 */
+        if (g_lx_manual_active && lx_host_esc_poll()){
+            serial_puts("[LX] host F12 escape; returning to NexOS\n");
+            stop = 1;
+        }
 
         /* Clean-shutdown check -- see the block comment below. */
         {
@@ -16356,6 +16439,31 @@ extern "C" void kmain64(){
             uint8_t st=inb(0x64);
             if(st&0x01){
                 uint8_t data=inb(0x60);
+                /* Stage 21A: F12 double tap boots the Linux guest on real
+                 * hardware.  Keyboard::process() has no F-key event type, so
+                 * use the raw set-1 scancodes (make 0x58 / break 0xD8).
+                 * The break clears the auto-repeat latch; only the first
+                 * make of each tap counts. */
+                if(!(st&0x20u) && (data==0x58u || data==0xD8u)){
+                    if(data==0xD8u){
+                        g_lx_f12_down=false;
+                    } else if(!g_lx_f12_down){
+                        g_lx_f12_down=true;
+                        uint32_t now=(uint32_t)rtc_seconds();
+                        bool twice=g_lx_f12_armed && (now>=g_lx_f12_ts) &&
+                                   (now-g_lx_f12_ts<=3u);
+                        g_lx_f12_armed=!twice;
+                        g_lx_f12_ts=now;
+                        if(twice){
+                            g_lx_f12_armed=false;
+                            cmd_lxguest();
+                        } else {
+                            term.write("F12 again to boot Linux guest\n");
+                            term.render();
+                        }
+                    }
+                    continue;
+                }
                 if(st&0x20){
                     // ----- Mouse event -----
                     MouseEvent me = mouse.process(data);
