@@ -10252,10 +10252,13 @@ static bool lx_host_esc_poll(void){
  * cpu_relax() burns exits much faster than one that only traps on I/O.  The
  * wall-clock cap below is the real bound; this is just a runaway guard. */
 #define LX_EXIT_BUDGET       4000000u
-/* Stop after this many timer interrupts have been delivered (and
- * acknowledged), so an otherwise-idle guest still gives a bounded,
- * self-terminating test run.  A full boot to /init costs ~320 of them. */
-#define LX_TICK_GOAL         10000u
+/* Runaway guard, not a functional boundary.  A legitimate boot can sit
+ * in a long guest-side pause (self-test, device timeout) and keep
+ * acknowledging timer interrupts the whole time; 10000 was low enough to
+ * cut such a boot off mid-flight, which then read as "the guest hangs".
+ * The wall-clock cap (LX_EXIT_BUDGET) is the real bound: this only stops
+ * a guest that acknowledges millions of ticks without ever exiting. */
+#define LX_TICK_GOAL         2000000u
 #define LX_MAX_HLT           8u
 #define SVM_EXITCODE_SHUTDOWN 0x7Fu
 #define SVM_EXITCODE_MSR     0x7Cu
