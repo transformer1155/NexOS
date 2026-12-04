@@ -10604,14 +10604,15 @@ static uint32_t lx_data_identify(void){
         g_lx_blk_raw_sectors = 0u;
         return 0u;
     }
-    g_lx_blk_raw_sectors = lx_rd32(g_lx_id, 240u);  /* words 60..61 */
+    /* lx_rd32/lx_rd64 take BYTE offsets: words 60..61 live at byte 120. */
+    g_lx_blk_raw_sectors = lx_rd32(g_lx_id, 120u);  /* words 60..61 */
     return g_lx_blk_raw_sectors;
 }
 
 static uint64_t lx_data_identify_cap48(void){
     if (!lx_data_identify_raw()) return 0ull;
-    uint64_t cap = lx_rd64(g_lx_id, 400u);          /* words 100..103 */
-    return cap ? cap : (uint64_t)lx_rd32(g_lx_id, 240u);
+    uint64_t cap = lx_rd64(g_lx_id, 200u);          /* words 100..103 */
+    return cap ? cap : (uint64_t)lx_rd32(g_lx_id, 120u);
 }
 
 /* --- one virtio-blk request ---------------------------------------- */
@@ -12450,8 +12451,14 @@ static int lx_disk_read(uint32_t lba, uint32_t sectors, uint8_t* dst, int bulk){
 /* --- LXBLK01 config loader -------------------------------------------
  * Read from the KERNEL disk (secondary master) at cfg_lba, so the config
  * never lives inside the window it exports.  Any failure leaves g_lx_blk
- * untouched and the caller restores the legacy whole-disk behaviour. */
-static int lx_blk_cfg_load(uint32_t cfg_lba){
+ * untouched and the caller restores the legacy whole-disk behaviour.
+ *
+ * raw28/raw48 are the capacities the caller already IDENTIFY'd BEFORE this
+ * sector was read: the extra PIO read here leaves the shared secondary
+ * channel busy for a moment, and a slave-select issued right afterwards
+ * came back with status 0 (capacity 0 -> "data disk: absent").  Pass the
+ * numbers in rather than re-probing. */
+static int lx_blk_cfg_load(uint32_t cfg_lba, uint32_t raw28, uint64_t raw48){
     static const char magic[8] = "LXBLK01";
     if (lx_read_sector(cfg_lba, g_lx_sec) != 0) return -1;
     for (int i = 0; i < 8; i++)
@@ -12486,14 +12493,12 @@ static int lx_blk_cfg_load(uint32_t cfg_lba){
         g_lx_blk.base = LX_DISK_BASE;
         g_lx_blk.drive = LX_DATA_DRIVE;
         g_lx_blk.start = 0ull;
-        g_lx_blk.sectors = (uint64_t)lx_data_identify();
+        g_lx_blk.sectors = (uint64_t)raw28;
         g_lx_blk.flags = 0u;
         return 0;
     }
 
-    uint64_t cap = (flags & LXBLK_F_LBA48)
-                 ? lx_data_identify_cap48()
-                 : (uint64_t)lx_data_identify();
+    uint64_t cap = (flags & LXBLK_F_LBA48) ? raw48 : (uint64_t)raw28;
     if (!cap || start >= cap || sectors > cap - start) return -7;
 
     g_lx_blk.base = base;
@@ -12995,7 +13000,12 @@ static int lx_load_initrd(void){
      * Config lives one sector after LXC1 on the kernel disk, so it can
      * describe a window on the data disk without living inside it. */
     {
-        int cfg_rc = lx_blk_cfg_load(kb_lba + 1u);
+        /* Identify BEFORE reading the config sector: the extra PIO read
+         * leaves the shared secondary channel busy for a moment, and a
+         * slave-select immediately afterwards made IDENTIFY return 0. */
+        uint32_t raw28 = lx_data_identify();
+        uint64_t raw48 = lx_data_identify_cap48();
+        int cfg_rc = lx_blk_cfg_load(kb_lba + 1u, raw28, raw48);
         if (cfg_rc == 0){
             serial_puts("[LX] LXBLK01: start=");
             serial_dec((uint32_t)g_lx_blk.start);
@@ -13009,7 +13019,7 @@ static int lx_load_initrd(void){
             g_lx_blk.base = LX_DISK_BASE;
             g_lx_blk.drive = LX_DATA_DRIVE;
             g_lx_blk.start = 0ull;
-            g_lx_blk.sectors = (uint64_t)lx_data_identify();
+            g_lx_blk.sectors = (uint64_t)raw28;
             g_lx_blk.flags = 0u;
             serial_puts("[LX] LXBLK01: absent/bad rc=");
             serial_dec((uint32_t)(-cfg_rc));
