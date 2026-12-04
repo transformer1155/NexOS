@@ -10301,6 +10301,39 @@ static uint32_t  g_lx_initrd_size;
 #define LX_VIO_SIZE       0x200u
 #define LX_VIO_IRQ        5u          /* GSI 5: free on this platform  */
 #define LX_DATA_DRIVE     0xF0u       /* secondary slave               */
+
+/* ---- LXBLK01: guest-visible LBA window on a NexOS-managed ATA disk ----
+ * The guest still sees the same virtio-mmio block device.  What changes is
+ * the backing store: instead of "the whole secondary slave" we export a
+ * fixed LBA range described by a one-sector config block on the kernel
+ * disk (secondary master, right after the LXC1 key block).  Missing or
+ * corrupt config falls back to the legacy whole-disk behaviour. */
+#define LXBLK_VERSION     1u
+#define LXBLK_CFG_BYTES   512u
+#define LXBLK_F_LBA48     0x01u
+#define LXBLK_F_WRITABLE  0x02u
+#define LXBLK_F_FLUSH     0x04u
+
+/* Byte layout of the 512-byte LXBLK01 sector (parsed with lx_rd32/lx_rd64
+ * so no unaligned struct loads are needed in the VMM). */
+#define LXBLK_OFF_VERSION 8u
+#define LXBLK_OFF_BYTES   12u
+#define LXBLK_OFF_START   16u
+#define LXBLK_OFF_SECTORS 24u
+#define LXBLK_OFF_BASE    32u
+#define LXBLK_OFF_DRIVE   34u
+#define LXBLK_OFF_FLAGS   35u
+#define LXBLK_OFF_CRC     36u
+
+static struct {
+    uint16_t base;
+    uint8_t  drive;
+    uint64_t start;
+    uint64_t sectors;
+    uint8_t  flags;
+} g_lx_blk = { LX_DISK_BASE, LX_DATA_DRIVE, 0ull, 0ull, 0u };
+static uint32_t g_lx_blk_raw_sectors;   /* last IDENTIFY result, for logs */
+
 #define VIO_MAGIC         0x74726976u /* "virt"                        */
 #define VIO_VERSION       2u
 #define VIO_DEV_BLOCK     2u
@@ -10373,11 +10406,12 @@ static uint8_t* lx_gpa_ptr(uint32_t gpa, uint32_t len){
  * Single-sector commands only: on this emulated PIIX a READ SECTORS with
  * count > 1 delivers its first sector and then garbage, and the channel
  * is shared with the kernel disk (secondary master), so nothing here may
- * issue a reset. */
-static int lx_data_sector(uint32_t lba, uint8_t* buf, int write){
-    uint16_t base = LX_DISK_BASE;
+ * issue a reset.  LXBLK01 only changes WHICH physical LBA is addressed;
+ * it never turns this into a multi-sector command. */
+static int lx_ata28_sector(uint16_t base, uint8_t drv, uint32_t lba,
+                           uint8_t* buf, int write){
     if (!ata_nobsy_base(base, 200000)) return -1;
-    outb((uint16_t)(base + 6u), (uint8_t)(LX_DATA_DRIVE | ((lba >> 24) & 0x0Fu)));
+    outb((uint16_t)(base + 6u), (uint8_t)(drv | ((lba >> 24) & 0x0Fu)));
     if (!ata_nobsy_base(base, 200000)) return -2;
     outb((uint16_t)(base + 1u), 0x00);
     outb((uint16_t)(base + 2u), 1);
@@ -10413,6 +10447,95 @@ static int lx_data_sector(uint32_t lba, uint8_t* buf, int write){
     return 0;
 }
 
+/* LBA48 PIO, still one sector per command.  High bytes go first for the
+ * sector-count and LBA register triples, then the low bytes, then the
+ * extended command (0x24 read / 0x34 write). */
+static int lx_ata48_sector(uint16_t base, uint8_t drv, uint64_t lba,
+                           uint8_t* buf, int write){
+    if (!ata_nobsy_base(base, 200000)) return -1;
+    outb((uint16_t)(base + 6u), drv);                /* 0xE0/0xF0: LBA bit set */
+    if (!ata_nobsy_base(base, 200000)) return -2;
+    outb((uint16_t)(base + 1u), 0x00);               /* features high */
+    outb((uint16_t)(base + 1u), 0x00);               /* features low  */
+    outb((uint16_t)(base + 2u), 0x00);               /* count high    */
+    outb((uint16_t)(base + 3u), (uint8_t)((lba >> 24) & 0xFFu));
+    outb((uint16_t)(base + 4u), (uint8_t)((lba >> 32) & 0xFFu));
+    outb((uint16_t)(base + 5u), (uint8_t)((lba >> 40) & 0xFFu));
+    outb((uint16_t)(base + 2u), 1);                  /* count low     */
+    outb((uint16_t)(base + 3u), (uint8_t)(lba & 0xFFu));
+    outb((uint16_t)(base + 4u), (uint8_t)((lba >> 8) & 0xFFu));
+    outb((uint16_t)(base + 5u), (uint8_t)((lba >> 16) & 0xFFu));
+    outb((uint16_t)(base + ATA_CMD), write ? 0x34u : 0x24u);
+    {
+        int spins = 0;
+        while (spins++ < 2000000){
+            uint8_t st = inb((uint16_t)(base + ATA_CMD));
+            if (st & 0x01u) return -3;
+            if (st & 0x08u) break;
+            if (!(st & 0x80u) && !(st & 0x08u)) continue;
+        }
+        if (spins >= 2000000) return -4;
+    }
+    if (write)
+        __asm__ __volatile__("cld; rep outsw"
+                             :: "d"(base), "S"(buf), "c"(256u) : "memory");
+    else
+        __asm__ __volatile__("cld; rep insw"
+                             :: "d"(base), "D"(buf), "c"(256u) : "memory");
+    {
+        int spins = 0;
+        while (spins++ < 2000000){
+            uint8_t st = inb((uint16_t)(base + ATA_CMD));
+            if (st & 0x01u) return -5;
+            if (!(st & 0x80u)) break;
+        }
+    }
+    return 0;
+}
+
+/* FLUSH CACHE EXT (0xEA) needs the LBA48 register format with all-zero
+ * arguments; plain FLUSH CACHE (0xE7) has none.  Both are safe no-ops on
+ * QEMU's writeback IDE image and required for a real disk. */
+static int lx_blk_flush(void){
+    if (!g_lx_blk.sectors) return 0;
+    uint16_t base = g_lx_blk.base;
+    if (!ata_nobsy_base(base, 200000)) return -1;
+    outb((uint16_t)(base + 6u), g_lx_blk.drive);
+    if (!ata_nobsy_base(base, 200000)) return -2;
+    if (g_lx_blk.flags & LXBLK_F_LBA48){
+        outb((uint16_t)(base + 1u), 0x00);
+        outb((uint16_t)(base + 1u), 0x00);
+        outb((uint16_t)(base + 2u), 0x00);
+        outb((uint16_t)(base + 3u), 0x00);
+        outb((uint16_t)(base + 4u), 0x00);
+        outb((uint16_t)(base + 5u), 0x00);
+        outb((uint16_t)(base + 2u), 0x00);
+        outb((uint16_t)(base + 3u), 0x00);
+        outb((uint16_t)(base + 4u), 0x00);
+        outb((uint16_t)(base + 5u), 0x00);
+        outb((uint16_t)(base + ATA_CMD), 0xEAu);
+    } else {
+        outb((uint16_t)(base + ATA_CMD), 0xE7u);
+    }
+    int spins = 0;
+    while (spins++ < 2000000){
+        uint8_t st = inb((uint16_t)(base + ATA_CMD));
+        if (st & 0x01u) return -3;
+        if (!(st & 0x80u)) break;
+    }
+    return (spins >= 2000000) ? -4 : 0;
+}
+
+static int lx_data_sector(uint64_t lba, uint8_t* buf, int write){
+    if (!g_lx_blk.sectors || lba >= g_lx_blk.sectors) return -9;
+    uint64_t phys = g_lx_blk.start + lba;
+    if (g_lx_blk.flags & LXBLK_F_LBA48)
+        return lx_ata48_sector(g_lx_blk.base, g_lx_blk.drive, phys, buf, write);
+    if (phys > 0xFFFFFFFFull) return -10;
+    return lx_ata28_sector(g_lx_blk.base, g_lx_blk.drive,
+                           (uint32_t)phys, buf, write);
+}
+
 /* Copy between a guest buffer and the data disk, sector by sector.  `lba` is
  * a BYTE offset (the virtio request header carries a sector number, and the
  * caller converts), so a partial first sector is handled through a bounce
@@ -10423,16 +10546,16 @@ static int lx_data_rw(uint64_t lba, uint8_t* buf, uint32_t len, int write){
         uint32_t off = (uint32_t)(lba & 511ull);
         uint64_t sec = lba >> 9;
         if (off == 0u && len >= 512u){
-            if (lx_data_sector((uint32_t)sec, buf, write) != 0) return -1;
+            if (lx_data_sector(sec, buf, write) != 0) return -1;
             lba += 512u; buf += 512u; len -= 512u;
             continue;
         }
         uint32_t n = 512u - off;
         if (n > len) n = len;
-        if (lx_data_sector((uint32_t)sec, bounce, 0) != 0) return -1;
+        if (lx_data_sector(sec, bounce, 0) != 0) return -1;
         if (write){
             for (uint32_t i = 0; i < n; i++) bounce[off + i] = buf[i];
-            if (lx_data_sector((uint32_t)sec, bounce, 1) != 0) return -1;
+            if (lx_data_sector(sec, bounce, 1) != 0) return -1;
         } else {
             for (uint32_t i = 0; i < n; i++) buf[i] = bounce[off + i];
         }
@@ -10442,30 +10565,47 @@ static int lx_data_rw(uint64_t lba, uint8_t* buf, uint32_t len, int write){
 }
 
 
-/* --- is a data disk attached?  IDENTIFY DEVICE on the slave ---------- */
-static uint32_t lx_data_identify(void){
-    static uint8_t id[512];
+/* --- is a data disk attached?  IDENTIFY DEVICE on the slave ----------
+ * One raw probe feeds both the legacy LBA28 capacity and the LBA48 limit
+ * used to validate an LXBLK01 window. */
+static uint8_t g_lx_id[512];
+
+static int lx_data_identify_raw(void){
     uint16_t base = LX_DISK_BASE;
-    if (!ata_nobsy_base(base, 200000)) return 0u;
+    if (!ata_nobsy_base(base, 200000)) return 0;
     outb((uint16_t)(base + 6u), (uint8_t)LX_DATA_DRIVE);
-    if (!ata_nobsy_base(base, 200000)) return 0u;
+    if (!ata_nobsy_base(base, 200000)) return 0;
     outb((uint16_t)(base + 1u), 0); outb((uint16_t)(base + 2u), 0);
     outb((uint16_t)(base + 3u), 0); outb((uint16_t)(base + 4u), 0);
     outb((uint16_t)(base + 5u), 0);
     outb((uint16_t)(base + ATA_CMD), 0xEC);         /* IDENTIFY DEVICE */
     uint8_t st = inb((uint16_t)(base + ATA_CMD));
-    if (st == 0u) return 0u;                        /* no drive there  */
+    if (st == 0u) return 0;                         /* no drive there  */
     int spins = 0;
     while (spins++ < 2000000){
         st = inb((uint16_t)(base + ATA_CMD));
-        if (st & 0x01u) return 0u;
+        if (st & 0x01u) return 0;
         if (st & 0x08u) break;
     }
-    if (!(st & 0x08u)) return 0u;
+    if (!(st & 0x08u)) return 0;
     __asm__ __volatile__("cld; rep insw"
-                         :: "d"(base), "D"(id), "c"(256u) : "memory");
-    return (uint32_t)id[120] | ((uint32_t)id[121] << 8) |
-           ((uint32_t)id[122] << 16) | ((uint32_t)id[123] << 24);
+                         :: "d"(base), "D"(g_lx_id), "c"(256u) : "memory");
+    return 1;
+}
+
+static uint32_t lx_data_identify(void){
+    if (!lx_data_identify_raw()){
+        g_lx_blk_raw_sectors = 0u;
+        return 0u;
+    }
+    g_lx_blk_raw_sectors = lx_rd32(g_lx_id, 240u);  /* words 60..61 */
+    return g_lx_blk_raw_sectors;
+}
+
+static uint64_t lx_data_identify_cap48(void){
+    if (!lx_data_identify_raw()) return 0ull;
+    uint64_t cap = lx_rd64(g_lx_id, 400u);          /* words 100..103 */
+    return cap ? cap : (uint64_t)lx_rd32(g_lx_id, 240u);
 }
 
 /* --- one virtio-blk request ---------------------------------------- */
@@ -10532,8 +10672,9 @@ static int lx_vio_request(uint16_t head, uint32_t* used_len)
             pos += (uint64_t)(len - off);
         }
         if (type == 1u) g_lx_vio.req_out++; else g_lx_vio.req_in++;
-    } else if (type == 4u){                   /* FLUSH: QEMU already wrote */
-        /* Nothing to do: the host page cache is in writeback mode. */
+    } else if (type == 4u){                   /* FLUSH */
+        /* QEMU's writeback image did not need this; a real disk does. */
+        if (lx_blk_flush() != 0) rc = -1;
     } else if (type == 8u){                   /* GET_ID */
         static const char id[21] = "NEXOS-LX-DATA-DISK\0\0\0";
         for (uint32_t i = 1; i < n - 1u; i++){
@@ -10629,7 +10770,7 @@ static uint32_t lx_vio_reg_read(uint32_t off)
         if (off >= VIO_R_CONFIG && off < VIO_R_CONFIG + 8u){
             /* capacity, little endian, byte-addressable */
             uint32_t sh = (off - VIO_R_CONFIG) * 8u;
-            return (uint32_t)(g_lx_vio_sectors >> sh);
+            return (uint32_t)(g_lx_blk.sectors >> sh);
         }
         return 0u;
     }
@@ -10690,7 +10831,7 @@ static void lx_vio_reg_write(uint32_t off, uint32_t val)
     }
 }
 
-static int lx_vio_present(void){ return g_lx_vio_sectors != 0u; }
+static int lx_vio_present(void){ return g_lx_blk.sectors != 0u; }
 
 /* =====================================================================
  *  virtio-net-mmio -- VIO1 at 0xC0200200, GSI 6
@@ -12300,6 +12441,64 @@ static int lx_disk_read(uint32_t lba, uint32_t sectors, uint8_t* dst, int bulk){
     return 0;
 }
 
+/* --- LXBLK01 config loader -------------------------------------------
+ * Read from the KERNEL disk (secondary master) at cfg_lba, so the config
+ * never lives inside the window it exports.  Any failure leaves g_lx_blk
+ * untouched and the caller restores the legacy whole-disk behaviour. */
+static int lx_blk_cfg_load(uint32_t cfg_lba){
+    static const char magic[8] = "LXBLK01";
+    if (lx_read_sector(cfg_lba, g_lx_sec) != 0) return -1;
+    for (int i = 0; i < 8; i++)
+        if (g_lx_sec[i] != (uint8_t)magic[i]) return -2;
+    if (lx_rd32(g_lx_sec, LXBLK_OFF_VERSION) != LXBLK_VERSION ||
+        lx_rd32(g_lx_sec, LXBLK_OFF_BYTES)   != LXBLK_CFG_BYTES) return -3;
+
+    uint32_t want = lx_rd32(g_lx_sec, LXBLK_OFF_CRC);
+    g_lx_sec[LXBLK_OFF_CRC + 0u] = 0u;
+    g_lx_sec[LXBLK_OFF_CRC + 1u] = 0u;
+    g_lx_sec[LXBLK_OFF_CRC + 2u] = 0u;
+    g_lx_sec[LXBLK_OFF_CRC + 3u] = 0u;
+    uint32_t got = crc32_bytes(g_lx_sec, LXBLK_CFG_BYTES);
+    g_lx_sec[LXBLK_OFF_CRC + 0u] = (uint8_t)(want & 0xFFu);
+    g_lx_sec[LXBLK_OFF_CRC + 1u] = (uint8_t)(want >> 8);
+    g_lx_sec[LXBLK_OFF_CRC + 2u] = (uint8_t)(want >> 16);
+    g_lx_sec[LXBLK_OFF_CRC + 3u] = (uint8_t)(want >> 24);
+    if (got != want) return -4;
+
+    uint16_t base  = (uint16_t)g_lx_sec[LXBLK_OFF_BASE] |
+                     (uint16_t)((uint16_t)g_lx_sec[LXBLK_OFF_BASE + 1u] << 8);
+    uint8_t  drv   = g_lx_sec[LXBLK_OFF_DRIVE];
+    uint8_t  flags = g_lx_sec[LXBLK_OFF_FLAGS];
+    if (base != ATA_PRIMARY && base != ATA_SECONDARY) return -5;
+    if (drv != 0xE0u && drv != 0xF0u) return -6;
+
+    /* sectors == 0 is a valid "no explicit window" marker: keep the old
+     * whole-slave behaviour so existing scripts need no image changes. */
+    uint64_t start   = lx_rd64(g_lx_sec, LXBLK_OFF_START);
+    uint64_t sectors = lx_rd64(g_lx_sec, LXBLK_OFF_SECTORS);
+    if (sectors == 0ull){
+        g_lx_blk.base = LX_DISK_BASE;
+        g_lx_blk.drive = LX_DATA_DRIVE;
+        g_lx_blk.start = 0ull;
+        g_lx_blk.sectors = (uint64_t)lx_data_identify();
+        g_lx_blk.flags = 0u;
+        return 0;
+    }
+
+    uint64_t cap = (flags & LXBLK_F_LBA48)
+                 ? lx_data_identify_cap48()
+                 : (uint64_t)lx_data_identify();
+    if (!cap || start >= cap || sectors > cap - start) return -7;
+
+    g_lx_blk.base = base;
+    g_lx_blk.drive = drv;
+    g_lx_blk.start = start;
+    g_lx_blk.sectors = sectors;
+    g_lx_blk.flags = (uint8_t)(flags &
+        (LXBLK_F_LBA48 | LXBLK_F_WRITABLE | LXBLK_F_FLUSH));
+    return 0;
+}
+
 /* --- post-load integrity sample --------------------------------------
  * The bulk path runs unattended for 13 MiB, and the one property that
  * matters is that block 2000 still lands where block 0 landed.  A single
@@ -12780,17 +12979,47 @@ static int lx_load_initrd(void){
         serial_puts("[LX] vkbd: no LXC1 block (no input attached)\n");
     }
 
+    /* ---- LXBLK01: fixed LBA window on a NexOS-managed ATA disk --------
+     * Config lives one sector after LXC1 on the kernel disk, so it can
+     * describe a window on the data disk without living inside it. */
+    {
+        int cfg_rc = lx_blk_cfg_load(kb_lba + 1u);
+        if (cfg_rc == 0){
+            serial_puts("[LX] LXBLK01: start=");
+            serial_dec((uint32_t)g_lx_blk.start);
+            serial_puts(" sectors=");
+            serial_dec((uint32_t)g_lx_blk.sectors);
+            serial_puts(" base=0x"); serial_hex(g_lx_blk.base);
+            serial_puts(" drive=0x"); serial_hex(g_lx_blk.drive);
+            serial_puts(" flags="); serial_hex(g_lx_blk.flags);
+            serial_puts("\n");
+        } else {
+            g_lx_blk.base = LX_DISK_BASE;
+            g_lx_blk.drive = LX_DATA_DRIVE;
+            g_lx_blk.start = 0ull;
+            g_lx_blk.sectors = (uint64_t)lx_data_identify();
+            g_lx_blk.flags = 0u;
+            serial_puts("[LX] LXBLK01: absent/bad rc=");
+            serial_dec((uint32_t)(-cfg_rc));
+            serial_puts("; using legacy whole disk\n");
+        }
+    }
+
     /* ---- persistent data disk -----------------------------------------
      * Secondary SLAVE (drive select 0xF0), a separate IDE drive from the
      * kernel disk, exported to the guest as a virtio-mmio block device.
-     * Writes land in QEMU's image file, so they survive the power cycle. */
-    g_lx_vio_sectors = lx_data_identify();
+     * With LXBLK01 the guest sees only the configured LBA window; without
+     * it the old whole-slave behaviour is unchanged. */
+    g_lx_vio_sectors = g_lx_blk.sectors;
     if (g_lx_vio_sectors)
         serial_puts("[LX] data disk: present, ");
     else
         serial_puts("[LX] data disk: absent (virtio-mmio will report no capacity), ");
     serial_dec(g_lx_vio_sectors);
     serial_puts(" sectors at virtio-mmio 0xC0200000 (GSI 5)\n");
+    serial_puts("[LX] LXBLK01 raw IDENTIFY=");
+    serial_dec(g_lx_blk_raw_sectors);
+    serial_puts(" sectors\n");
 
     /* ---- virtio-net ---------------------------------------------------
      * Always present: there is no host NIC to attach, the peer lives in
@@ -16288,6 +16517,58 @@ extern "C" void kmain64(){
             while(gui_is_active()){
                 if(g_net_initialized) net_poll();
 
+                // ---- MOUSE POLL #1: AT START OF FRAME (before expensive repaint) ----
+                // BUG FIX (measured): mouse was only polled AFTER the expensive
+                // gui_animate_frame() repaint (~2M instructions), so mouse latency
+                // was one full frame (~6-7s). Now we poll at the START too.
+                {
+                    uint8_t st = inb(0x64);
+                    if(st & 0x01){
+                        uint8_t data = inb(0x60);
+                        if(st & 0x20){
+                            // ----- Mouse event -----
+                            MouseEvent me = mouse.process(data);
+                            if(me.valid){
+                                if(me.dx != 0 || me.dy != 0){
+                                    gui_mouse_move(me.dx, -me.dy);
+                                }
+                                if(me.left && !gui_prev_left){
+                                    gui_mouse_down();
+                                } else if(!me.left && gui_prev_left){
+                                    gui_mouse_up();
+                                }
+                                gui_prev_left = me.left;
+                                if(me.right && !gui_prev_right){
+                                    gui_mouse_down_right();
+                                }
+                                gui_prev_right = me.right;
+                            }
+                        } else {
+                            KbdEvent e = kbd.process(data);
+                            if (e.type == K_CHAR) {
+                                gui_handle_key(e.ch);
+                            } else {
+                                switch (e.type) {
+                                    case K_LEFT:   if (!gui_special_key_to_managed(-7))  gui_desktop_nav(3); break;
+                                    case K_RIGHT:  if (!gui_special_key_to_managed(-8))  gui_desktop_nav(4); break;
+                                    case K_UP:     if (!gui_special_key_to_managed(-11)) gui_desktop_nav(1); break;
+                                    case K_DOWN:   if (!gui_special_key_to_managed(-12)) gui_desktop_nav(2); break;
+                                    case K_HOME:   if (!gui_special_key_to_managed(-13)) gui_desktop_nav(1); break;
+                                    case K_END:    if (!gui_special_key_to_managed(-14)) gui_desktop_nav(2); break;
+                                    case K_PAGEUP: if (!gui_special_key_to_managed(-15)) gui_desktop_nav(1); break;
+                                    case K_PAGEDN: if (!gui_special_key_to_managed(-16)) gui_desktop_nav(2); break;
+                                    case K_TAB:    gui_desktop_nav(5); break;
+                                    case K_WIN:    gui_toggle_start_menu(); break;
+                                    case K_SHIFT:  gui_toggle_ime(); break;
+                                    default: break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if(g_net_initialized) net_poll();
+
                 // Drive window animations / the managed shell repaint at
                 // ~60fps -- without this the C# desktop only ever shows the
                 // initial blank frame (32-bit kernel does the same).
@@ -16303,6 +16584,7 @@ extern "C" void kmain64(){
                     gui_tick_counter = 0;
                 }
 
+                // ---- MOUSE POLL #2: AT END OF FRAME (after repaint, original position) ----
                 uint8_t st = inb(0x64);
                 if(st & 0x01){
                     uint8_t data = inb(0x60);
