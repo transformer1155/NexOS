@@ -14304,13 +14304,18 @@ static int lx_handle_exit(uint32_t exitcode){
          * EOI on port 0x20, APIC mode ends in a write to the LAPIC's EOI
          * register (0xB0), and which one happens depends on the mode the
          * kernel picked at boot -- not on anything we decide here. */
-        /* With two vCPUs both parking in safe_halt(), HLT exits arrive at
-         * roughly twice the single-CPU rate, so the old 400 cap fired while
-         * CPU1 was still finishing its own clock setup (the run stopped at
-         * hlt=400 with the AP already idle but /init not reached).  Give SMP
-         * three times the budget; the guest's own "halted" message and the
-         * 120 s wall bound still end the run. */
-        uint32_t hlt_cap = g_lx_nvcpu > 1u ? 20000u : 400u;
+        /* HLT is not idleness to be punished -- it is how a well-behaved
+         * guest waits.  Every blocking step of a test (udhcpc waiting for its
+         * lease, nslookup waiting for the answer, udp_echo waiting for the
+         * datagram) parks in HLT, so a low cap here does not bound a runaway
+         * guest, it truncates a legitimate run in the middle of a wait: with
+         * the old single-CPU cap of 400 the udp test was stopped after ~8 s of
+         * guest time while the DNS answer was still sitting in the receive
+         * ring, which looked exactly like a broken network stack.
+         * 20000 HLTs is a runaway guard, not a functional boundary; the
+         * guest's own "halted" message, LX_EXIT_BUDGET and the wall-clock
+         * bound in the caller still terminate the run. */
+        uint32_t hlt_cap = 20000u;
         if (lx_acked_ticks() >= LX_TICK_GOAL || g_lx_hlt_count >= hlt_cap){
             serial_puts("[LX] guest acknowledged "); serial_dec(lx_acked_ticks());
             serial_puts(" timer interrupts; stopping the run\n");
