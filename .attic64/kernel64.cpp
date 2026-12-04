@@ -8717,6 +8717,7 @@ typedef struct {
     uint64_t   gpr[16];         /* register file, parked between runs   */
     uint32_t   online;          /* 1 once its VMCB can be VMRUN        */
     uint32_t   pending_init;    /* INIT received, waiting for a SIPI    */
+    uint32_t   nmi_pending;     /* NMI IPI latched for this vCPU        */
     uint32_t   sipi_vector;     /* last STARTUP vector it was sent      */
     uint32_t   started;         /* SIPI accepted at least once          */
     uint32_t   runs;            /* VMRUNs it has been given             */
@@ -8835,6 +8836,8 @@ static uint32_t    g_lx_cpuid_log;      /* first N CPUID exits, logged   */
 static uint32_t    g_lx_cpuid_log_ap;   /* ... and N for the AP          */
 static uint32_t    g_lx_apcpuid_probe;  /* AP CPUID leaf-sequence probe  */
 static uint32_t    g_lx_icr_read_log;   /* ICR delivery-status read probe */
+static uint32_t    g_lx_nmi_injected;   /* NMI EVENTINJ actually armed   */
+static uint32_t    g_lx_nmi_log;        /* first N NMI ICR writes, logged */
 static uint32_t    g_lx_vkbd_trace;     /* virtual-keyboard byte trace   */
 /* Trail of "new" AP exit sites.  An AP that wedges inside a VMRUN leaves no
  * trace at all -- not even the periodic probe, because that lives after
@@ -12793,6 +12796,7 @@ static void lx_pic_reset(void){
     g_lx_irq_injected = 0; g_lx_irq_eoi = 0; g_lx_virq_armed = 0;
     g_lx_irq0_pending = 0;
     g_lx_ioapic_inj = g_lx_pic_inj = g_lx_lapic_inj = 0;
+    g_lx_nmi_injected = 0; g_lx_nmi_log = 0;
 }
 
 static void lx_pic_write(uint16_t port, uint8_t val){
@@ -12863,6 +12867,11 @@ static void lx_timer_tick(void){
  */
 #define VMCB_EVENTINJ           0x0A8u
 #define LX_EVENTINJ_INTR(vec)   (0x80000000u | (((uint32_t)(vec)) & 0xFFu))
+/* AMD SVM event-inject type 2 = NMI.  The vector field is ignored for NMI,
+ * and delivery is NOT gated by RFLAGS.IF or the guest TPR.  This is the
+ * channel Linux's nmi_selftest() needs: the BSP sends an NMI IPI to the AP
+ * and waits for the AP's nmi_ack, while the AP is parked in HLT. */
+#define LX_EVENTINJ_NMI         (0x80000000u | (2u << 8))
 
 /* Arm a legacy 8259 vector if IRQ0 is pending, unmasked and the PIC has a
  * vector base.  Returns 1 when an injection was armed. */
@@ -13511,15 +13520,61 @@ static int lx_start_ap(uint32_t idx, uint32_t vector)
     return 1;
 }
 
-/* Route one ICR transaction that was not addressed to the sender.
- * `dest` is an APIC id, or -1 (all) / -2 (all but self). */
-static void lx_route_ipi(uint32_t mode, int dest, uint32_t vec)
+/* Does destination field `dest` select vCPU `t`?
+ *
+ * `dest_logical` is ICR[11] (APIC_DEST_LOGICAL).  Linux's "flat" APIC
+ * driver programs every CPU's logical id as a *bitmap* -- CPU n owns
+ * bit 1<<n -- and sends IPIs with that bitmap in ICR[63:56].  Reading it
+ * as a physical id (the old behaviour) made every IPI to CPU1 look like
+ * "APIC id 2", which no vCPU has, so the transaction was dropped on the
+ * floor.  That is exactly what killed nmi_selftest(): the log shows
+ * `ICR: mode=4 dest=2` for an NMI aimed at CPU1.
+ *
+ * dest == -1 is "all", -2 is "all but self" (ICR shorthand 10/11).
+ *
+ * A vCPU's APIC id IS its index: the MADT numbers CPUs 0..n-1 and
+ * lx_start_ap() calls lapic_init(idx, idx).  Matching on the index rather
+ * than on g_lx_vc[t].lapic.id matters for the *first* STARTUP: the AP's
+ * LAPIC object is only initialised inside lx_start_ap(), so before that
+ * call its .id is still 0 and an id-based match would drop the SIPI that
+ * creates it. */
+static int lx_ipi_matches(uint32_t t, int dest, uint32_t dest_logical)
 {
-    for (uint32_t t = 0; t < g_lx_nvcpu; t++){
-        if (t == g_lx_cur && dest != -1) continue;      /* sender: done */
-        if (dest >= 0 && dest != (int)t) continue;
+    if (dest == -1) return 1;
+    if (dest == -2) return t != g_lx_cur;
+    if (dest < 0)   return 0;
+    if (dest_logical){
+        /* flat logical destination: bit N selects the CPU whose APIC id
+         * is N, i.e. bit `t` for vCPU t. */
+        uint32_t bit = t & 0x1Fu;
+        return ((uint32_t)dest >> bit) & 1u;
+    }
+    return (uint32_t)dest == t;
+}
 
-        if (lapic_icr_is_vector(mode) && vec >= 0x20u){
+/* Route one ICR transaction that was not addressed to the sender.
+ * `dest` is an APIC id, or -1 (all) / -2 (all but self).
+ * `dest_logical` is ICR[11]: when set, `dest` is a bitmap (see above). */
+static void lx_route_ipi(uint32_t mode, int dest, uint32_t vec,
+                         uint32_t dest_logical)
+{
+    /* xAPIC also spells "all CPUs" as physical destination 0xFF.  Linux
+     * normally uses the ALL shorthand, but handle both for NMI. */
+    bool all = (dest == -1) || (mode == APIC_ICR_NMI && dest == 0xFF);
+    for (uint32_t t = 0; t < g_lx_nvcpu; t++){
+        /* A vCPU never routes a FIXED/INIT/SIPI IPI back to itself --
+         * lapic_write() already queued a self-vector -- but NMI can
+         * legitimately be self-targeted (ICR shorthand SELF). */
+        if (!all && t == g_lx_cur && mode != APIC_ICR_NMI) continue;
+        if (!lx_ipi_matches(t, dest, dest_logical)) continue;
+
+        if (mode == APIC_ICR_NMI){
+            /* Non-maskable: latch it even if the target is in HLT/IF=0.
+             * lx_service_irq() arms it through EVENTINJ before the
+             * target's next VMRUN; unlike the timer path it must not wait
+             * for RFLAGS.IF. */
+            if (g_lx_vc[t].online) g_lx_vc[t].nmi_pending = 1u;
+        } else if (lapic_icr_is_vector(mode) && vec >= 0x20u){
             if (g_lx_vc[t].online){
                 lapic_set_bit(g_lx_vc[t].lapic.irr, vec);
                 lapic_set_bit(g_lx_vc[t].lapic.tmr, vec);
@@ -13616,23 +13671,45 @@ static void lx_mmio_write(uint32_t gpa, uint32_t val)
         uint32_t hi  = g_lx_lapic.icr_hi;
         lapic_write(&g_lx_lapic, off, val, lx_tsc());
 
-        /* ICR low word with the send bit: the transaction may be aimed at
-         * a CPU this LAPIC does not own.  The model has already decoded
-         * and delivered the self-case; everything else is ours.  `hi` is
-         * read before the write because a write to 0x300 must not see a
-         * destination that a *later* 0x310 write would change. */
-        if (off == 0x300u && lapic_icr_is_send(val) && g_lx_nvcpu > 1u){
-            uint32_t mode, vec;
-            int dest = lapic_icr_decode(&g_lx_lapic, val, hi, &mode, &vec);
-            if (g_lx_irq_trace < 12u){
-                g_lx_irq_trace++;
-                serial_puts("[LX] ICR: mode="); serial_dec(mode);
-                serial_puts(" dest=");  serial_dec(dest < 0 ? 0xFFFFFFFFu : (uint32_t)dest);
-                serial_puts(" vec=0x"); serial_hex(vec);
-                serial_puts(" sh=");    serial_dec((val >> 18) & 3u);
-                serial_puts("\n");
+        /* ICR low word: the transaction may be aimed at a CPU this LAPIC
+         * does not own.  `lapic_icr_is_send()` deliberately excludes NMI
+         * (it has no vector), so NMI is matched explicitly here -- that
+         * filter is why Linux's nmi_selftest() used to hang forever.
+         * `hi` is read before the write because a write to 0x300 must not
+         * see a destination that a *later* 0x310 write would change. */
+        if (off == 0x300u){
+            uint32_t raw_mode = (val >> 8) & 7u;
+            uint32_t dest_log = (val >> 11) & 1u;
+            /* NMI is modelled on the single-CPU path too: Linux's
+             * nmi_selftest() sends NMI to *itself* (ICR shorthand SELF) and
+             * waits for it, so gating the whole dispatch on nvcpu > 1 left
+             * 1-vCPU boots spinning in the same place as 2-vCPU ones.
+             * Every other mode is left to the single-CPU path exactly as
+             * before -- lapic_write() already self-delivers FIXED. */
+            if (raw_mode == APIC_ICR_NMI ||
+                (g_lx_nvcpu > 1u && lapic_icr_is_send(val))){
+                uint32_t mode, vec;
+                int dest = lapic_icr_decode(&g_lx_lapic, val, hi, &mode, &vec);
+                if (g_lx_irq_trace < 12u){
+                    g_lx_irq_trace++;
+                    serial_puts("[LX] ICR: mode="); serial_dec(mode);
+                    serial_puts(" dest=");  serial_dec(dest < 0 ? 0xFFFFFFFFu : (uint32_t)dest);
+                    serial_puts(" vec=0x"); serial_hex(vec);
+                    serial_puts(" sh=");    serial_dec((val >> 18) & 3u);
+                    serial_puts(" lg=");    serial_dec(dest_log);
+                    serial_puts("\n");
+                }
+                if (mode == APIC_ICR_NMI && g_lx_nmi_log < 8u){
+                    g_lx_nmi_log++;
+                    serial_puts("[LX] ICR NMI -> dest=");
+                    serial_dec(dest < 0 ? 0xFFFFFFFFu : (uint32_t)dest);
+                    serial_puts(" lg="); serial_dec(dest_log);
+                    serial_puts(" sh="); serial_dec((val >> 18) & 3u);
+                    serial_puts(" vcpu="); serial_dec(g_lx_cur);
+                    serial_puts("\n");
+                }
+                lx_route_ipi(mode, dest, vec, dest_log);
             }
-            lx_route_ipi(mode, dest, vec);
         }
         return;
     }
@@ -13779,6 +13856,20 @@ static uint32_t lx_acked_ticks(void)
  * VMRUN, which is the only moment an injection can take effect. */
 static void lx_service_irq(uint8_t* vp)
 {
+    /* NMI is non-maskable: it bypasses both RFLAGS.IF and the TPR.  Deliver
+     * a latched NMI before any maskable vector, but only into an empty
+     * EVENTINJ field; if a vector is already armed, keep the latch and
+     * retry on the next pass (at most one VMRUN later).  This is the path
+     * Linux's nmi_selftest() waits on: BSP sends ICR mode 4 to the AP, the
+     * AP is in HLT with IF=0, and must still take the NMI. */
+    if (g_lx_cur < LX_MAX_VCPU && g_lx_vc[g_lx_cur].nmi_pending &&
+        vm_get32_(vp, VMCB_EVENTINJ) == 0u){
+        vm_put32_(vp, VMCB_EVENTINJ, LX_EVENTINJ_NMI);
+        g_lx_vc[g_lx_cur].nmi_pending = 0u;
+        g_lx_nmi_injected++;
+        return;
+    }
+
     if (g_lx_irq_armed_vec || g_lx_virq_armed) return;   /* one in flight */
 
     /* An injected event is only taken if the guest can take it.  Arming
@@ -15381,6 +15472,7 @@ static int svm_lx_bringup(void){
     serial_puts(" lvt_timer=0x"); serial_hex(g_lx_lapic.lvt_timer);
     serial_puts(" lvt_active=0x"); serial_hex(g_lx_lapic.lvt_active);
     serial_puts(" icr="); serial_dec(g_lx_lapic.timer_icr);
+    serial_puts(" nmi_inj="); serial_dec(g_lx_nmi_injected);
     serial_puts(" ioapic_wr="); serial_dec(g_lx_ioapic.writes);
     serial_puts(" ioapic_unmasked="); serial_dec(g_lx_ioapic.unmasked);
     serial_puts(" ioapic_pin="); serial_dec(g_lx_ioapic.pin_seen);
