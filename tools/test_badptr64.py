@@ -133,6 +133,13 @@ def main():
                 print(f"[*] (no [probe64] returned marker yet for {p})")
             time.sleep(1.0)
 
+        # per-process address spaces: two spaces, a page in one of them,
+        # the other must not see it.
+        print("[*] ringspace")
+        type_line(mon, "ringspace")
+        if not wait_for("[ringspace] RESULT", 25):
+            print("[*] (no ringspace result yet)")
+
         mon.sendall(b"quit\n")
         time.sleep(1.0)
     finally:
@@ -222,6 +229,19 @@ def main():
     need("\nHALT" not in data, "kernel hard-halted")
     need("[DIAG-FAULT]" in data and faults >= 4,
          "fault accounting inconsistent")
+
+    # ---- per-process address space (ringspace) ------------------------
+    need("[ringspace] RESULT: PASS" in data,
+         "ringspace: per-process address space selftest did not pass")
+    for field, why in [
+        ("mapA=1",            "space A could not map its page"),
+        ("A_mapped=1",        "space A does not see its own mapping"),
+        ("B_mapped=0",        "space B sees space A's page -- NOT isolated"),
+        ("kernel_shared=1",   "PML4[0] is not shared with the kernel"),
+        ("tables_distinct=1", "the two spaces share their user subtree"),
+        ("writeback=1",       "the magic written through A did not read back"),
+    ]:
+        need(field in data, f"ringspace: {why}")
 
     print()
     if ok:

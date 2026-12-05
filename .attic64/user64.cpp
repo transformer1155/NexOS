@@ -40,6 +40,8 @@
 #define PG_PRESENT 0x1ull
 #define PG_RW      0x2ull
 #define PG_USER    0x4ull
+#define PG_MASK    0x000FFFFFFFFFF000ull
+#define PG_PS      0x80ull                 // 1 GiB / 2 MiB leaf
 
 #define SEL_USER_CODE 0x3B                     // 0x38 | RPL3
 #define SEL_USER_DATA 0x43                     // 0x40 | RPL3
@@ -142,7 +144,7 @@ static uint64_t alloc_low_frame(void){
 // Get (allocating + zeroing if needed) the next-level table.  User bits
 // are set at every level: the effective U/S permission is the AND of the
 // whole walk, and these tables are PRIVATE to the user subtree.
-static uint64_t* user_next_level(uint64_t* tbl, int idx, uint64_t flags){
+static uint64_t* next_level(uint64_t* tbl, int idx, uint64_t flags){
     if (!(tbl[idx] & PG_PRESENT)){
         uint64_t pa = alloc_low_frame();
         if (!pa) return 0;
@@ -153,14 +155,14 @@ static uint64_t* user_next_level(uint64_t* tbl, int idx, uint64_t flags){
     return (uint64_t*)(tbl[idx] & 0x000FFFFFFFFFF000ull);
 }
 
-static int user_map_page(uint64_t va, uint64_t pa){
-    uint64_t* pml4 = (uint64_t*)(u64_cr3() & 0x000FFFFFFFFFF000ull);
+// Map one 4 KiB page inside the user subtree rooted at `root`.
+static int map_in(uint64_t* root, uint64_t va, uint64_t pa){
     uint64_t f = PG_PRESENT | PG_RW | PG_USER;
-    uint64_t* pdpt = user_next_level(pml4, (int)((va >> 39) & 511), f);
+    uint64_t* pdpt = next_level(root, (int)((va >> 39) & 511), f);
     if (!pdpt) return -1;
-    uint64_t* pd = user_next_level(pdpt, (int)((va >> 30) & 511), f);
+    uint64_t* pd = next_level(pdpt, (int)((va >> 30) & 511), f);
     if (!pd) return -1;
-    uint64_t* pt = user_next_level(pd, (int)((va >> 21) & 511), f);
+    uint64_t* pt = next_level(pd, (int)((va >> 21) & 511), f);
     if (!pt) return -1;
     pt[(va >> 12) & 511] = pa | PG_PRESENT | PG_RW | PG_USER;
     // Drop any stale translation for THIS page now, so the caller's very
@@ -169,16 +171,27 @@ static int user_map_page(uint64_t va, uint64_t pa){
     return 0;
 }
 
-static void user_unmap_page(uint64_t va){
-    uint64_t* pml4 = (uint64_t*)(u64_cr3() & 0x000FFFFFFFFFF000ull);
-    if (!(pml4[(va >> 39) & 511] & PG_PRESENT)) return;
-    uint64_t* pdpt = (uint64_t*)(pml4[(va >> 39) & 511] & 0x000FFFFFFFFFF000ull);
-    if (!(pdpt[(va >> 30) & 511] & PG_PRESENT)) return;
-    uint64_t* pd = (uint64_t*)(pdpt[(va >> 30) & 511] & 0x000FFFFFFFFFF000ull);
-    if (!(pd[(va >> 21) & 511] & PG_PRESENT)) return;
-    uint64_t* pt = (uint64_t*)(pd[(va >> 21) & 511] & 0x000FFFFFFFFFF000ull);
-    pt[(va >> 12) & 511] = 0;
+// Translate one page inside `root`; 1 if present and user-accessible.
+static int mapped_in(uint64_t* root, uint64_t va){
+    uint64_t e = root[(va >> 39) & 511u];
+    if ((e & (PG_PRESENT | PG_USER)) != (PG_PRESENT | PG_USER)) return 0;
+    uint64_t* pdpt = (uint64_t*)(e & PG_MASK);
+    e = pdpt[(va >> 30) & 511u];
+    if ((e & (PG_PRESENT | PG_USER)) != (PG_PRESENT | PG_USER)) return 0;
+    if (e & PG_PS) return 1;
+    uint64_t* pd = (uint64_t*)(e & PG_MASK);
+    e = pd[(va >> 21) & 511u];
+    if ((e & (PG_PRESENT | PG_USER)) != (PG_PRESENT | PG_USER)) return 0;
+    if (e & PG_PS) return 1;
+    uint64_t* pt = (uint64_t*)(e & PG_MASK);
+    e = pt[(va >> 12) & 511u];
+    return (e & (PG_PRESENT | PG_USER)) == (PG_PRESENT | PG_USER);
 }
+
+// Convenience: the CURRENT address space (used by the syscall path, which
+// always runs on the calling process' CR3).
+static inline uint64_t* cur_root(void){ return (uint64_t*)(u64_cr3() & PG_MASK); }
+
 
 // Is [va, va+len) fully backed by PRESENT + USER pages?
 //
@@ -195,24 +208,95 @@ static int user_range_mapped(uint64_t va, uint64_t len){
     uint64_t end = va + len;
     if (end < va || end > USER_LIMIT64) return 0;   // wrap or past window
 
-    uint64_t* pml4 = (uint64_t*)(u64_cr3() & 0x000FFFFFFFFFF000ull);
-    const uint64_t PG_PS = 0x80ull;                // 1 GiB / 2 MiB leaf
+    uint64_t* pml4 = cur_root();
+    const uint64_t PG_PS_LOCAL = 0x80ull;          // 1 GiB / 2 MiB leaf
     for (uint64_t p = va & ~0xFFFull; p < end; p += 4096ull){
         uint64_t e = pml4[(p >> 39) & 511u];
         if ((e & (PG_PRESENT | PG_USER)) != (PG_PRESENT | PG_USER)) return 0;
-        uint64_t* pdpt = (uint64_t*)(e & 0x000FFFFFFFFFF000ull);
+        uint64_t* pdpt = (uint64_t*)(e & PG_MASK);
         e = pdpt[(p >> 30) & 511u];
         if ((e & (PG_PRESENT | PG_USER)) != (PG_PRESENT | PG_USER)) return 0;
-        if (e & PG_PS) continue;
-        uint64_t* pd = (uint64_t*)(e & 0x000FFFFFFFFFF000ull);
+        if (e & PG_PS_LOCAL) continue;
+        uint64_t* pd = (uint64_t*)(e & PG_MASK);
         e = pd[(p >> 21) & 511u];
         if ((e & (PG_PRESENT | PG_USER)) != (PG_PRESENT | PG_USER)) return 0;
-        if (e & PG_PS) continue;
-        uint64_t* pt = (uint64_t*)(e & 0x000FFFFFFFFFF000ull);
+        if (e & PG_PS_LOCAL) continue;
+        uint64_t* pt = (uint64_t*)(e & PG_MASK);
         e = pt[(p >> 12) & 511u];
         if ((e & (PG_PRESENT | PG_USER)) != (PG_PRESENT | PG_USER)) return 0;
     }
     return 1;
+}
+
+// ---------------------------------------------------------------------
+//  Per-process address spaces
+// ---------------------------------------------------------------------
+//  A space is one PML4 whose slot 0 is the KERNEL identity subtree (shared,
+//  U/S=0, so the kernel keeps full reach while running on this CR3) and
+//  whose slot 1 is private.  Because slot 0 is shared by pointer rather
+//  than copied, switching CR3 costs nothing but a TLB flush and the kernel
+//  can keep running -- stack, heap, IDT, GDT, TSS.RSP0 and the framebuffer
+//  all live under PML4[0].
+//
+//  This is what makes two user programs mutually invisible: previously the
+//  user window lived in the single kernel CR3, so "isolation" only meant
+//  "the pages happen to be mapped right now".
+struct USpace {
+    uint64_t* pml4;
+    uint64_t  cr3;
+};
+
+static uint64_t* g_kroot = 0;          // the kernel's own PML4 (slot 0 source)
+
+static int space_create(USpace* s){
+    if (!s) return -1;
+    s->pml4 = 0; s->cr3 = 0;
+    if (!g_kroot) g_kroot = cur_root();
+    uint64_t pa = alloc_low_frame();
+    if (!pa) return -1;
+    uint64_t* p = (uint64_t*)pa;
+    for (int i = 0; i < 512; i++) p[i] = 0;
+    p[0] = g_kroot[0];                 // kernel identity subtree, shared
+    p[1] = 0;                          // private user subtree
+    s->pml4 = p;
+    s->cr3  = pa;
+    return 0;
+}
+
+static void space_switch(uint64_t cr3){
+    __asm__ __volatile__("mov %0, %%cr3" :: "r"(cr3) : "memory");
+}
+
+// Free everything a space owns: every frame under PML4[1] plus the
+// intermediate tables plus the PML4 itself.  PML4[0] is shared and is
+// never touched here.
+static void space_destroy(USpace* s){
+    if (!s || !s->pml4) return;
+    uint64_t e = s->pml4[1];
+    if ((e & PG_PRESENT) && !(e & PG_PS)){
+        uint64_t* pdpt = (uint64_t*)(e & PG_MASK);
+        for (int i = 0; i < 512; i++){
+            uint64_t e1 = pdpt[i];
+            if (!(e1 & PG_PRESENT)) continue;
+            if (e1 & PG_PS){ pmm_free_page((uint32_t)(e1 & PG_MASK)); continue; }
+            uint64_t* pd = (uint64_t*)(e1 & PG_MASK);
+            for (int j = 0; j < 512; j++){
+                uint64_t e2 = pd[j];
+                if (!(e2 & PG_PRESENT)) continue;
+                if (e2 & PG_PS){ pmm_free_page((uint32_t)(e2 & PG_MASK)); continue; }
+                uint64_t* pt = (uint64_t*)(e2 & PG_MASK);
+                for (int k = 0; k < 512; k++){
+                    uint64_t e3 = pt[k];
+                    if (e3 & PG_PRESENT) pmm_free_page((uint32_t)(e3 & PG_MASK));
+                }
+                pmm_free_page((uint32_t)(e2 & PG_MASK));
+            }
+            pmm_free_page((uint32_t)(e1 & PG_MASK));
+        }
+        pmm_free_page((uint32_t)(e & PG_MASK));
+    }
+    pmm_free_page((uint32_t)s->cr3);
+    s->pml4 = 0; s->cr3 = 0;
 }
 
 // ---------------------------------------------------------------------
@@ -402,14 +486,29 @@ extern "C" void cmd_probe64(const char* name){
         u64_serial("[probe64] blob too large\n");
         return;
     }
+
+    // ---- give this run its OWN address space -------------------------
+    // The payload no longer shares the kernel CR3 with every other run, so
+    // whatever it maps dies with it and nothing it leaves behind is
+    // reachable from the next program.
+    USpace sp;
+    if (space_create(&sp) != 0){
+        u64_serial("[probe64] out of memory for a private address space\n");
+        return;
+    }
+    const uint64_t kernel_cr3 = u64_cr3();
+    space_switch(sp.cr3);               // copy below lands in THIS space
+
     for (uint64_t i = 0; i < pages; i++){
         uint64_t pa = alloc_low_frame();
         if (!pa){
             u64_serial("[probe64] out of low frames\n");
+            space_switch(kernel_cr3); space_destroy(&sp);
             return;
         }
-        if (user_map_page(USER_BASE64 + i * 4096, pa) != 0){
+        if (map_in(sp.pml4, USER_BASE64 + i * 4096, pa) != 0){
             u64_serial("[probe64] map failed\n");
+            space_switch(kernel_cr3); space_destroy(&sp);
             return;
         }
         uint8_t* dst = (uint8_t*)(USER_BASE64 + i * 4096);
@@ -418,8 +517,9 @@ extern "C" void cmd_probe64(const char* name){
     }
     // One stack page at the top of the window.
     uint64_t spa = alloc_low_frame();
-    if (!spa || user_map_page(USER_STACK_VA, spa) != 0){
+    if (!spa || map_in(sp.pml4, USER_STACK_VA, spa) != 0){
         u64_serial("[probe64] stack map failed\n");
+        space_switch(kernel_cr3); space_destroy(&sp);
         return;
     }
     for (int k = 0; k < 4096; k++) ((uint8_t*)USER_STACK_VA)[k] = 0;
@@ -429,17 +529,73 @@ extern "C" void cmd_probe64(const char* name){
     u64_hex(USER_BASE64);
     u64_serial(" stack=");
     u64_hex(USER_STACK_TOP);
+    u64_serial(" cr3=");
+    u64_hex(sp.cr3);
     u64_serial("\n");
 
     long rc = user64_exec(USER_BASE64, USER_STACK_TOP);
+
+    // A fault unwound us back here with the payload's CR3 still loaded;
+    // PML4[0] is shared so the kernel kept running throughout.
+    space_switch(kernel_cr3);
 
     u64_serial("[probe64] returned rc=");
     u64_hex((uint64_t)rc);
     u64_serial("\n");
 
-    // Unmap so the NEXT probe starts clean (a stale mapping would mask
-    // the bad-pointer faults the test is looking for).
-    for (uint64_t i = 0; i < pages; i++) user_unmap_page(USER_BASE64 + i * 4096);
-    user_unmap_page(USER_STACK_VA);
+    space_destroy(&sp);                 // unmaps AND frees every frame
+    tlb_flush_all();
+}
+
+// ---------------------------------------------------------------------
+//  Shell command:  ringspace
+// ---------------------------------------------------------------------
+//  Proves the isolation property that a shared kernel CR3 could never
+//  provide: two address spaces, a page mapped in one of them, and the
+//  other one unable to see it.
+// ---------------------------------------------------------------------
+extern "C" void cmd_ringspace(const char*){
+    user64_init();
+
+    USpace a, b;
+    if (space_create(&a) != 0){ u64_serial("[ringspace] space A alloc failed\n"); return; }
+    if (space_create(&b) != 0){ u64_serial("[ringspace] space B alloc failed\n"); space_destroy(&a); return; }
+
+    const uint64_t va = USER_BASE64;
+    uint64_t pa = alloc_low_frame();
+    if (!pa){ u64_serial("[ringspace] frame alloc failed\n"); space_destroy(&b); space_destroy(&a); return; }
+
+    int mapA = (map_in(a.pml4, va, pa) == 0);
+    int inA  = mapped_in(a.pml4, va);
+    int inB  = mapped_in(b.pml4, va);
+    int kshared   = (a.pml4[0] == b.pml4[0]) && (a.pml4[0] != 0);
+    int tdistinct = (a.pml4[1] != b.pml4[1]);
+
+    // Write a magic through A's mapping with A loaded, then switch to B and
+    // confirm the same VA is not translated there (kernel-side check, so a
+    // missing page does not become a fatal fault).
+    const uint64_t kernel_cr3 = u64_cr3();
+    space_switch(a.cr3);
+    *(volatile uint32_t*)va = 0xC0DE1234u;
+    uint32_t back = *(volatile uint32_t*)va;
+    space_switch(kernel_cr3);
+
+    int writeback = (back == 0xC0DE1234u);
+
+    u64_serial("[ringspace] mapA=");      u64_dec((uint64_t)mapA);
+    u64_serial(" A_mapped=");             u64_dec((uint64_t)inA);
+    u64_serial(" B_mapped=");             u64_dec((uint64_t)inB);
+    u64_serial(" kernel_shared=");        u64_dec((uint64_t)kshared);
+    u64_serial(" tables_distinct=");      u64_dec((uint64_t)tdistinct);
+    u64_serial(" writeback=");            u64_dec((uint64_t)writeback);
+    u64_serial("\n");
+
+    int ok = mapA && inA && !inB && kshared && tdistinct && writeback;
+    u64_serial("[ringspace] RESULT: ");
+    u64_serial(ok ? "PASS" : "FAIL");
+    u64_serial("\n");
+
+    space_destroy(&b);
+    space_destroy(&a);                  // frees `pa` through A's tables
     tlb_flush_all();
 }

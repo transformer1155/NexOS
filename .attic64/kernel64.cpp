@@ -6853,6 +6853,8 @@ static void cmd_sudo(const char* args){
 }
 // ring-3 probe command (user64.cpp): runs a flat 64-bit blob in ring 3
 extern "C" void cmd_probe64(const char* args);
+// per-process address space selftest (user64.cpp): two spaces, one page
+extern "C" void cmd_ringspace(const char* args);
 
 static void cmd_perm(const char* args){
     if(args[0] == 'r'){ perm_reset(); term.write("All remembered permission grants cleared.\n"); return; }
@@ -7273,6 +7275,7 @@ static void run_command(const char* line){
     else if(!strcmp_(cmd,"stat"))    cmd_stat(args);
     else if(!strcmp_(cmd,"sudo"))    cmd_sudo(args);
     else if(!strcmp_(cmd,"probe64")) cmd_probe64(args);
+    else if(!strcmp_(cmd,"ringspace")) cmd_ringspace(args);
     else if(!strcmp_(cmd,"perm"))    cmd_perm(args);
     else { term.write("Unknown command: "); term.write(cmd);
            term.write("  (Type 'help' for available commands)\n"); }
