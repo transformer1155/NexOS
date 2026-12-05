@@ -107,6 +107,28 @@ int     g_reg_n     = 0;
 int     g_reg_ready = 0;
 PkgRow* g_current   = nullptr;   // synchronous model: at most one package runs
 
+// ---- P2d scheduler state (read by pkg_syscall's PROC_MODE/PROC_EXIT and
+//  pkgexec_run; the tick + launch live below, next to user64_res_*) -------
+#define SCHED_MAX   3                      // slots 1..3 (0 = shell)
+struct SchedProc {
+    int       used;
+    int       slot;                        // user64 resident slot
+    PkgRow*   row;                         // registry row (caps/id)
+    uint32_t  ticks;                       // diagnostics
+};
+static SchedProc g_sched[SCHED_MAX];
+
+static SchedProc* sched_of_current(void){
+    if (!g_current) return nullptr;
+    for (int i = 0; i < SCHED_MAX; i++)
+        if (g_sched[i].used && g_sched[i].row == g_current) return &g_sched[i];
+    return nullptr;
+}
+
+// pkgexec_run() (below) launches through the scheduler; the definition
+// lives next to the tick and the user64_res_* externs.
+extern "C" long pkg_sched_launch(const char* id);
+
 const uint64_t USER_BASE64  = 0x8000000000ull;
 const uint64_t USER_LIMIT64 = 0x8000200000ull;
 
@@ -305,6 +327,10 @@ static RootWin g_root;
 static char g_pkg_req[PKGEXEC_ID_MAX];
 
 static void root_ev_push(uint32_t type, int a, int b, int c){
+    // Same overflow policy as w_ev_push: a reproducible MOUSE_MOVE is
+    // droppable, a click or key is not.
+    if (type == NEX_EV_MOUSE_MOVE &&
+        (g_root.ev_tail + 1) % WINSRV_EVQ == g_root.ev_head) return;
     int next = (g_root.ev_tail + 1) % WINSRV_EVQ;
     if (next == g_root.ev_head) return;       // full: drop
     NexEv& e = g_root.evq[g_root.ev_tail];
@@ -315,6 +341,11 @@ static void root_ev_push(uint32_t type, int a, int b, int c){
 }
 
 void w_ev_push(WinsrvWin& w, uint32_t type, int a, int b, int c){
+    // Overflow policy: MOUSE_MOVE is the only reproducible event (the next
+    // pointer sample replaces it), so a full ring drops the incoming MOVE
+    // instead of a button/keyboard event a package could never recover.
+    if (type == NEX_EV_MOUSE_MOVE &&
+        (w.ev_tail + 1) % WINSRV_EVQ == w.ev_head) return;
     int next = (w.ev_tail + 1) % WINSRV_EVQ;
     if (next == w.ev_head) return;            // queue full: drop oldest-less
     NexEv& e = w.evq[w.ev_tail];
@@ -577,6 +608,71 @@ extern "C" int winsrv_hit(int x, int y){
     return -1;
 }
 
+// ---- P2d: title-bar drag ------------------------------------------------
+//  A press on a window's title bar (not the close button) arms a drag:
+//  the compositor keeps the grab offset and every pointer motion moves
+//  the window 1:1 until the button is released.  The kernel OWNS the
+//  gesture -- the package sees no events for it, exactly like the
+//  managed windows' legacy drag in gui_legacy.cpp.
+struct WinDrag {
+    int  active;      // a drag is in progress
+    int  handle;      // window being dragged (stable id)
+    int  grab_dx;     // pointer offset inside the content rect at press time
+    int  grab_dy;
+};
+static WinDrag g_drag;
+
+extern "C" int winsrv_drag_active(void){ return g_drag.active; }
+
+// One line per GESTURE, not per pixel: at 115200 baud a motion-logged
+// drag floods COM1 and the drag itself stutters on the UART wait loops.
+static void drag_finish(WinsrvWin* wp){
+    g_drag.active = 0;
+    if (!wp) return;
+    px_puts("[K64-WINSRV] drag win ");
+    px_putdec((unsigned long)wp->handle);
+    px_puts(" to ");
+    px_putdec((unsigned long)wp->x);
+    px_puts(",");
+    px_putdec((unsigned long)wp->y);
+    px_puts("\n");
+}
+
+// Pointer motion hook (called from the desktop's mouse-move path).
+// Returns 1 when the drag consumed the motion (the caller must composite
+// the moved frame), 0 otherwise.  `left` is the current button state --
+// motion with the drag armed and the button released ends the gesture
+// (the pointer may escape an earlier UP that hit-tested into a window
+// that moved under it).
+extern "C" int winsrv_motion(int x, int y, int left){
+    if (g_drag.active){
+        if (!left){ drag_finish(w_by_handle(g_drag.handle)); return 1; }
+        WinsrvWin* wp = w_by_handle(g_drag.handle);
+        if (!wp){ g_drag.active = 0; return 0; }     // window closed mid-drag
+        // Keep the grabbed point under the pointer: the content origin is
+        // the pointer minus the offset measured at press time, so the
+        // window tracks the cursor 1:1 in both axes.
+        int nx = x - g_drag.grab_dx;
+        int ny = y - g_drag.grab_dy;
+        // Same clamp as WIN_MOVE: the frame stays reachable on screen.
+        if (nx < WINSRV_BW) nx = WINSRV_BW;
+        if (ny < WINSRV_TB + 2) ny = WINSRV_TB + 2;
+        wp->x = nx; wp->y = ny;
+        return 1;
+    }
+    // Not dragging: pointer motion over a visible window is delivered to
+    // that window's queue as NEX_EV_MOUSE_MOVE (window coordinates, same
+    // convention as the button events); a miss goes to the root queue.
+    int idx = winsrv_hit(x, y);
+    if (idx >= 0){
+        WinsrvWin& w = g_win[idx];
+        w_ev_push(w, NEX_EV_MOUSE_MOVE, x - w.x, y - w.y, 0);
+    } else if (g_root.live){
+        root_ev_push(NEX_EV_MOUSE_MOVE, x, y, 0);
+    }
+    return 0;
+}
+
 extern "C" void winsrv_mouse(int x, int y, int down){
     int idx = winsrv_hit(x, y);
     if (idx < 0){
@@ -606,16 +702,49 @@ extern "C" void winsrv_mouse(int x, int y, int down){
         w_raise(idx);
         idx = g_win_n - 1;                    // record moved to the top
         g_focus = idx;
-        // title bar (non-button): focus + raise only, no event
-        if (y < g_win[idx].y) return;
+        WinsrvWin& wt = g_win[idx];
+        if (y < wt.y){
+            // ---- title bar (non-button): ARM A DRAG (P2d) ------------
+            //  The grab offset is measured from the CONTENT rect origin
+            //  so winsrv_motion can reconstruct the position with the
+            //  same frame math the compositor draws with.
+            g_drag.active  = 1;
+            g_drag.handle  = wt.handle;
+            g_drag.grab_dx = x - wt.x;
+            g_drag.grab_dy = y - wt.y;
+            return;
+        }
         WinsrvWin& w2 = g_win[idx];
         w_ev_push(w2, NEX_EV_MOUSE_DOWN, x - w2.x, y - w2.y, 0);
     } else {
+        // An active drag owns the release even outside the window frame
+        // (the window can be under the cursor when the gesture ends).
+        if (g_drag.active){ drag_finish(w_by_handle(g_drag.handle)); return; }
         if (g_focus < 0 || g_focus >= g_win_n) return;
         WinsrvWin& w2 = g_win[g_focus];
         if (!in_rect(x, y, w2.x, w2.y, w2.x + w2.w, w2.y + w2.h)) return;
         w_ev_push(w2, NEX_EV_MOUSE_UP, x - w2.x, y - w2.y, 0);
     }
+}
+
+// P2d: synthetic drag through the SAME state machine the pointer drives.
+// The headless harness has no PS/2 pointer (-display none injects no mouse
+// packets), so `pkgs drag <handle> <x> <y>` walks press -> motion ->
+// release and reports where the frame landed.  It is a TEST DOOR, not a
+// replacement: the production gesture is the mouse path above.
+extern "C" int winsrv_drag_test(int handle, int x, int y){
+    WinsrvWin* wp = w_by_handle(handle);
+    if (!wp) return -(int64_t)NEX_ESTALE;
+    int tx = wp->x + 10;                 // title bar, clear of the close btn
+    int ty = wp->y - (WINSRV_TB / 2);
+    winsrv_mouse(tx, ty, 1);             // arm the drag (raise + focus too)
+    wp = w_by_handle(handle);            // the record moved in z-order
+    if (!wp) return -(int64_t)NEX_ESTALE;
+    winsrv_motion(x, y, 1);              // the gesture
+    winsrv_motion(x, y, 0);              // the release
+    wp = w_by_handle(handle);
+    if (!wp) return -(int64_t)NEX_ESTALE;
+    return (wp->x << 16) | wp->y;
 }
 
 extern "C" int winsrv_key(char ch){
@@ -633,6 +762,20 @@ extern "C" int winsrv_key(char ch){
 }
 
 extern "C" int winsrv_focused(void){ return g_focus; }
+
+// P2d: a live window's payload must be reaped even if its process never
+// checks the queue -- the compositor asks here every frame.
+extern "C" int winsrv_window_alive(void){ return g_win_n > 0; }
+
+// P2d: how many windows `id` still owns (0 = the user closed them all --
+// the scheduler reaps such a process before its next tick).
+extern "C" int winsrv_owner_window_count(const char* id){
+    if (!id || !id[0]) return 0;
+    int n = 0;
+    for (int i = 0; i < g_win_n; i++)
+        if (px_eq(g_win[i].owner, id)) n++;
+    return n;
+}
 
 // ---------------------------------------------------------------------
 //  Boot-time registry load
@@ -728,7 +871,8 @@ int pkgexec_find(const char* id, PkgExecInfo* out){
 }
 
 // ---------------------------------------------------------------------
-//  Synchronous run (no scheduler yet - shell command path only)
+//  Package run (P2d: launches through the scheduler; the synchronous
+//  probe path stays as the fallback for bring-up payloads)
 // ---------------------------------------------------------------------
 extern "C" long pkgexec_run(const char* id){
     if (!id || !id[0]) return -(long)NEX_EINVAL;
@@ -760,12 +904,38 @@ extern "C" long pkgexec_run(const char* id){
     px_puts(hx);
     px_puts("\n");
 
+    // P2d: a package that is ALREADY a resident scheduler process gets
+    // re-focused instead of double-started (one instance per package,
+    // matching the shell's `pkgs run` semantics from P1b).
+    for (int i = 0; i < SCHED_MAX; i++)
+        if (g_sched[i].used && g_sched[i].row == p){
+            px_puts("[K64-PKEXEC] already resident as pid ");
+            px_putdec((unsigned long)(i + 1));
+            px_puts("\n");
+            return i + 1;
+        }
+
+    // P2d: `pkgs run` now launches through the SCHEDULER.  The payload's
+    // first tick runs from the NEXT compositor frame (the console path
+    // cannot tick the frame loop), and the payload is expected to adopt
+    // the resident contract: SYS_EXIT per tick (yield), PROC_EXIT to
+    // terminate.  Launching a foreground payload still works -- its
+    // first real SYS_EXIT (not a yield) simply reaps it on the same
+    // tick, so one-shot payloads behave as before, just asynchronously.
+    w_close_owned(p->id);                 // fresh window session per run
+    long pid = pkg_sched_launch(p->id);
+    if (pid >= 0) return pid;
+    // Scheduler full/refused: fall back to the synchronous probe path so
+    // `pkgs run` remains usable for bring-up payloads that never yield.
+    px_puts("[K64-PKEXEC] scheduler refused (rc=");
+    px_putdec((unsigned long)(-pid));
+    px_puts("), running synchronously\n");
+
     // Interim: reuse the Stage 22 probe path verbatim (gate, mapping,
     // unwind).  user64_run_blob() hands back the payload's exit code, so
     // `pkgs run` reports what the program actually returned instead of a
     // placeholder -- the payload's serial markers stay the pixel-level
     // assertion surface, but rc is now a number a test can compare.
-    w_close_owned(p->id);                 // fresh window session per run
     g_current = p;
     long rc = user64_run_blob(p->entry);
     g_current = nullptr;
@@ -786,6 +956,11 @@ extern "C" long pkgexec_run(const char* id){
 extern "C" int gui_screen_w(void);
 extern "C" int gui_screen_h(void);
 extern "C" uint32_t* gui_backbuffer(void);
+
+// NEX_SYS_PROC_EXIT unwind (implemented in .attic64/user64.cpp; the
+// scheduler block below also calls it through the tick return path).
+extern "C" void user64_exit_request(long code) __attribute__((noreturn));
+extern "C" void user64_set_exit_mode(int m);
 
 // ---------------------------------------------------------------------
 //  0x0100 package syscall segment (called from sys64_dispatch)
@@ -1064,15 +1239,15 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
 
     case NEX_SYS_PKG_RUN: {                   // 0x0181, SHELL only
         // a0 = user ptr to a NUL-terminated package id.  The request is
-        // DEFERRED: it is recorded here and executed by pkg_shell_tick()
-        // AFTER the shell's current tick has unwound back to the kernel.
-        // Running the package synchronously INSIDE the shell's own
-        // syscall would nest a second user64_exec() on top of the shell's
-        // still-pending ring-3 frame -- the unwinding (setjmp/longjmp +
-        // CR3 swaps + RSP0 stack reuse) is exactly the kind of state
-        // mixing that produced a #GP in pkg_syscall's epilogue.  Deferral
-        // keeps ONE active ring-3 trip at a time; the compositor shows
-        // the launched window from the next frame on.
+        // DEFERRED: it is recorded here and pkg_shell_tick() hands it to
+        // the SCHEDULER (pkg_sched_launch) after the shell's current
+        // tick has unwound -- the process becomes resident and is ticked
+        // from the next compositor frame on.  Running the package
+        // synchronously INSIDE the shell's own syscall would nest a
+        // second user64_exec() on top of the shell's still-pending
+        // ring-3 frame -- the unwinding (setjmp/longjmp + CR3 swaps +
+        // RSP0 stack reuse) is exactly the kind of state mixing that
+        // produced a #GP in pkg_syscall's epilogue.
         if (!(g_current->caps & NEX_CAP_SHELL)) return -(int64_t)NEX_EPERM;
         uint64_t lo = a0;
         if (lo < USER_BASE64 || lo + PKGEXEC_ID_MAX > USER_LIMIT64)
@@ -1082,9 +1257,45 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         if (!g_pkg_req[0]) return -(int64_t)NEX_EINVAL;
         px_puts("[K64-PKGP] launch request: ");
         px_puts(g_pkg_req);
-        px_puts(" (deferred to end of tick)\n");
+        px_puts(" (deferred to scheduler)\n");
         return 0;
     }
+
+    case NEX_SYS_PROC_EXIT: {                 // 0x0182: leave the scheduler
+        // Cooperative exit of a RESIDENT process with a payload-chosen
+        // code.  The unwind is the normal user64_exit_request() trip;
+        // the scheduler reaps the slot when the tick returns.  A process
+        // running in the foreground (shell tick / `pkgs run` fallback)
+        // is its own exit -- the same unwind works there too.
+        user64_exit_request((long)(int64_t)a0);
+        /* not reached */
+    }
+
+    case NEX_SYS_PROC_MODE:                   // 0x0183: am I scheduled?
+        // a0 = optional out pointer for the scheduler tick count.
+        // Returns 1 when the CALLER is a resident scheduler process
+        // (its SYS_EXIT is a yield), 0 for a foreground run (its
+        // SYS_EXIT is a real exit).  A payload written for both worlds
+        // branches on this once at startup.
+        if (a0){
+            if (a0 < USER_BASE64 || a0 + sizeof(uint32_t) > USER_LIMIT64)
+                return -(int64_t)NEX_EFAULT;
+            SchedProc* sp = sched_of_current();
+            *(uint32_t*)(uintptr_t)a0 = sp ? sp->ticks : 0;
+        }
+        // Adopting the resident contract IS the mode switch: from this
+        // point on, THIS process's SYS_EXIT is a yield (longjmp 2 ->
+        // tick returns -2) instead of a real exit.  One-shot payloads
+        // never call PROC_MODE, so their SYS_EXIT stays a real exit and
+        // the tick reaps them -- arming every tick unconditionally made
+        // one-shot payloads loop forever (re-run from entry every frame,
+        // leaking one window per pass).  Foreground runs return 0 and
+        // are NOT armed (their SYS_EXIT must stay a real exit).
+        if (sched_of_current()){
+            user64_set_exit_mode(1);
+            return 1;
+        }
+        return 0;
 
     case NEX_SYS_STAT: {                      // 0x0180
         // a0 = user ptr to NexSysStat.  What THIS layer genuinely knows:
@@ -1100,7 +1311,8 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         bigbuf_stats(&o->buf_spans, &o->buf_pages);
         o->screen_w = (uint32_t)(gui_screen_w() > 0 ? gui_screen_w() : 0);
         o->screen_h = (uint32_t)(gui_screen_h() > 0 ? gui_screen_h() : 0);
-        o->pad = 0;
+        o->procs     = (uint32_t)pkg_sched_count();   // P2d: live processes
+        o->sched_ticks = pkg_sched_ticks();           // P2d: round-robins done
         return 0;
     }
 
@@ -1110,26 +1322,177 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
 }
 
 // ---------------------------------------------------------------------
-//  Resident ring-3 desktop shell (P2c)
+//  Resident ring-3 desktop shell (P2c) + process scheduler (P2d)
 // ---------------------------------------------------------------------
 //  The compositor calls pkg_shell_tick() once per frame (see
 //  gui_legacy.cpp render_all).  First call loads and maps the shell
-//  payload; every call runs ONE tick of it -- the payload draws the
-//  desktop into its buffer, commits it via SURFACE_ROOT, drains its
-//  events and returns.  g_current is set for the duration so the
-//  shell's syscalls attribute correctly, and cleared afterwards.
+//  payload (resident slot 0); every call runs ONE tick of it -- the
+//  payload draws the desktop into its buffer, commits it via
+//  SURFACE_ROOT, drains its events and returns.  g_current is set for
+//  the duration so the shell's syscalls attribute correctly, and
+//  cleared afterwards.
 //
 //  A boot failure is latched: a missing or broken shell blob must not
 //  turn every frame into a retry storm -- the compositor falls back to
 //  the legacy desktop layers and the serial log says why.
+extern "C" int  user64_res_alloc(void);
+extern "C" int  user64_res_map(int slot, const char* name);
+extern "C" long user64_res_tick(int slot);
+extern "C" void user64_res_free(int slot);
+extern "C" int  user64_res_live(int slot);
 extern "C" int  user64_shell_boot(const char* entry);
 extern "C" long user64_shell_tick(void);
 extern "C" void user64_shell_teardown(void);
 extern "C" void user64_set_exit_quiet(int q);
+extern "C" void user64_set_exit_mode(int m);
+extern "C" void user64_exit_request(long code) __attribute__((noreturn));
 
 static PkgRow* g_shell_row    = nullptr;
 static int     g_shell_booted = 0;
 static int     g_shell_failed = 0;
+
+// =====================================================================
+//  Process scheduler (P2d)
+// ---------------------------------------------------------------------
+//  The synchronous model (one package runs to completion, windows
+//  outlive it) is replaced by a simple round-robin of RESIDENT ring-3
+//  processes.  Each scheduler process owns one user64 resident slot
+//  (its own address space; slot 0 is the shell's) and gets ONE
+//  user64_exec() round trip per frame:
+//
+//    * The payload's SYS_EXIT ends the tick.  When the scheduler glue
+//      armed g_exit_mode, that EXIT is a YIELD -- user64_exec returns
+//      the -2 sentinel and the slot stays live for the next frame.
+//    * A payload that REALLY wants out calls NEX_SYS_PROC_EXIT, which
+//      unwinds with a normal exit code and the scheduler reaps the slot
+//      (space freed, windows closed).
+//    * A payload that exits with a plain SYS_EXIT while scheduled (a
+//      payload written for the foreground model) also terminates it --
+//      `rc >= 0 || rc < -2` reaps.  Only -2 keeps it alive.
+//
+//  Round-robin, not concurrency: the kernel is fully polled and there
+//  is one ring-3 trip at a time, so a frame loop that ticks the shell
+//  first and then every live process gives cooperative multitasking
+//  with honest isolation (each process has its own CR3).
+//  (SCHED_MAX / struct SchedProc / g_sched live above pkg_syscall.)
+
+// Launch a package as a RESIDENT scheduler process.  Failure returns a
+// negative NEX_E*; success returns the process id (1-based).
+extern "C" long pkg_sched_launch(const char* id){
+    if (!id || !id[0]) return -(long)NEX_EINVAL;
+    if (!g_reg_ready) pkgexec_init();
+    PkgRow* p = nullptr;
+    for (int i = 0; i < g_reg_n; i++)
+        if (px_eq(id, g_reg[i].id)){ p = &g_reg[i]; break; }
+    if (!p) return -(long)NEX_ENOENT;
+    if (p->runtime != NEX_RUNTIME_NATIVE) return -(long)NEX_ENOSYS;
+    for (int i = 0; i < SCHED_MAX; i++)             // one instance per package
+        if (g_sched[i].used && g_sched[i].row == p) return -(long)NEX_EEXIST;
+    int free_idx = -1;
+    for (int i = 0; i < SCHED_MAX; i++)
+        if (!g_sched[i].used){ free_idx = i; break; }
+    if (free_idx < 0) return -(long)NEX_EAGAIN;
+
+    int slot = user64_res_alloc();
+    if (slot < 0 || slot == 0) return -(long)NEX_EAGAIN;  // 0 is the shell's
+    if (user64_res_map(slot, p->entry) != 0){
+        user64_res_free(slot);
+        return -(long)NEX_ENOMEM;
+    }
+    g_sched[free_idx].used  = 1;
+    g_sched[free_idx].slot  = slot;
+    g_sched[free_idx].row   = p;
+    g_sched[free_idx].ticks = 0;
+    px_puts("[K64-SCHED] launch ");
+    px_puts(p->id);
+    px_puts(" pid=");
+    px_putdec((unsigned long)(free_idx + 1));
+    px_puts(" slot=");
+    px_putdec((unsigned long)slot);
+    px_puts("\n");
+    return free_idx + 1;
+}
+
+// One round-robin pass over the live processes (called once per frame,
+// after the shell tick).  Each process gets one tick; a tick that
+// returns anything but the yield sentinel (-2) terminates the process.
+//
+// Reap-before-tick: a GUI process whose LAST window was closed (close
+// button, `pkgs close`) is reaped here without burning a tick on it --
+// the payload may never poll again, so waiting for it to notice would
+// leak the slot forever.
+extern "C" int winsrv_owner_window_count(const char* id);
+
+static void pkg_sched_tick_impl(void){
+    for (int i = 0; i < SCHED_MAX; i++){
+        if (!g_sched[i].used) continue;
+        SchedProc& pr = g_sched[i];
+        // GUI process with no window left: the user closed it.  Reap.
+        // ticks > 0 guard: a freshly launched process has not had a
+        // chance to create its window yet -- reaping it here would kill
+        // every GUI package before its first tick.
+        if (pr.ticks > 0 && (pr.row->caps & NEX_CAP_GUI_WINDOW) &&
+            winsrv_owner_window_count(pr.row->id) == 0){
+            px_puts("[K64-SCHED] reap pid=");
+            px_putdec((unsigned long)(i + 1));
+            px_puts(" ");
+            px_puts(pr.row->id);
+            px_puts(" rc=0 (window closed)\n");
+            user64_res_free(pr.slot);
+            pr.used = 0;
+            continue;
+        }
+        g_current = pr.row;
+        // NOTE: exit_mode is NOT armed here.  A payload adopts the
+        // resident contract by calling PROC_MODE (which arms SYS_EXIT ==
+        // yield for its own context); one-shot payloads keep the normal
+        // SYS_EXIT semantics and are reaped on their real exit.
+        long rc = user64_res_tick(pr.slot);
+        user64_set_exit_mode(0);
+        g_current = nullptr;
+        pr.ticks++;
+        if (rc == -2) continue;             // yielded: next frame
+        // Real exit, cooperative PROC_EXIT, or a fault: reap.
+        px_puts("[K64-SCHED] reap pid=");
+        px_putdec((unsigned long)(i + 1));
+        px_puts(" ");
+        px_puts(pr.row->id);
+        px_puts(" rc=");
+        px_putdec((unsigned long)(rc < 0 ? (unsigned long)(-rc) : (unsigned long)rc));
+        px_puts("\n");
+        w_close_owned(pr.row->id);
+        user64_res_free(pr.slot);
+        pr.used = 0;
+    }
+}
+
+extern "C" int  pkg_sched_count(void){
+    int n = 0;
+    for (int i = 0; i < SCHED_MAX; i++) if (g_sched[i].used) n++;
+    return n;
+}
+extern "C" unsigned pkg_sched_ticks(void){
+    unsigned t = 0;
+    for (int i = 0; i < SCHED_MAX; i++) if (g_sched[i].used) t += g_sched[i].ticks;
+    return t;
+}
+
+// `pkgs ps` (kernel64.cpp cmd_pkgs): fill `out` with one row per live
+// process.  Layout: id[64] + u32 ticks + u32 slot -- 72 bytes per row.
+extern "C" int pkg_sched_ps(void* out, int max){
+    if (!out || max <= 0) return 0;
+    int k = 0;
+    for (int i = 0; i < SCHED_MAX && k < max; i++){
+        if (!g_sched[i].used) continue;
+        char* base = (char*)out + (unsigned long)k * 72;
+        px_copy(base, g_sched[i].row->id, 64);
+        unsigned* tail = (unsigned*)(base + 64);
+        tail[0] = g_sched[i].ticks;
+        tail[1] = (unsigned)g_sched[i].slot;
+        k++;
+    }
+    return k;
+}
 
 extern "C" void pkg_shell_reset(void){
     if (g_shell_booted) user64_shell_teardown();
@@ -1138,6 +1501,13 @@ extern "C" void pkg_shell_reset(void){
     g_shell_failed = 0;
     g_root.live = 0;
     g_root.ev_head = g_root.ev_tail = 0;
+    for (int i = 0; i < SCHED_MAX; i++){
+        if (g_sched[i].used){
+            w_close_owned(g_sched[i].row->id);
+            user64_res_free(g_sched[i].slot);
+            g_sched[i].used = 0;
+        }
+    }
 }
 
 extern "C" void pkg_shell_tick(void){
@@ -1173,13 +1543,21 @@ extern "C" void pkg_shell_tick(void){
     user64_set_exit_quiet(0);
     g_current = nullptr;
 
-    // Deferred launch (NEX_SYS_PKG_RUN): the shell tick is fully unwound,
-    // so this is the plain serial-console execution path -- one ring-3
-    // trip, no nesting.
+    // P2d: one round-robin pass over the resident scheduler processes.
+    pkg_sched_tick_impl();
+
+    // Deferred launch (NEX_SYS_PKG_RUN): the shell tick is fully unwound.
+    // The request lands in the SCHEDULER now -- the launched package
+    // stays resident and is ticked from the next frame on.
     if (g_pkg_req[0]){
         char id[PKGEXEC_ID_MAX];
         px_copy(id, g_pkg_req, sizeof(id));
         g_pkg_req[0] = 0;
-        pkgexec_run(id);
+        long pid = pkg_sched_launch(id);
+        if (pid < 0){
+            px_puts("[K64-PKGP] launch refused rc=");
+            px_putdec((unsigned long)(-pid));
+            px_puts("\n");
+        }
     }
 }

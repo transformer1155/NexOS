@@ -1793,8 +1793,10 @@ typedef struct WinsrvRect { int x, y, w, h; } WinsrvRect;
 int  winsrv_composite(uint32_t* backbuffer, int fbw, int fbh, WinsrvRect* out);
 int  winsrv_hit(int x, int y);
 void winsrv_mouse(int x, int y, int down);
+int  winsrv_motion(int x, int y, int left);
 int  winsrv_key(char ch);
 int  winsrv_focused(void);
+int  winsrv_drag_active(void);
 }
 
 // ---- Ring-3 desktop shell (P2c) --------------------------------------
@@ -7049,13 +7051,6 @@ struct Win11Desktop {
             dirty_add(gx, gy, gw, gh2);
         }
 
-        if (g_cursor_backend == CURSOR_SOFT && cursor.visible) {
-            cursor.save_bg(gfx);
-            cursor.draw(gfx);
-            dirty_add(cursor.x, cursor.y,
-                      MouseCursor::CURSOR_SIZE, MouseCursor::CURSOR_SIZE);
-        }
-
         // ---- Package windows (winsrv): composited ABOVE the legacy layers.
         //  Content-only surfaces painted by ring-3 packages; the union rect
         //  is added to the damage list so the existing flip walks it.
@@ -7069,6 +7064,13 @@ struct Win11Desktop {
                                  (int)gfx.height, &wr)) {
                 dirty_add(wr.x, wr.y, wr.w, wr.h);
             }
+        }
+
+        if (g_cursor_backend == CURSOR_SOFT && cursor.visible) {
+            cursor.save_bg(gfx);
+            cursor.draw(gfx);
+            dirty_add(cursor.x, cursor.y,
+                      MouseCursor::CURSOR_SIZE, MouseCursor::CURSOR_SIZE);
         }
 
         // Retro pixel / CRT-monitor post-process over the whole backbuffer
@@ -7406,6 +7408,23 @@ struct Win11Desktop {
         mouse_x = cursor.x;
         mouse_y = cursor.y;
         cursor_backend_sync(cursor.x, cursor.y);
+
+        // ---- P2d: package-window drag + pointer routing ----------------
+        //  While the kernel-side winsrv drag is armed (title-bar press),
+        //  EVERY motion moves the package window 1:1 and the frame loop
+        //  composites it from the next gui_tick on (no render_all here --
+        //  the same P0 input-priority rule as the legacy drag below).
+        //  Otherwise the motion is delivered as NEX_EV_MOUSE_MOVE to the
+        //  window under the pointer (or the shell's root queue on a
+        //  miss), which is how package apps track hover today.
+        if (g_shell_desktop) {
+            if (winsrv_motion(mouse_x, mouse_y, mouse_left ? 1 : 0)) {
+                g_drag_repaint_pending = true;   // composite from gui_tick
+            }
+            // NOTE: no return -- the soft-cursor bookkeeping below still
+            // runs (the legacy layers are inert in shell mode, so nothing
+            // else consumes the motion).
+        }
 
         // Forward pointer motion to the Linux Guest (no window-drag in progress).
         if (!was_drag && !scroll_drag_win && linux_guest_capture_input()) {

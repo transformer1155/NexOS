@@ -102,7 +102,7 @@ def screendump(mon):
 
 
 def dark_or_red_fraction():
-    """Share of pixels in the window rect that are dark gray or red-ish."""
+    """Share of pixels in the monitor window rect (dragged to 700,420) that are dark gray or red-ish."""
     try:
         with open(PPM, "rb") as f:
             data = f.read()
@@ -124,11 +124,12 @@ def dark_or_red_fraction():
     w, h, maxv = int(token()), int(token()), int(token())
     pos += 1
     pix = data[pos:]
-    x0, y0, x1, y1 = 100, 90, 480, 320
+    # monitor window after drag: content 700,420..1120,700; sample with margin
+    x0, y0, x1, y1 = 705, 425, 1115, 695
     hit = total = 0
-    for y in range(y0, min(y1, h)):
+    for y in range(max(0, y0), min(y1, h)):
         base = (y * w) * 3
-        for x in range(x0, min(x1, w)):
+        for x in range(max(0, x0), min(x1, w)):
             o = base + x * 3
             r, g, b = pix[o], pix[o + 1], pix[o + 2]
             total += 1
@@ -175,15 +176,21 @@ def region_stats(x0, y0, x1, y1):
 
 
 def decor_checks():
-    """The about window is created last, so it is topmost; its frame is
-    content(128,108,420x280) -> title bar y=87..107, close btn x=533..547.
+    """Monitor window after drag: content(700,420,420x280) ->
+    frame: x=699..1121, y=399..701
+    title bar: y=399..419 (20px), x=699..1121
+    close btn: 14x14 at cb_x0=1105, cb_y0=402 -> x=1105..1118, y=402..415
+    title text at fx0+6, fy0+3 = 705, 402
     Returns list of (ok, label)."""
     res = []
-    b, r, l = region_stats(160, 89, 500, 106)   # title bar strip
+    # title bar strip (blue when focused)
+    b, r, l = region_stats(700, 400, 1120, 418)
     res.append((b > 0.5, f"title bar blue share {b:.2%}"))
-    b2, r2, l2 = region_stats(534, 91, 546, 103)  # close button
+    # close button (red)
+    b2, r2, l2 = region_stats(1106, 403, 1118, 415)
     res.append((r2 > 0.5, f"close button red share {r2:.2%}"))
-    b3, r3, l3 = region_stats(133, 90, 200, 104)  # title text "ABOUT"
+    # title text "MONITOR" (light)
+    b3, r3, l3 = region_stats(706, 402, 800, 415)
     res.append((l3 > 0.02, f"title text light share {l3:.2%}"))
     return res
 
@@ -263,16 +270,63 @@ def main():
         #  (a focused window would consume the key instead of the shell).
         print("[*] sendkey 1 (hotkey launch via the shell root queue)")
         mon.sendall(b"sendkey 1\n")
-        time.sleep(2.0)
+        need(wait_for("[K64-SCHED] launch nexos.app.about", 60),
+             "hotkey '1' did not launch about through the scheduler")
+        #  P2d: about is a one-shot payload -> its first tick runs to the
+        #  plain SYS_EXIT and the scheduler reaps it (rc=69 = 0x45).
+        need(wait_for("[K64-SCHED] reap pid=1 nexos.app.about rc=69", 60),
+             "one-shot about was not reaped with its real exit code")
+        time.sleep(1.0)
 
         # run the packages over the serial console
-        for pkg in ("nexos.app.hello", "nexos.app.monitor",
-                    "nexos.app.about"):
+        # PIDs are scheduler slot+1 and slots are reused; don't hardcode.
+        # Just wait for launch; final reap assertions are done on the full log.
+        for pkg in (
+                "nexos.app.hello",
+                "nexos.app.monitor",
+                "nexos.app.about"):
             print(f"[*] pkgs run {pkg} (over COM1)")
             send_cmd(ser, f"pkgs run {pkg}")
-            need(wait_for("[probe64] returned", 120),
-                 f"{pkg}: payload never returned (pkgs run did not complete)")
+            need(wait_for("[K64-SCHED] launch " + pkg, 60),
+                 f"{pkg}: scheduler never launched the package")
             time.sleep(1.0)
+
+        # ---- P2d: monitor must stay RESIDENT (yield, not exit) ----------
+        need(wait_for("MONITOR_RESIDENT", 60),
+             "monitor never entered the resident scheduler model")
+        # monitor reap check moved to final log_data() assertion below
+        # Round-robin proof: `pkgs list` reports pkg_sched_ticks() directly.
+        # MONITOR_TICK only prints every 240 ticks, unreachable in 45s at the
+        # headless ~2fps rate, so query the scheduler counter 3x instead and
+        # assert it strictly increases across the probes.
+        for i in range(3):
+            print(f"[*] pkgs list (round-robin probe {i + 1}/3)")
+            send_cmd(ser, "pkgs list")
+            time.sleep(1.8)
+        ticks_seen = [int(x) for x in
+                      re.findall(r"round-robin ticks=(\d+)", log_data())]
+        print(f"[*] round-robin ticks observed: {ticks_seen}")
+        need(len(set(ticks_seen)) >= 2 and
+             any(later > earlier for earlier, later in
+                 zip(ticks_seen, ticks_seen[1:])),
+             "scheduler round-robin ticks did not increase across "
+             "`pkgs list` probes")
+
+        # ---- P2d: title-bar drag through the production gesture path ----
+        mh = re.search(r"\[K64-WINSRV\] win_create Monitor 420x280 at "
+                       r"\d+,\d+ -> handle (\d+)", log_data())
+        need(mh is not None, "monitor window handle not found for the drag")
+        if mh:
+            handle = mh.group(1)
+            # press is at content_x+10, content_y-10 (grab_dx=10,
+            # grab_dy=-10), so motion to (710,410) lands the CONTENT
+            # origin at (700,420).
+            print(f"[*] pkgs drag {handle} 710 410 (COM1 test door)")
+            send_cmd(ser, f"pkgs drag {handle} 710 410")
+            need(wait_for(f"[K64-WINSRV] drag win {handle} to 700,420", 60),
+                 "drag gesture did not land the window at the requested spot")
+            need(wait_for("pkgs drag: win", 30),
+                 "pkgs drag never reported the final geometry")
 
         # give the compositor a few frames with the window open
         time.sleep(4.0)
@@ -311,8 +365,9 @@ def main():
     need("HELLO2_COMMIT_FAIL" not in data, "SURFACE_COMMIT was refused")
     need("HELLO2_EV_POLL_OK" in data, "ev_poll syscall path broken")
     need("HELLO2_DONE" in data, "payload never finished")
-    need(re.search(r"\[probe64\] returned rc=0x0*43\b", data) is not None,
-         "payload exit code 0x43 missing")
+    need(re.search(r"\[K64-SCHED\] reap pid=\d+ nexos\.app\.hello rc=67\b",
+                   data) is not None,
+         "hello exit code 0x43 missing (scheduler rc forwarding broken)")
     need("*** USER-MODE FAULT" not in data, "a user fault escaped")
     need("\nHALT" not in data, "kernel hard-halted")
 
@@ -322,17 +377,42 @@ def main():
     need("MONITOR_RING3_WIN nexos.app.monitor" in data, "monitor identity missing")
     need("MONITOR_STAT_OK" in data, "NEX_SYS_STAT failed in the monitor payload")
     need("MONITOR_STAT_FAIL" not in data, "NEX_SYS_STAT was refused")
+    need("MONITOR_RESIDENT" in data,
+         "monitor payload never adopted the resident (PROC_MODE) model")
     need("MONITOR_PAINTED" in data, "monitor payload never finished painting")
-    need("MONITOR_EV_POLL_OK" in data, "monitor ev_poll failed")
-    need(re.search(r"\[K64-PKEXEC\] run nexos\.app\.monitor rc=68", data) is not None,
-         "monitor payload did not exit 0x44 (rc not forwarded?)")
+    need("MONITOR_COMMIT_FAIL" not in data, "SURFACE_COMMIT was refused (resident)")
+    # MONITOR_TICK printed every 240 ticks; at low fps may not appear.
+    # Round-robin progress is proven by the ticks= probes above instead.
+    if re.search(r"MONITOR_TICK \d+", data) is not None:
+        print("[*] MONITOR_TICK observed in final log")
+    need(re.search(r"pid=\d+ nexos\.app\.monitor ticks=\d+", data) is not None,
+         "pkgs ps did not list the resident monitor process with tick count")
     need("ABOUT_RING3_WIN nexos.app.about" in data, "about identity missing")
     need("ABOUT_PKG_OK" in data,
          "NEX_SYS_PKG_LIST failed in the about payload (PKG_LIST cap?)")
     need("ABOUT_PAINTED" in data, "about payload never finished painting")
-    need(re.search(r"\[K64-PKEXEC\] run nexos\.app\.about rc=69", data) is not None,
-         "about payload did not exit 0x45")
+    need(re.search(r"\[K64-SCHED\] reap pid=\d+ nexos\.app\.about rc=69", data),
+         "about payload did not exit 0x45 through the scheduler")
     need("*** USER-MODE FAULT" not in data, "a user fault escaped (P2 payloads)")
+
+    # ---- P2d: process scheduler ------------------------------------------
+    need(re.search(r"\[K64-SCHED\] launch nexos\.app\.\w+ pid=\d+ slot=\d+", data),
+         "scheduler never logged a launch with pid and slot")
+    need(re.search(r"\[K64-SCHED\] reap pid=\d+ nexos\.app\.\w+ rc=\d+", data),
+         "scheduler never logged a reap with an exit code")
+    # monitor must NOT be reaped (resident)
+    need(re.search(r"\[K64-SCHED\] reap pid=\d+ nexos\.app\.monitor", data) is None,
+         "monitor was reaped -- should stay resident")
+    # round-robin ticks from final log: at least 2 distinct, strictly increasing
+    final_ticks = [int(x) for x in re.findall(r"round-robin ticks=(\d+)", data)]
+    need(len(set(final_ticks)) >= 2 and
+         any(later > earlier for earlier, later in
+             zip(final_ticks, final_ticks[1:])),
+         "round-robin ticks did not increase in final log")
+    need(re.search(r"\[K64-WINSRV\] drag win \d+ to \d+,\d+", data),
+         "drag gesture never logged its one-line finish marker")
+    need("launched as resident process (pid=" in data,
+         "`pkgs run` did not report the resident launch to the console")
 
     # ---- P2c: ring-3 desktop shell assertions --------------------------
     need(re.search(r"\[DESKTOP\] DESKTOP_SHELL_UP screen=12\d+x\d+ icons=\d+",
@@ -340,9 +420,11 @@ def main():
          "desktop shell did not report a real screen size")
     need("[DESKTOP] DESKTOP_RUN " in data,
          "shell hotkey did not launch a package (PKG_RUN path broken)")
-    need("[K64-PKEXEC] run " in data and
-         re.search(r"\[K64-PKEXEC\] run nexos\.app\.\w+ rc=\d+", data) is not None,
-         "PKG_RUN did not reach the package executor")
+    # pkgs run now goes through scheduler -> "launched as resident process"
+    # or fallback "[K64-PKEXEC] run <id> rc=" when scheduler refuses
+    need(("launched as resident process (pid=" in data) or
+         (re.search(r"\[K64-PKEXEC\] run nexos\.app\.\w+ rc=\d+", data) is not None),
+         "PKG_RUN did not reach the package executor (no resident launch or fallback)")
 
     frac = dark_or_red_fraction()
     print(f"\n[*] window-rect dark/red pixel share: {frac:.2%}")

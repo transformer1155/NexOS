@@ -120,6 +120,19 @@ extern "C" {
                                            address space and context are
                                            preserved across the nested
                                            run. Returns the package rc.  */
+#define NEX_SYS_PROC_EXIT       0x0182  /* P2d scheduler: cooperative exit
+                                           of the CALLING resident process
+                                           (a0 = exit code).  Unwinds the
+                                           ring-3 trip; the scheduler reaps
+                                           the slot (address space + windows).
+                                           Safe from a foreground run too --
+                                           it is that run's own exit.      */
+#define NEX_SYS_PROC_MODE       0x0183  /* P2d: -> 1 when the caller is a
+                                           RESIDENT scheduler process (its
+                                           SYS_EXIT is a yield), 0 for a
+                                           foreground run (SYS_EXIT really
+                                           exits).  a0 = optional out u32*
+                                           for the scheduler tick count.   */
 #define NEX_SYS_PKG_REMOVE      0x0173  /* a0=bundle_id                 */
 #define NEX_SYS_PKG_EVENTS      0x0174  /* a0=out, a1=max -> count      */
 
@@ -219,8 +232,9 @@ typedef struct NexSysStat {
     uint32_t buf_pages;     /* pages held by those allocations           */
     uint32_t screen_w;      /* framebuffer width (0 = GUI not up)        */
     uint32_t screen_h;      /* framebuffer height                        */
-    uint32_t pad;
-} NexSysStat;               /* 32 bytes */
+    uint32_t procs;         /* P2d: resident scheduler processes         */
+    uint32_t sched_ticks;   /* P2d: round-robin passes completed         */
+} NexSysStat;               /* 40 bytes */
 
 #define NEX_RUNTIME_MANAGED 1  /* .mex on MiniCLR                         */
 #define NEX_RUNTIME_NATIVE  2  /* ELF64 REL driver/plugin                 */

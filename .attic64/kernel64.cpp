@@ -3625,6 +3625,15 @@ static uint32_t detect_memory_kb(){
     return 64 * 1024;  // assume 64 MiB
 }
 
+// User-frame ceiling (consumed by user64.cpp alloc_low_frame via
+// pmm_low_frame_ceiling).  Starts at the historical 32 MiB safe value and
+// is raised in pmm_init once CMOS reports the real RAM size.  The
+// long-mode identity map covers VA 0..1 GiB with a 1 GiB page, so any
+// frame below real RAM top is kernel-reachable; the cap only guards
+// against CMOS reporting nonsense.
+static uint32_t g_user_frame_ceiling = 0x02000000;
+extern "C" uint32_t pmm_low_frame_ceiling(void){ return g_user_frame_ceiling; }
+
 // Mark [start, end) as used.  Idempotent: pages that are already marked are
 // skipped, so overlapping reservations cannot corrupt the free/used counters.
 static uint32_t pmm_reserve_range(uint32_t start, uint32_t end){
@@ -3683,6 +3692,21 @@ static void pmm_init(){
     // caps far below this, so size the bitmap directly.)
     pmm_mem_kb = PMM_MAX_PAGES * PAGE_SIZE / 1024;
     pmm_total_pages = PMM_MAX_PAGES;
+
+    // Raise the user-frame ceiling from the 32 MiB default to the real
+    // RAM top (CMOS), capped at 128 MiB -- see g_user_frame_ceiling above.
+    // The old hard 32 MiB ceiling starved the P2d resident scheduler:
+    // kernel image + 16 MiB heap + lmboot + the GUI double buffers eat
+    // ~28 MiB of the low pool, leaving under 1 MiB for resident address
+    // spaces (a monitor payload needs ~470 KiB of BSS).
+    {
+        uint32_t mem_kb = detect_memory_kb();
+        if (mem_kb > 1024){
+            uint32_t top = mem_kb * 1024u;
+            if (top > 0x08000000u) top = 0x08000000u;   // 128 MiB cap
+            if (top > g_user_frame_ceiling) g_user_frame_ceiling = top;
+        }
+    }
 
     // Clear bitmap (all free)
     uint32_t bm_words = (pmm_total_pages + 31) / 32;
@@ -7683,6 +7707,12 @@ extern "C" int  pkgexec_count(void);
 extern "C" int  pkgexec_list(void* out, int max);
 extern "C" int  winsrv_close_owned(const char* id);   // pkgs close
 extern "C" int  winsrv_window_count(void);
+extern "C" int  winsrv_owner_window_count(const char* id);
+extern "C" int  winsrv_drag_test(int handle, int x, int y);  // pkgs drag
+extern "C" long pkg_sched_launch(const char* id);            // pkgs launch
+extern "C" int  pkg_sched_count(void);
+extern "C" unsigned pkg_sched_ticks(void);
+extern "C" int  pkg_sched_ps(void* out, int max);            // pkgs ps
 extern "C" int  pkgexec_find(const char* id, void* out);
 // per-process address space selftest (user64.cpp): two spaces, one page
 extern "C" void cmd_ringspace(const char* args);
@@ -7737,7 +7767,46 @@ static void cmd_pkgs(const char* args){
             term.write(b);
         }
         term.write(" live\n");
-        term.write("usage: pkgs list | pkgs run <id> | pkgs close <id>\n");
+        // P2d: live scheduler processes (resident ring-3 programs).
+        {
+            static unsigned char psbuf[3 * 72];   // >= 3 rows: id[64]+u32+u32
+            int pn = pkg_sched_ps(psbuf, 3);
+            term.write("processes: ");
+            {
+                char b[12]; int k = 0, v = pkg_sched_count();
+                if (!v) b[k++] = '0';
+                char t[12]; int j = 0;
+                while (v){ t[j++] = (char)('0' + v % 10); v /= 10; }
+                while (j) b[k++] = t[--j];
+                b[k] = 0;
+                term.write(b);
+            }
+            term.write(" resident (round-robin ticks=");
+            {
+                char b[16]; int k = 0; unsigned v = pkg_sched_ticks();
+                if (!v) b[k++] = '0';
+                char t[16]; int j = 0;
+                while (v){ t[j++] = (char)('0' + v % 10); v /= 10; }
+                while (j) b[k++] = t[--j];
+                b[k] = 0;
+                term.write(b);
+            }
+            term.write(")\n");
+            for (int i = 0; i < pn; i++){
+                const char* pid = (const char*)(psbuf + i * 72);
+                const unsigned* tail = (const unsigned*)(psbuf + i * 72 + 64);
+                term.write("  pid=");
+                term.write_dec(i + 1);
+                term.write(" ");
+                term.write(pid);
+                term.write(" ticks=");
+                term.write_dec((int)tail[0]);
+                term.write(" slot=");
+                term.write_dec((int)tail[1]);
+                term.write("\n");
+            }
+        }
+        term.write("usage: pkgs list | pkgs run <id> | pkgs close <id> | pkgs drag <handle> <x> <y>\n");
         return;
     }
     if (args[0] == 'r' && args[1] == 'u' && args[2] == 'n' &&
@@ -7745,10 +7814,12 @@ static void cmd_pkgs(const char* args){
         const char* id = args + 3;
         while (*id == ' ') id++;
         if (!id[0]){ term.write("pkg run: missing bundle id\n"); return; }
-        long rc = pkgexec_run(id); // pkgs run
+        long rc = pkgexec_run(id); // pkgs run -> scheduler launch
         if (rc == -2){ term.write("pkg run: no such package\n"); return; }
         if (rc == -38){ term.write("pkg run: runtime not executable in P1a\n"); return; }
-        term.write("pkgs run: payload finished (rc=");
+        term.write("pkgs run: ");
+        if (rc > 0) term.write("launched as resident process (pid=");
+        else        term.write("payload finished (rc=");
         char r[24]; int v = (int)rc; int k = 0;
         if (v < 0){ r[k++] = '-'; v = -v; }
         char tmp[16]; int t = 0;
@@ -7779,7 +7850,49 @@ static void cmd_pkgs(const char* args){
         term.write("\n");
         return;
     }
-    term.write("usage: pkgs list | pkgs run <id> | pkgs close <id>\n");
+    // ---- pkgs launch <id>: the scheduler directly (P2d) --------------
+    if (args[0]=='l' && args[1]=='a' && args[2]=='u' && args[3]=='n' &&
+        args[4]=='c' && args[5]=='h' && (args[6]==' ' || args[6]==0)){
+        const char* id = args + 6;
+        while (*id == ' ') id++;
+        if (!id[0]){ term.write("pkg launch: missing bundle id\n"); return; }
+        long pid = pkg_sched_launch(id);
+        term.write("pkgs launch: ");
+        term.write(id);
+        term.write(pid > 0 ? " -> pid " : " -> rc ");
+        if (pid > 0) term.write_dec((int)pid);
+        else         term.write_dec((int)(-pid));
+        term.write(" (resident)\n");
+        return;
+    }
+    // ---- pkgs drag <handle> <x> <y>: synthetic title-bar drag (P2d) --
+    //  Headless runs have no PS/2 pointer, so this walks the SAME state
+    //  machine the mouse drives (press on the bar, motion, release) and
+    //  reports where the window landed as "at x,y".
+    if (args[0]=='d' && args[1]=='r' && args[2]=='a' && args[3]=='g' &&
+        (args[4]==' ' || args[4]==0)){
+        const char* p = args + 4;
+        while (*p == ' ') p++;
+        int handle = 0;
+        while (*p >= '0' && *p <= '9'){ handle = handle * 10 + (*p - '0'); p++; }
+        while (*p == ' ') p++;
+        int tx = 0, ty = 0;
+        while (*p >= '0' && *p <= '9'){ tx = tx * 10 + (*p - '0'); p++; }
+        while (*p == ' ') p++;
+        while (*p >= '0' && *p <= '9'){ ty = ty * 10 + (*p - '0'); p++; }
+        if (handle <= 0){ term.write("pkg drag: usage pkgs drag <handle> <x> <y>\n"); return; }
+        int r = winsrv_drag_test(handle, tx, ty);
+        if (r < 0){ term.write("pkg drag: stale handle\n"); return; }
+        term.write("pkgs drag: win ");
+        term.write_dec(handle);
+        term.write(" at ");
+        term.write_dec((r >> 16) & 0xFFFF);   // x: high half of (x<<16)|y
+        term.write(",");
+        term.write_dec(r & 0xFFFF);           // y: low half
+        term.write("\n");
+        return;
+    }
+    term.write("usage: pkgs list | pkgs run <id> | pkgs close <id> | pkgs launch <id> | pkgs drag <handle> <x> <y>\n");
 }
 
 static void cmd_perm(const char* args){

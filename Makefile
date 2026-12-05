@@ -954,6 +954,7 @@ $(SFS_DIR)/hello_win: packages/apps/hello/payload/crt0.S packages/apps/hello/pay
 	$(LD) -m elf_x86_64 -static -nostdlib -Ttext=0x8000000000 \
 	   -o $(BUILD)/hello_win.elf $(BUILD)/hello2_crt0.o $(BUILD)/hello2.o
 	$(OBJCOPY64) -O binary $(BUILD)/hello_win.elf $@
+	python3 tools/pkg/payload_pages.py $(BUILD)/hello_win.elf >> $@
 	@first=$$(od -An -tx1 -N1 $@ | tr -d ' '); \
 	 test "$$first" = "e8" || { echo "ERROR: hello_win entry not at offset 0"; exit 1; }
 
@@ -976,6 +977,7 @@ $(SFS_DIR)/$(1): packages/apps/$(2)/payload/crt0.S packages/apps/$(2)/payload/$(
 	$$(LD) -m elf_x86_64 -static -nostdlib -Ttext=0x8000000000 \
 	   -o $$(BUILD)/$(1).elf $$(BUILD)/$(3)_crt0.o $$(BUILD)/$(3).o
 	$$(OBJCOPY64) -O binary $$(BUILD)/$(1).elf $$@
+	python3 tools/pkg/payload_pages.py $$(BUILD)/$(1).elf >> $$@
 	@first=$$$$(od -An -tx1 -N1 $$@ | tr -d ' '); \
 	 test "$$$$first" = "e8" || { echo "ERROR: $(1) entry not at offset 0"; exit 1; }
 endef

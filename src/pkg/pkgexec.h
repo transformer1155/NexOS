@@ -83,17 +83,34 @@ int  winsrv_composite(uint32_t* backbuffer, int fbw, int fbh,
 
 /* Input hooks (called from the desktop's input handlers).  hit() returns
  * the topmost package window id under the point or -1.  key() enqueues
- * to the focused window and returns 1 if a package window consumed it. */
+ * to the focused window and returns 1 if a package window consumed it.
+ * motion() (P2d) drives the kernel-owned title-bar drag and delivers
+ * NEX_EV_MOUSE_MOVE; returns 1 when the drag consumed the motion and the
+ * caller must composite. */
 int  winsrv_hit(int x, int y);
 void winsrv_mouse(int x, int y, int down);
+int  winsrv_motion(int x, int y, int left);
 int  winsrv_key(char ch);
 int  winsrv_focused(void);
+int  winsrv_drag_active(void);
 
 /* Close every window a package owns; returns how many went away.
  * `pkgs close <id>` is the shell side of this -- with no scheduler it is
  * the only way to reclaim a window without re-running the package. */
 int  winsrv_close_owned(const char* id);
 int  winsrv_window_count(void);
+int  winsrv_owner_window_count(const char* id);   // P2d: scheduler reap
+
+/* ---- P2d: resident-process scheduler ------------------------------- */
+/* pkg_sched_launch starts a package as a resident ring-3 process (one
+ * user64_exec round trip per frame, SYS_EXIT == yield).  Returns the
+ * 1-based pid or a negative NEX_E*.  pkg_shell_tick() runs one
+ * round-robin pass per frame; PROC_EXIT (or a real exit / fault / last
+ * window closed) reaps the process. */
+long pkg_sched_launch(const char* id);
+int  pkg_sched_count(void);
+unsigned pkg_sched_ticks(void);
+int  pkg_sched_ps(void* out, int max);   /* 72 bytes per row: id+ticks+slot */
 
 #ifdef __cplusplus
 }

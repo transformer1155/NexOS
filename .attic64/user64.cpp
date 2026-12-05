@@ -123,6 +123,17 @@ static int       g_u64_init  = 0;
 static int       g_exit_quiet = 0;
 extern "C" void user64_set_exit_quiet(int q){ g_exit_quiet = q; }
 
+// P2d (scheduler): exit MODE of the payload currently running.  0 = the
+// SYS_EXIT is a REAL exit (probe / foreground `pkgs run` / the shell's
+// per-frame tick).  1 = the payload is a SCHEDULER process: SYS_EXIT
+// means "tick done, keep me resident" and unwinds with the YIELD context
+// value (2) instead of recording an exit code.  The scheduler glue
+// (pkg_sched_tick) toggles this around each resident tick; a foreground
+// run can never interleave with one (the console path blocks the frame
+// loop), so a single flag is enough.
+static int       g_exit_mode = 0;
+extern "C" void user64_set_exit_mode(int m){ g_exit_mode = m ? 1 : 0; }
+
 // ---------------------------------------------------------------------
 //  Page-table walking: map/unmap one 4 KiB page inside the user subtree
 // ---------------------------------------------------------------------
@@ -142,14 +153,21 @@ static void tlb_flush_all(void){
     __asm__ __volatile__("mov %0, %%cr3" :: "r"(c) : "memory");
 }
 
-// Physical frames MUST stay below 32 MiB so the kernel can reach them
-// through its identity mapping (the long-mode identity ceiling).  Frames
-// above it are freed again instead of being leaked.
+// Physical frames for resident spaces come from the PMM; the ceiling is
+// probed at boot (kernel64.cpp pmm_init -> pmm_low_frame_ceiling): RAM
+// top capped at 128 MiB.  The long-mode identity map covers VA 0..1 GiB
+// with a single 1 GiB page, so anything below the real RAM top is
+// reachable -- the old hard 32 MiB ceiling starved the P2d scheduler
+// (kernel image + 16 MiB heap + lmboot + GUI double buffers leave under
+// 1 MiB below 32 MiB; a monitor payload needs ~470 KiB of BSS).  Frames
+// above the ceiling are freed again instead of being leaked.
+extern "C" uint32_t pmm_low_frame_ceiling(void);
 static uint64_t alloc_low_frame(void){
+    const uint32_t ceiling = pmm_low_frame_ceiling();
     for (int t = 0; t < 512; t++){
         uint32_t pa = pmm_alloc_page();
         if (!pa) return 0;
-        if (pa < 0x02000000u) return (uint64_t)pa;
+        if (pa < ceiling) return (uint64_t)pa;
         pmm_free_page(pa);
     }
     return 0;
@@ -359,6 +377,14 @@ struct Sys64Regs {                    // built by sys64_entry (entry64.asm)
 extern "C" void sys64_dispatch(Sys64Regs* r){
     switch (r->rax){
     case SYS64_EXIT:
+        // Scheduled process (P2d): SYS_EXIT is a YIELD -- the tick is
+        // over, the process stays resident.  Unwind with context value 2
+        // and leave g_exit_code untouched (the scheduler distinguishes
+        // yield (rc == -2) from a real exit by exactly this sentinel).
+        if (g_exit_mode){
+            longjmp64_asm(&g_uctx[g_uctx_sp - 1], 2);
+            /* not reached */
+        }
         g_exit_code = (long)r->rdi;
         if (!g_exit_quiet){
             u64_serial("\n[usys64] exit code ");
@@ -449,6 +475,16 @@ extern "C" void user64_fault_exit(uint32_t vec){
     /* not reached */
 }
 
+// NEX_SYS_PROC_EXIT (P2d): cooperative exit of a RESIDENT process with a
+// payload-chosen code.  Same unwind as a real SYS_EXIT -- the scheduler
+// reaps the slot when the tick returns anything but the yield sentinel.
+__attribute__((noreturn))
+extern "C" void user64_exit_request(long code){
+    g_exit_code = code;
+    longjmp64_asm(&g_uctx[g_uctx_sp - 1], 1);
+    /* not reached */
+}
+
 // ---------------------------------------------------------------------
 //  Ring switch
 // ---------------------------------------------------------------------
@@ -459,7 +495,8 @@ extern "C" long user64_exec(uint64_t entry, uint64_t stack_top){
     }
     const int my = g_uctx_sp++;         // LIFO slot (PKG_RUN nesting, P2c)
     g_exit_code = -1;
-    if (setjmp64_asm(&g_uctx[my]) == 0){
+    const int v = setjmp64_asm(&g_uctx[my]);
+    if (v == 0){
         // Build the iretq frame and drop to ring 3.  In 64-bit mode
         // DS/ES are ignored for data accesses, so only SS/CS need user
         // selectors.  IF stays 0 (the kernel is fully polled).
@@ -478,8 +515,9 @@ extern "C" long user64_exec(uint64_t entry, uint64_t stack_top){
             : "memory");
         __builtin_unreachable();
     }
-    // Unwound via SYS_EXIT or a user fault (or a future kill path).
+    // Unwound via SYS_EXIT / a scheduled YIELD (P2d) / a user fault.
     g_uctx_sp--;                        // my slot is dead, pop it
+    if (v == 2) return -2;              // yield sentinel: process stays resident
     return g_exit_code;
 }
 
@@ -611,63 +649,90 @@ extern "C" void cmd_probe64(const char* name){ (void)probe64_run(name); }
 extern "C" long user64_run_blob(const char* name){ return probe64_run(name); }
 
 // ---------------------------------------------------------------------
-//  Resident ring-3 shell (P2c): the desktop as a native package
+//  Resident ring-3 spaces (P2d): the scheduler's process slots
 // ---------------------------------------------------------------------
-//  The old desktop was the managed Demo.mex CLR slot plus the legacy
-//  gui_legacy wallpaper/taskbar/icon layers.  P2c replaces it with a
-//  native package that stays MAPPED across frames: the compositor calls
-//  user64_shell_tick() once per frame, which re-enters the payload's
-//  entry; the payload draws one frame (state in its .bss persists --
-//  the address space is never torn down) and exits via the normal EXIT
-//  syscall, unwinding back here with the space still alive.
+//  A RESIDENT process keeps its address space mapped across frames; the
+//  scheduler (pkg_sched_tick, src/pkg/pkgexec.cpp) gives each live slot
+//  ONE user64_exec() round trip per frame and treats the SYS_EXIT that
+//  ends it as a YIELD (context value 2) rather than a real exit.  Slot 0
+//  is the desktop shell (the user64_shell_* wrappers keep the P2c
+//  contract); slots 1..3 are scheduler processes.
 //
-//  user64_shell_boot():  load blob, build the private space, KEEP it
-//  user64_shell_tick():  one ring-3 round trip, returns the payload rc
-//  user64_shell_teardown(): destroy the space (never called today --
-//                            the shell outlives the machine session)
-// ---------------------------------------------------------------------
-static USpace g_shell_sp;
-static int    g_shell_live = 0;
+//  The shell payload originally lived in a dedicated g_shell_sp.  With
+//  more than one resident payload that does not scale: the scheduler
+//  needs N interchangeable slots, so the machinery became a table and
+//  the shell became slot 0.  Same mapping contract as probe64_run:
+//  whole 2 MiB window mapped (blob at the base, zeroed .bss/heap above
+//  it), one stack page on top.
+#define RES_MAX 4
+static USpace g_res_sp[RES_MAX];
+static int    g_res_live[RES_MAX];
 
-extern "C" int user64_shell_boot(const char* name){
+extern "C" int user64_res_alloc(void){
     user64_init();                      // idempotent (TSS.RSP0)
+    for (int i = 0; i < RES_MAX; i++){
+        if (g_res_live[i]) continue;
+        if (space_create(&g_res_sp[i]) != 0) return -1;
+        g_res_live[i] = 1;
+        return i;
+    }
+    u64_serial("[res64] no free resident slot\n");
+    return -1;
+}
 
-    if (g_shell_live) return 0;         // already resident
+// Load the entry blob from SFS and map the 2 MiB window into `slot`.
+// Must be called from KERNEL CR3 context (it briefly switches into the
+// target space to fill the pages, then switches back).
+extern "C" int user64_res_map(int slot, const char* name){
+    user64_init();                      // idempotent (TSS.RSP0)
+    if (slot < 0 || slot >= RES_MAX || !g_res_live[slot]) return -1;
     if (!name || !name[0]){
-        u64_serial("[shell64] no entry name\n");
+        u64_serial("[res64] no entry name\n");
         return -1;
     }
-
-    static uint8_t sbuf[BLOB_MAX];      // static: boot happens once
+    static uint8_t sbuf[BLOB_MAX];      // shared staging buffer (kernel CR3)
     int n = kern_fs_read(name, sbuf, (int)BLOB_MAX);
     if (n <= 0){
-        u64_serial("[shell64] shell blob not found in SFS: ");
+        u64_serial("[res64] blob not found in SFS: ");
         u64_serial(name);
         u64_serial("\n");
         return -1;
     }
-    u64_serial("[shell64] shell blob ");
+    u64_serial("[res64] blob ");
     u64_serial(name);
     u64_serial(" bytes=");
     u64_dec((uint64_t)n);
     u64_serial("\n");
 
-    if (space_create(&g_shell_sp) != 0){
-        u64_serial("[shell64] shell space create failed\n");
-        return -1;
-    }
     const uint64_t kernel_cr3 = u64_cr3();
-    space_switch(g_shell_sp.cr3);
-
-    // Same contract as probe64_run: whole 2 MiB window mapped, blob at the
-    // base, zeroed .bss/heap above it, one stack page on top.
-    const uint64_t win_pages = (USER_STACK_VA - USER_BASE64) / 4096;
-    uint64_t pages = ((uint64_t)n + 4095) / 4096;
+    space_switch(g_res_sp[slot].cr3);
+    // How much of the window does this payload need?  The flat blob only
+    // contains the file-backed LOAD bytes -- .bss is filesz==0 in the ELF
+    // and dropped by objcopy, yet the payload expects it mapped and
+    // zeroed (static buffers live there).  The build appends an 8-byte
+    // "NXB2" trailer (magic u32 + window_bytes u32, tools/pkg/
+    // payload_pages.py) carrying the ELF window size; with it we map
+    // exactly code+bss (+ the stack page) instead of the whole 2 MiB
+    // window, which exhausted the sub-32-MiB frame pool at the third
+    // scheduler slot.  No trailer (legacy fixtures) -> file size only.
+    uint64_t win_bytes = (uint64_t)n;
+    if (n > 8){
+        const uint8_t* t = sbuf + n - 8;
+        uint32_t magic      = (uint32_t)t[0] | ((uint32_t)t[1] << 8) |
+                              ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
+        uint32_t trailer_sz = (uint32_t)t[4] | ((uint32_t)t[5] << 8) |
+                              ((uint32_t)t[6] << 16) | ((uint32_t)t[7] << 24);
+        if (magic == 0x3242584Eull && trailer_sz >= (uint32_t)n &&   // "NXB2"
+            trailer_sz <= (uint32_t)(USER_STACK_VA - USER_BASE64)){
+            win_bytes = trailer_sz;
+        }
+    }
+    uint64_t pages = ((uint64_t)win_bytes + 4095) / 4096;
     uint64_t mapped = 0;
-    for (uint64_t i = 0; i < win_pages; i++){
+    for (uint64_t i = 0; i < pages; i++){
         uint64_t pa = alloc_low_frame();
         if (!pa) break;
-        if (map_in(g_shell_sp.pml4, USER_BASE64 + i * 4096, pa) != 0) break;
+        if (map_in(g_res_sp[slot].pml4, USER_BASE64 + i * 4096, pa) != 0) break;
         uint8_t* dst = (uint8_t*)(USER_BASE64 + i * 4096);
         for (int k = 0; k < 4096; k++)
             dst[k] = ((uint64_t)(i * 4096 + k) < (uint64_t)n) ? sbuf[i * 4096 + k] : 0;
@@ -675,45 +740,70 @@ extern "C" int user64_shell_boot(const char* name){
     }
     uint64_t spa = (mapped >= pages) ? alloc_low_frame() : 0;
     if (mapped < pages || !spa ||
-        map_in(g_shell_sp.pml4, USER_STACK_VA, spa) != 0){
-        u64_serial("[shell64] shell window map failed\n");
+        map_in(g_res_sp[slot].pml4, USER_STACK_VA, spa) != 0){
+        u64_serial("[res64] window map failed\n");
         space_switch(kernel_cr3);
-        space_destroy(&g_shell_sp);
+        tlb_flush_all();
         return -1;
     }
     for (int k = 0; k < 4096; k++) ((uint8_t*)USER_STACK_VA)[k] = 0;
     tlb_flush_all();
     space_switch(kernel_cr3);
-    tlb_flush_all();                    // CR3 write above already flushes;
+    tlb_flush_all();                    // CR3 writes above already flush;
                                         // keep it explicit and symmetric
-
-    g_shell_live = 1;
-    u64_serial("[shell64] shell resident cr3=");
-    u64_hex(g_shell_sp.cr3);
-    u64_serial("\n");
     return 0;
 }
 
-extern "C" long user64_shell_tick(void){
-    if (!g_shell_live) return -1;
+// One scheduler tick: one ring-3 round trip on `slot`'s space.  Returns
+// the payload's exit code, -2 for a YIELD (scheduled SYS_EXIT), or the
+// fault sentinel 0xF000+vec.  The space stays mapped either way -- the
+// caller decides when to free it.
+extern "C" long user64_res_tick(int slot){
+    if (slot < 0 || slot >= RES_MAX || !g_res_live[slot]) return -1;
     const uint64_t kernel_cr3 = u64_cr3();
-    space_switch(g_shell_sp.cr3);
-    // Re-enter the payload entry with a fresh stack page.  The payload's
-    // .bss survives because the PAGES survive -- only the stack pointer is
-    // reset, which is exactly the "one tick" contract the shell payload
-    // is written against.
+    space_switch(g_res_sp[slot].cr3);
     long rc = user64_exec(USER_BASE64, USER_STACK_TOP);
     space_switch(kernel_cr3);
     return rc;
 }
 
-extern "C" void user64_shell_teardown(void){
-    if (!g_shell_live) return;
+extern "C" void user64_res_free(int slot){
+    if (slot < 0 || slot >= RES_MAX || !g_res_live[slot]) return;
     const uint64_t kernel_cr3 = u64_cr3();
     space_switch(kernel_cr3);
-    space_destroy(&g_shell_sp);
+    space_destroy(&g_res_sp[slot]);
     tlb_flush_all();
-    g_shell_live = 0;
+    g_res_live[slot] = 0;
+}
+
+extern "C" int user64_res_live(int slot){
+    return (slot >= 0 && slot < RES_MAX) ? g_res_live[slot] : 0;
+}
+
+// ---- P2c wrappers (slot 0 = the desktop shell) -----------------------
+extern "C" int user64_shell_boot(const char* name){
+    if (g_res_live[0]) return 0;        // already resident
+    if (space_create(&g_res_sp[0]) != 0){
+        u64_serial("[shell64] shell space create failed\n");
+        return -1;
+    }
+    g_res_live[0] = 1;
+    if (user64_res_map(0, name) != 0){
+        user64_res_free(0);
+        return -1;
+    }
+    u64_serial("[shell64] shell resident cr3=");
+    u64_hex(g_res_sp[0].cr3);
+    u64_serial("\n");
+    return 0;
+}
+
+extern "C" long user64_shell_tick(void){
+    return user64_res_tick(0);
+}
+
+extern "C" void user64_shell_teardown(void){
+    user64_res_free(0);
 }
 
 // ---------------------------------------------------------------------

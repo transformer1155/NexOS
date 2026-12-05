@@ -29,6 +29,8 @@ typedef unsigned long long u64;
 #define NEX_SYS_WIN_FOCUS     0x126 /* a0=win                             */
 #define NEX_SYS_WIN_MOVE      0x127 /* a0=win, a1=(y<<16)|x               */
 #define NEX_SYS_EV_POLL       0x130 /* a0=ev array, a1=max -> count       */
+#define NEX_SYS_PROC_EXIT     0x182 /* scheduled: leave, a0=exit code     */
+#define NEX_SYS_PROC_MODE     0x183 /* -> 1 scheduled (EXIT=yield), 0 fg  */
 #define NEX_SYS_PKG_LIST      0x170 /* a0=NexPkgInfo array, a1=max        */
 #define NEX_SYS_PKG_RUN       0x181 /* SHELL: a0=id string -> package rc  */
 #define NEX_SYS_STAT          0x180 /* a0=NexSysStat*                     */
@@ -47,7 +49,7 @@ typedef struct NexPkgInfo {
     unsigned pad;
 } NexPkgInfo;
 
-/* NexSysStat layout mirror (32 bytes, see abi_v1.h). */
+/* NexSysStat layout mirror (40 bytes, see abi_v1.h). */
 typedef struct NexSysStat {
     unsigned windows_live;
     unsigned focus_handle;
@@ -56,7 +58,8 @@ typedef struct NexSysStat {
     unsigned buf_pages;
     unsigned screen_w;
     unsigned screen_h;
-    unsigned pad;
+    unsigned procs;        /* P2d: resident scheduler processes          */
+    unsigned sched_ticks;  /* P2d: round-robin passes completed          */
 } NexSysStat;
 
 /* NexEv layout mirror (32 bytes, see abi_v1.h). */
@@ -71,7 +74,9 @@ typedef struct NexEv {
 
 #define NEX_EV_KEY_DOWN   2
 #define NEX_EV_QUIT       1
+#define NEX_EV_MOUSE_MOVE 4
 #define NEX_EV_MOUSE_DOWN 5
+#define NEX_EV_MOUSE_UP   6
 
 static inline i64 sys3(long nr, i64 a0, i64 a1, i64 a2){
     i64 ret;
@@ -94,6 +99,23 @@ static inline void put(const char* s){
 static inline u64 packed_xywh(int x, int y, int w, int h){
     return (u64)(unsigned)x | ((u64)(unsigned)y << 12) |
            ((u64)(unsigned)w << 24) | ((u64)(unsigned)h << 36);
+}
+
+/* ---- P2d resident-process contract ---------------------------------
+ * A package launched by the scheduler keeps its address space mapped and
+ * gets ONE ring-3 trip per compositor frame.  Its SYS_EXIT ends the tick
+ * (a YIELD -- .bss survives, the next frame re-enters main), so a tick
+ * is simply "main returns".  PROC_EXIT is the REAL exit: it unwinds with
+ * the chosen code and the scheduler frees the address space and closes
+ * the windows.  NEX_SYS_PROC_MODE tells the payload which world it is in
+ * (1 = scheduled, 0 = a one-shot foreground run where SYS_EXIT really
+ * exits), so the same blob works under `pkgs run` semantics either way. */
+static inline int proc_scheduled(unsigned* ticks_out){
+    i64 r = sys3(NEX_SYS_PROC_MODE, (i64)ticks_out, 0, 0);
+    return (r == 1);
+}
+static inline void proc_exit(long code){
+    sys3(NEX_SYS_PROC_EXIT, code, 0, 0);   /* does not return */
 }
 
 /* ---------------- 5x7 font (column encoded, bit0 = top row) --------- */
