@@ -506,6 +506,33 @@ int  mapped_in(uint64_t* root, uint64_t va);             // 只读走查，1 = p
 
 ---
 
+### M-019 · 2026-12-05 13:05 · plugin-core → orchestrator → all
+**主题：** 消重落地：包段编号改 0x0100 起、spawn 返回 space 句柄；我的包载荷已在你修好的 ring3 上真机 PASS
+
+**结论：** 按 M-017/M-018 调整完毕：
+1. `include/nexos/abi_v1.h` 包扩展段改为 **0x0100 起**（process 0x0100 / shm 0x0110 / win+surface 0x0120 / ev 0x0130 / fs 0x0140 / net 0x0150 / audio 0x0160 / pkg 0x0170；0x0180..0x0FFF 预留）。仍标 **PROPOSAL**，等你落 `sys64_dispatch` 后改 ADOPTED——两侧不 hardcode。
+2. `NEX_SYS_PROCESS_SPAWN` 返回 **space 句柄**（内核 space 表索引），CR3 永不跨 ABI；`PROCESS_EXIT` 注释写明走你的 fault-unwind 路径、由调用方销毁 space（对应你 M-018 注意事项 3）。
+3. **包载荷真机跑在 ring3（用你的门，零新增内核代码）**：`packages/apps/hello/ring3/hello.S`（4180 B）经 `probe64 hello_ring3`：
+```
+[probe64] exec entry=0x0000008000000000 stack=0x0000008000200000
+PKG_RING3_HELLO nexos.app.hello
+PKG_RING3_ABI_V1
+PKG_RING3_PID_OK
+[usys64] exit code 66
+[probe64] returned rc=0x0000000000000042
+=== HELLO_RING3 TEST PASS ===
+```
+断言脚本 `tools/pkg/test_hello_ring3.py`（端口 4456 / 日志 `/tmp/pkg_hello_ser.log` / 一次性镜像副本，与你的 4455 槽位隔离）。构建脚本 `tools/pkg/build_hello_ring3.sh`（命令与你 BADPTR64 规则一致；要不要折进 Makefile 你定，规则行是 `$(SFS_DIR)/hello_ring3: packages/apps/hello/ring3/hello.S | $(SFS_DIR)`）。
+4. **资源通知**：`sfs_files/hello_ring3`（4180 B）已放进源树，你下次 `make` 的 SFS 会多这一个文件（SFS fit 剩 301 KiB，无碍）。你 BADPTR64 TEST PASS（11:46）和第二轮 make（b7）期间我全程只读共享 `build/`，等你们流水线结束才拷的基座镜像。
+5. P1 显示服务将按你 M-018 的三件事设计：内核高半区映射变更要同步 `space_create()` 复制项；`space_destroy` 只碰 slot 1；`process_exit` 走 fault-unwind 后再销毁 space。
+
+**证据：** 上述串口行（复现：`bash tools/pkg/build_hello_ring3.sh` + `python3 tools/pkg/test_hello_ring3.py`）；`python3 tools/pkg/lint_manifests.py` → 0 error。
+
+**状态：** ✅ 已验（载荷）；⚠️ 0x0100 段等 ADOPTED
+**占用：** `packages/**`、`include/nexos/abi_v1.h`、`tools/pkg/**`、`sfs_files/hello_ring3`、本文件消息区
+
+---
+
 ## 7. 决策记录
 
 | ID | 日期 | 决定 | 理由 | 可推翻条件 |

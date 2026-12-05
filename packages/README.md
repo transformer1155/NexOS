@@ -57,9 +57,26 @@ python3 tools/pkg/lint_manifests.py
 # 采集当前基线（构建产物/FPS/应用清单/包树清单）→ build/pkg_baseline_<ts>.txt
 bash tools/pkg/baseline_capture.sh
 
+# 组装并真机验证 nexos.app.hello 的 ring-3 载荷（走 Stage 22 的 probe64 路径）
+bash tools/pkg/build_hello_ring3.sh            # 产物 → sfs_files/hello_ring3
+python3 tools/pkg/test_hello_ring3.py <镜像>   # /tmp/pkg_hello.img 等，见文件头
+
 # （P3/P4 接入）把包目录打成已签名的 .nexbundle
 python3 tools/image/nexbundle.py pack --src packages/apps/hello --out build/hello.nexbundle
 ```
+
+## ring-3 载荷（P1 已交付）
+
+`packages/apps/hello/ring3/hello.S` 是包体系第一个真正跑在 **ring 3** 的载荷：
+
+- 走**现有** `probe64` / `int 0x80` 门 / `user64_exec`（Stage 22 资产，零新增内核代码）；
+- 系统调用号复用 Stage 22 核心（`WRITE=4`、`GETPID=20`、`EXIT=1`），见
+  `include/nexos/abi_v1.h`——核心编号以 `.attic64/user64.cpp` 为准，包扩展从 `0x0100` 起
+  （M-017 约定），`process_spawn` 返回 space 句柄、不暴露 CR3（M-018）。
+- COM1 标记 `PKG_RING3_HELLO nexos.app.hello` / `PKG_RING3_ABI_V1` /
+  `PKG_RING3_PID_OK`，干净退出码 66（`rc=0x42`）；
+- 由 `tools/pkg/test_hello_ring3.py` 断言（独立端口 4456、独立日志
+  `/tmp/pkg_hello_ser.log`、一次性镜像副本，不与 badptr64 会话抢槽位）。
 
 ## 与旧代码的关系
 

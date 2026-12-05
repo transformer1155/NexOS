@@ -115,10 +115,11 @@
 ```c
 #define NEX_ABI_VERSION 1
 
-// 进程
-i64 sys_process_spawn(const char* bundle_id, uint32_t flags);   // -> pid
+// 进程（D-07：每包一个 ring-3 进程；编号段 0x0100 起，M-017 约定）
+// spawn 返回 space 句柄（内核 space 表索引），CR3 永不跨 ABI（M-018）。
+i64 sys_process_spawn(const char* bundle_id, uint32_t flags);   // -> space handle
 i64 sys_process_exit(int code) __attribute__((noreturn));
-i64 sys_process_id(void);
+i64 sys_process_id(void);                                       // -> own space handle
 
 // 内存：与内核/其它进程共享的缓冲区（表面、IPC 大块）
 i64 sys_shm_alloc(uint32_t size, uint32_t flags);               // -> handle
@@ -145,7 +146,7 @@ i64  sys_pkg_launch(const char* bundle_id);
 i64  sys_pkg_events(PkgEvent* out, int max);
 ```
 
-- 通道：复用现有 `int 0x80` → `sys64_entry` 门（Stage 22），参数用寄存器 + 用户态结构体指针，**编号表在 `include/nexos/abi_v1.h` 单点维护**；
+- 通道：复用现有 `int 0x80` → `sys64_entry` 门（Stage 22），参数用寄存器 + 用户态结构体指针，**编号表在 `include/nexos/abi_v1.h` 单点维护**（核心号以 `user64.cpp` 为权威，包段 0x0100 起为 PROPOSAL，由 Stage 22 落地后转 ADOPTED）；
 - 托管侧：`NexOS.Forms`/`Gfx` 作为 **UI ABI v1**，底座是上面这套 syscall；旧 `osapi` 的 35 个 icall 收敛进来；
 - 两个 ring-3 进程之间不共享内存，除非双方都有 `IPC_SHM` 能力且经内核授权配对。
 

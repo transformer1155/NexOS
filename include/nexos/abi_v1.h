@@ -1,27 +1,32 @@
 // =====================================================================
-//  include/nexos/abi_v1.h -- NexOS package ABI v1 (DRAFT, awaiting review)
+//  include/nexos/abi_v1.h -- NexOS package ABI v1 (aligned with Stage 22)
 // ---------------------------------------------------------------------
 //  Single point of truth for the ring-3 syscall surface that packages
 //  use.  See docs/PACKAGE_REFACTOR_PLAN.md sections 2.5 / 8.
 //
-//  STATUS (2026-12-05): PROPOSAL.  Per M-014, NEITHER side may hardcode
-//  these numbers until the Stage 22 ring3 owner (orchestrator) has
-//  reviewed them: the kernel already has a sys64_dispatch table with
-//  its own numbering (see .attic64/user64.cpp), and this file must be
-//  reconciled with it, not silently diverge.
+//  RELATION TO THE EXISTING GATE (Stage 22, .attic64/user64.cpp):
+//    The int 0x80 gate, Sys64Regs layout and the CORE syscall numbers
+//    below are OWNED BY STAGE 22 (sys64_dispatch).  This file does not
+//    renumber them - it documents them and allocates the PACKAGE
+//    extension range ABOVE everything the kernel dispatcher uses today,
+//    so the two sides can never collide.  Any change to the core numbers
+//    happens in user64.cpp first, then here.
 //
-//  Conventions proposed (to be confirmed):
-//    * Gate:        int 0x80 -> sys64_entry (existing Stage 22 gate).
-//    * Registers:   rax = syscall number
-//                   rdi, rsi, rdx, r10, r8, r9 = args 0..5
-//                   (SysV order; r10 instead of rcx because the gate
-//                   itself needs rcx for the return address)
-//    * Return:      rax >= 0 success, rax < 0 -NEX_E* error code.
-//    * Pointers:    user pointers are validated page-by-page by the
-//                   kernel (user_range_mapped: present + PG_USER).
-//    * Structs:     fixed layout, little-endian x86-64, no pointers
-//                   INSIDE structs (buffers travel by (ptr, len) pair
-//                   in registers, never embedded).
+//  Conventions (as implemented by sys64_entry/sys64_dispatch today):
+//    * Gate:      int 0x80 -> sys64_entry (entry64.asm), DPL3 gate.
+//    * Registers: rax = syscall number
+//                 rdi, rsi, rdx = args 0..2   (the only ones the
+//                 dispatcher reads today; r10/r8/r9 are already pushed
+//                 into Sys64Regs and are RESERVED for 6-arg growth)
+//    * Return:    rax >= 0 success, rax < 0 -errno (e.g. -EFAULT = -14).
+//    * Pointers:  must point into the 2 MiB user window
+//                 0x8000000000..0x8000200000 AND be backed by a
+//                 present+PG_USER page (user_range_mapped walks the
+//                 user PML4 subtree).  A range check alone is NOT
+//                 enough - see badptr64_unmapped.
+//    * Structs:   fixed layout, little-endian x86-64, no pointers
+//                 INSIDE structs (buffers travel as (ptr, len) pairs
+//                 in registers, never embedded).
 // =====================================================================
 #ifndef NEXOS_ABI_V1_H
 #define NEXOS_ABI_V1_H
@@ -35,8 +40,71 @@ extern "C" {
 #define NEX_ABI_VERSION 1
 
 /* ---------------------------------------------------------------------
- *  Error codes (negative on rax).  Values must not collide with the
- *  kernel's existing errno space; to be confirmed in the ABI review.
+ *  Core syscalls -- CANONICAL NUMBERS LIVE IN .attic64/user64.cpp.
+ *  Repeated here for user-side headers only; treat user64.cpp as the
+ *  source of truth and keep this block in sync during review.
+ * ------------------------------------------------------------------- */
+#define NEX_SYS_EXIT    1    /* a0 = code (payload probe64 uses 7)      */
+#define NEX_SYS_WRITE   4    /* a0 = fd (1|2), a1 = buf, a2 = len<=4096 */
+#define NEX_SYS_GETPID  20   /* -> pid (marker 4242 in the current impl)*/
+
+/* 0x21..0x00FF is RESERVED for Stage 22 core growth (read/time/kill/
+ * exec-style calls).  Packages must not use it. */
+
+/* ---------------------------------------------------------------------
+ *  Package extension range -- base 0x0100, agreed in channel M-017
+ *  ("0x0100 起的段留给包体系").  STILL MARKED PROPOSAL: the numbers
+ *  below land in sys64_dispatch by the Stage 22 owner, who then flips
+ *  this block to ADOPTED.  Neither side may hardcode before that.
+ *
+ *  Semantics note (M-018): NEX_SYS_PROCESS_SPAWN returns a SPACE
+ *  HANDLE (index into the kernel's space table), never a CR3 - the
+ *  CR3 is a kernel implementation detail and must not cross the ABI.
+ * ------------------------------------------------------------------- */
+#define NEX_SYS_PROCESS_SPAWN   0x0100  /* a0=bundle_id, a1=flags -> space handle */
+#define NEX_SYS_PROCESS_EXIT    0x0101  /* a0=code; unwinds like SYS_EXIT, caller destroys the space */
+#define NEX_SYS_PROCESS_ID      0x0102  /* -> space handle of self                */
+
+#define NEX_SYS_SHM_ALLOC       0x0110  /* a0=size, a1=flags -> handle  */
+#define NEX_SYS_SHM_MAP         0x0111  /* a0=handle, a1=vaddr, a2=flags*/
+#define NEX_SYS_SHM_FREE        0x0112  /* a0=handle                    */
+
+#define NEX_SYS_WIN_CREATE      0x0120  /* a0=flags,a1=title,a2=w,a3=h  */
+#define NEX_SYS_WIN_DESTROY     0x0121  /* a0=win                       */
+#define NEX_SYS_WIN_SET_TITLE   0x0122  /* a0=win, a1=title             */
+#define NEX_SYS_SURFACE_ATTACH  0x0123  /* a0=win,a1=shm,a2=stride,a3=fmt */
+#define NEX_SYS_SURFACE_COMMIT  0x0124  /* a0=win,a1=rects,a2=n         */
+
+#define NEX_SYS_EV_POLL         0x0130  /* a0=ev,a1=max,a2=timeout_ms   */
+
+#define NEX_SYS_FS_OPEN         0x0140  /* a0=path, a1=flags            */
+#define NEX_SYS_FS_READ         0x0141  /* a0=fd, a1=buf, a2=len        */
+#define NEX_SYS_FS_WRITE        0x0142  /* a0=fd, a1=buf, a2=len        */
+#define NEX_SYS_FS_CLOSE        0x0143  /* a0=fd                        */
+#define NEX_SYS_FS_STAT         0x0144  /* a0=path, a1=stat_out         */
+#define NEX_SYS_FS_LIST         0x0145  /* a0=path, a1=buf, a2=len      */
+#define NEX_SYS_FS_MKDIR        0x0146  /* a0=path                      */
+#define NEX_SYS_FS_REMOVE       0x0147  /* a0=path                      */
+
+#define NEX_SYS_NET_SOCKET      0x0150  /* a0=domain, a1=type           */
+#define NEX_SYS_NET_CONNECT     0x0151  /* a0=fd, a1=addr, a2=len       */
+#define NEX_SYS_NET_SEND        0x0152  /* a0=fd, a1=buf, a2=len        */
+#define NEX_SYS_NET_RECV        0x0153  /* a0=fd, a1=buf, a2=len        */
+#define NEX_SYS_NET_CLOSE       0x0154  /* a0=fd                        */
+
+#define NEX_SYS_AUDIO_PLAY      0x0160  /* a0=buf, a1=frames, a2=fmt    */
+
+#define NEX_SYS_PKG_LIST        0x0170  /* a0=out, a1=max -> count      */
+#define NEX_SYS_PKG_LAUNCH      0x0171  /* a0=bundle_id -> space handle */
+#define NEX_SYS_PKG_INSTALL     0x0172  /* a0=path, a1=fs_type          */
+#define NEX_SYS_PKG_REMOVE      0x0173  /* a0=bundle_id                 */
+#define NEX_SYS_PKG_EVENTS      0x0174  /* a0=out, a1=max -> count      */
+
+/* 0x0180..0x0FFF reserved for future package ABI growth. */
+
+/* ---------------------------------------------------------------------
+ *  Error codes (negative on rax).  Values follow the kernel's current
+ *  errno space; EFAULT=14 is already exercised by badptr64_unmapped.
  * ------------------------------------------------------------------- */
 #define NEX_EPERM       1    /* capability missing                    */
 #define NEX_ENOENT      2    /* object / path does not exist          */
@@ -47,8 +115,8 @@ extern "C" {
 #define NEX_EFAULT      14   /* bad user pointer (unmapped window)    */
 #define NEX_EEXIST      17   /* already installed / registered        */
 #define NEX_EINVAL      22   /* bad argument                          */
-#define NEX_ENOSYS      38   /* syscall not implemented in this build */
 #define NEX_ERANGE      34   /* value out of range for this ABI       */
+#define NEX_ENOSYS      38   /* syscall not implemented in this build */
 #define NEX_ESTALE      116  /* handle from a previous generation     */
 
 /* ---------------------------------------------------------------------
@@ -72,61 +140,6 @@ extern "C" {
 #define NEX_CAP_PKG_INSTALL  0x00002000u
 #define NEX_CAP_PKG_REMOVE   0x00004000u
 #define NEX_CAP_EV_INPUT     0x00008000u  /* keyboard / pointer events   */
-
-/* ---------------------------------------------------------------------
- *  Syscall number allocation.  PROPOSED ranges; the kernel's existing
- *  sys64_dispatch numbers must be migrated INTO this layout during the
- *  ABI review, not merged around it.
- *
- *    0x0000-0x00FF  process + shared memory
- *    0x0100-0x01FF  window / surface / events
- *    0x0200-0x02FF  file system (capability gated)
- *    0x0300-0x03FF  network (capability gated)
- *    0x0400-0x04FF  audio
- *    0x0500-0x05FF  package manager
- * ------------------------------------------------------------------- */
-/* -- process + memory ------------------------------------------------ */
-#define NEX_SYS_PROCESS_SPAWN   0x0000  /* a0=bundle_id, a1=flags -> pid  */
-#define NEX_SYS_PROCESS_EXIT    0x0001  /* a0=code, noreturn              */
-#define NEX_SYS_PROCESS_ID      0x0002  /* -> pid                         */
-#define NEX_SYS_SHM_ALLOC       0x0010  /* a0=size, a1=flags -> handle    */
-#define NEX_SYS_SHM_MAP         0x0011  /* a0=handle, a1=vaddr, a2=flags  */
-#define NEX_SYS_SHM_FREE        0x0012  /* a0=handle                      */
-
-/* -- window / surface / events --------------------------------------- */
-#define NEX_SYS_WIN_CREATE      0x0100  /* a0=flags,a1=title,a2=w,a3=h    */
-#define NEX_SYS_WIN_DESTROY     0x0101  /* a0=win                         */
-#define NEX_SYS_WIN_SET_TITLE   0x0102  /* a0=win, a1=title               */
-#define NEX_SYS_SURFACE_ATTACH  0x0110  /* a0=win,a1=shm,a2=stride,a3=fmt */
-#define NEX_SYS_SURFACE_COMMIT  0x0111  /* a0=win,a1=rects,a2=n           */
-#define NEX_SYS_EV_POLL         0x0120  /* a0=ev,a1=max,a2=timeout_ms     */
-
-/* -- file system ------------------------------------------------------ */
-#define NEX_SYS_FS_OPEN         0x0200  /* a0=path, a1=flags              */
-#define NEX_SYS_FS_READ         0x0201  /* a0=fd, a1=buf, a2=len          */
-#define NEX_SYS_FS_WRITE        0x0202  /* a0=fd, a1=buf, a2=len          */
-#define NEX_SYS_FS_CLOSE        0x0203  /* a0=fd                          */
-#define NEX_SYS_FS_STAT         0x0204  /* a0=path, a1=stat_out           */
-#define NEX_SYS_FS_LIST         0x0205  /* a0=path, a1=buf, a2=len        */
-#define NEX_SYS_FS_MKDIR        0x0206  /* a0=path                        */
-#define NEX_SYS_FS_REMOVE       0x0207  /* a0=path                        */
-
-/* -- network ----------------------------------------------------------- */
-#define NEX_SYS_NET_SOCKET      0x0300  /* a0=domain, a1=type             */
-#define NEX_SYS_NET_CONNECT     0x0301  /* a0=fd, a1=addr, a2=len         */
-#define NEX_SYS_NET_SEND        0x0302  /* a0=fd, a1=buf, a2=len          */
-#define NEX_SYS_NET_RECV        0x0303  /* a0=fd, a1=buf, a2=len          */
-#define NEX_SYS_NET_CLOSE       0x0304  /* a0=fd                          */
-
-/* -- audio -------------------------------------------------------------- */
-#define NEX_SYS_AUDIO_PLAY      0x0400  /* a0=buf, a1=frames, a2=fmt      */
-
-/* -- package manager ----------------------------------------------------- */
-#define NEX_SYS_PKG_LIST        0x0500  /* a0=out, a1=max -> count        */
-#define NEX_SYS_PKG_LAUNCH      0x0501  /* a0=bundle_id -> pid            */
-#define NEX_SYS_PKG_INSTALL     0x0502  /* a0=path, a1=fs_type            */
-#define NEX_SYS_PKG_REMOVE      0x0503  /* a0=bundle_id                   */
-#define NEX_SYS_PKG_EVENTS      0x0504  /* a0=out, a1=max -> count        */
 
 /* ---------------------------------------------------------------------
  *  Fixed-layout structs.  Sizes are part of the ABI; do not reorder.
@@ -183,9 +196,10 @@ typedef struct NexPkgInfo {
 
 /* ---------------------------------------------------------------------
  *  User-side stubs.  Only compiled when a ring-3 payload defines
- *  NEX_ABI_USER; the kernel must NEVER include these (it owns the gate).
- *  Inline asm is gcc/clang syntax, x86-64 only, and intentionally uses
- *  r10 as arg3 (see convention block at the top).
+ *  NEX_ABI_USER; the kernel must NEVER include this header (it owns
+ *  the gate).  Inline asm is gcc/clang syntax, x86-64 only.
+ *  NOTE: args 3..5 travel in r10/r8/r9 today but the dispatcher ignores
+ *  them; they exist so 6-arg growth does not break the call sites.
  * ------------------------------------------------------------------- */
 #if defined(NEX_ABI_USER) && defined(__x86_64__)
 static inline int64_t nex_syscall6(int64_t n, int64_t a0, int64_t a1,
@@ -203,7 +217,6 @@ static inline int64_t nex_syscall6(int64_t n, int64_t a0, int64_t a1,
 #define nex_syscall1(n,a)                     nex_syscall6((n),(int64_t)(a),0,0,0,0,0)
 #define nex_syscall2(n,a,b)                   nex_syscall6((n),(int64_t)(a),(int64_t)(b),0,0,0,0)
 #define nex_syscall3(n,a,b,c)                 nex_syscall6((n),(int64_t)(a),(int64_t)(b),(int64_t)(c),0,0,0)
-#define nex_syscall4(n,a,b,c,d)               nex_syscall6((n),(int64_t)(a),(int64_t)(b),(int64_t)(c),(int64_t)(d),0,0)
 #endif /* NEX_ABI_USER */
 
 #ifdef __cplusplus
