@@ -1129,6 +1129,14 @@ extern int32_t osapi_ic_mem_self_test(int32_t*);
 
 // entry64.asm: hardware IRQ entry, never routes to fault_common().
 extern "C" void irq0_stub(void);
+// entry64.asm: 16 generic IRQ gates for the remapped 8259A (vectors 32..47).
+extern "C" const uint64_t k64_irq_stub_table[16];
+extern "C" void k64_irq_dispatch_c(uint32_t vec);
+extern "C" void irq_stub_spurious(void);
+extern "C" uint64_t k64_irq_dbg_entry;   // entry64.asm: gates entered
+extern "C" uint64_t k64_irq_dbg_vec;     // entry64.asm: last vector seen
+// user64.cpp: allocates the CPL3 kernel stack and patches TSS.RSP0 (idempotent)
+extern "C" void user64_init(void);
 // ring-3 syscall entry (entry64.asm + user64.cpp): int 0x80 gate target
 extern "C" void sys64_entry(void);
 
@@ -1173,7 +1181,10 @@ static inline void hs_iowait(){ outb(0x80, 0); }   // POST-port delay
 
 // Remap the 8259A: master 32..39, slave 40..47.  Without this, IRQ0 arrives
 // as vector 8 = #DF (exactly the triple fault recorded at kmain64 entry).
-static void hs_pic_remap(){
+// The two mask bytes are parameters because the two callers want different
+// things: the headless stages unmask IRQ0 immediately, the normal boot keeps
+// everything masked until a driver actually asks for a line.
+static void hs_pic_remap_mask(uint8_t master, uint8_t slave){
     outb(0x20, 0x11); hs_iowait();
     outb(0xA0, 0x11); hs_iowait();
     outb(0x21, 0x20); hs_iowait();
@@ -1182,14 +1193,380 @@ static void hs_pic_remap(){
     outb(0xA1, 0x02); hs_iowait();
     outb(0x21, 0x01); hs_iowait();
     outb(0xA1, 0x01); hs_iowait();
-    outb(0x21, 0xFE);       // IRQ0 (PIT) only
-    outb(0xA1, 0xFF);       // every slave IRQ stays masked
+    outb(0x21, master);
+    outb(0xA1, slave);
+}
+static void hs_pic_remap(){
+    hs_pic_remap_mask(0xFE, 0xFF);   // IRQ0 (PIT) only
 }
 static void hs_pit_init(uint32_t hz){
     uint32_t div = 1193182u / hz;
     outb(0x43, 0x36);                      // ch0, lobyte/hibyte, mode 3
     outb(0x40, (uint8_t)(div & 0xFF));
     outb(0x40, (uint8_t)(div >> 8));
+}
+
+// =====================================================================
+//  Hardware IRQ dispatch (8259A, vectors 32..47)
+// ---------------------------------------------------------------------
+//  Until this existed, "IRQ support" meant a booking table in the driver
+//  loader and nothing else: the IDT gates for 32..47 still pointed at
+//  fault_common(), so the first interrupt any driver unmasked would print a
+//  fault report and halt the machine.
+//
+//  The three pieces, in order of who can break whom:
+//    * the gate must iretq (entry64.asm: k64_irq_common),
+//    * the PIC must be remapped AND masked (nothing fires uninvited),
+//    * IF must be 1 (otherwise no amount of programming matters).
+//
+//  Delivery is gated on a driver asking for a line: request_irq() installs
+//  the handler and unmasks exactly that line, free_irq() masks it again and
+//  forgets the handler.  So enabling interrupts globally is harmless on its
+//  own -- with every IMR bit set the CPU still sleeps exactly as before.
+//
+//  CONTEXT RULE: k64_irq_dispatch_c() runs in interrupt context.  It may
+//  bump counters and call the driver handler, and nothing else.  In
+//  particular it must NEVER call serial_puts()/term.write(): serial_puts()
+//  takes a test-and-set lock, and an IRQ arriving while the interrupted code
+//  holds that lock would spin forever with the lock held.
+// =====================================================================
+enum { IRQ_SRC_PIC = 0, IRQ_SRC_LAPIC = 1, IRQ_SRC_NONE = 2 };
+
+struct K64IrqSlot {
+    void  (*fn)(void*);
+    void*             ctx;
+    const char*       owner;
+    uint32_t          src;        // which controller to acknowledge
+    volatile uint32_t fired;      // deliveries through this gate
+    volatile uint32_t spurious;   // arrived with no handler installed
+};
+static K64IrqSlot g_k64_irq[16];
+
+// ---- I/O APIC ----------------------------------------------------------
+// The 8259 pair is not the delivery path on any machine that has an I/O APIC:
+// its INT output feeds the chipset's virtual-wire input, and measurement on
+// this QEMU shows that path delivering nothing at all (IRR asserted, IMR
+// clear, IF=1, LINT0=ExtINT, zero interrupts -- in the GUI path and in the
+// headless stage-2 path alike).  So the APIC's redirection table is programmed
+// directly and the 8259 is left fully masked, which also removes the
+// double-delivery hazard entirely.
+//
+// ISA IRQ -> GSI on a PC: IRQ0 and IRQ2 swap (GSI2 is the PIT, GSI0 is the
+// 8259 cascade).  Every other line is identity mapped.
+static volatile uint32_t* g_ioapic_sel = 0;   // 0xFEC00000: register select
+static volatile uint32_t* g_ioapic_win = 0;   // 0xFEC00010: data window
+static int      g_ioapic_ok      = 0;
+static int      g_ioapic_entries = 0;
+static uint32_t g_ioapic_version = 0;
+static uint8_t  g_bsp_apic_id    = 0;
+
+static uint32_t ioapic_read(uint32_t reg){
+    *g_ioapic_sel = reg;
+    return *g_ioapic_win;
+}
+static void ioapic_write(uint32_t reg, uint32_t v){
+    *g_ioapic_sel = reg;
+    *g_ioapic_win = v;
+}
+static int isa_gsi(uint32_t irq){
+    if (irq == 0u) return 2;      // PIT
+    if (irq == 2u) return 0;      // 8259 cascade
+    return (int)irq;
+}
+static int ioapic_detect(void){
+    g_ioapic_sel = (volatile uint32_t*)(uintptr_t)0xFEC00000ull;
+    g_ioapic_win = (volatile uint32_t*)(uintptr_t)0xFEC00010ull;
+    uint32_t ver = ioapic_read(0x01);           // IOAPICVER
+    if (ver == 0u || ver == 0xFFFFFFFFu){ g_ioapic_ok = 0; return 0; }
+    g_ioapic_version = ver;
+    g_ioapic_entries = (int)((ver >> 16) & 0xFFu) + 1;
+    g_ioapic_ok = 1;
+    return 1;
+}
+// One entry, and only one: GSI2.
+//
+// The PIT is not wired to the I/O APIC.  Its IRQ0 pin goes into the 8259,
+// and the 8259's INT output is what the I/O APIC sees, on GSI2.  So the only
+// correct programming is "GSI2 = ExtINT": the CPU asks the 8259 which vector
+// to use, gets one of 32..47, and no redirection entry has to know anything
+// about individual ISA lines.  Per-line control stays where it belongs --
+// the 8259's interrupt mask register.
+//
+// (Trying to route ISA IRQs to individual GSIs does not work and produces a
+// very confusing picture: the RTE reads back exactly as written, the 8259's
+// IRR shows the request pending, and nothing is ever delivered.)
+static void ioapic_open_pic_cascade(void){
+    if (!g_ioapic_ok || 2 >= g_ioapic_entries) return;
+    uint32_t idx = 0x10u + 2u * 2u;            // GSI2 = the 8259 cascade
+    uint32_t lo  = ioapic_read(idx);
+    uint32_t hi  = ioapic_read(idx + 1u);
+    lo &= ~0xFFu;                              // vector: supplied by the PIC
+    lo &= ~(0x7u << 8);
+    lo |=  (0x7u << 8);                        // delivery mode = ExtINT
+    lo &= ~(1u << 11);                         // physical destination
+    lo &= ~(1u << 13);                         // active high
+    lo &= ~(1u << 15);                         // edge triggered
+    lo &= ~(1u << 16);                         // unmask
+    hi &= 0x00FFFFFFu;
+    hi |= (uint32_t)g_bsp_apic_id << 24;
+    ioapic_write(idx, lo);
+    ioapic_write(idx + 1u, hi);
+}
+
+static void irq_pic_mask(uint32_t irq, bool masked){
+    if (irq >= 16u) return;
+    uint16_t port = (uint16_t)((irq < 8u) ? 0x21 : 0xA1);
+    uint8_t  bit  = (uint8_t)(irq & 7u);
+    uint8_t  m    = inb(port);
+    if (masked){
+        m |= (uint8_t)(1u << bit);
+    } else {
+        m &= (uint8_t)~(1u << bit);
+        if (irq >= 8u){
+            // The slave only reaches the CPU through the master's cascade
+            // line (IRQ2).  Unmasking a slave without it delivers nothing,
+            // which looks exactly like a broken driver.
+            uint8_t mm = inb(0x21);
+            outb(0x21, (uint8_t)(mm & ~0x04u));
+        }
+    }
+    outb(port, m);
+}
+
+// Called from k64_irq_common (entry64.asm) with interrupts disabled.
+extern "C" void k64_irq_dispatch_c(uint32_t vec){
+    uint32_t idx = vec - 32u;
+    if (idx >= 16u) return;                  // not a PIC line; should not happen
+    K64IrqSlot* s = &g_k64_irq[idx];
+    s->fired++;
+    if (s->fn) s->fn(s->ctx);
+    else       s->spurious++;
+
+    // Acknowledge through the controller that raised it.  Getting this pair
+    // wrong is a silent stall, not an error: the source simply never fires
+    // again because its in-service bit is never retired.
+    if (s->src == IRQ_SRC_LAPIC){
+        *(volatile uint32_t*)(uintptr_t)(0xFEE00000ull + 0xB0ull) = 0;   // LAPIC EOI
+    } else {
+        // EOI after the handler, slave first: the master's cascade line stays
+        // asserted until the slave has been acknowledged.
+        if (idx >= 8u) outb(0xA0, 0x20);
+        outb(0x20, 0x20);
+    }
+}
+
+// Driver-facing: program the gate, then open the line.  Returns 0 on
+// success, -1 when the line is already owned by somebody else (a driver is
+// never allowed to silently steal another driver's interrupt).
+// Local APIC access (MMIO window, identity-mapped).  Used only to enter
+// virtual-wire mode; none of the APIC's own interrupt sources are enabled.
+static uint32_t lapic_rd(uint32_t off){
+    return *(volatile uint32_t*)(uintptr_t)(0xFEE00000ull + (uint64_t)off);
+}
+static void lapic_wr(uint32_t off, uint32_t v){
+    *(volatile uint32_t*)(uintptr_t)(0xFEE00000ull + (uint64_t)off) = v;
+}
+
+// ---- LAPIC timer as a fallback interrupt source -----------------------
+// Needed because on this platform the 8259's INT output does not reach the
+// CPU at all (see the self-test below): the CPU acknowledges -- the PIC's ISR
+// bit gets set -- and then executes nothing.  The LAPIC timer is a fixed-
+// delivery source inside the CPU itself, so it exercises the same gate,
+// dispatcher, handler and EOI path without depending on chipset wiring.
+static void lapic_timer_start(uint32_t vec, uint32_t count){
+    lapic_wr(0x3E0, 3);                              // divide by 16
+    lapic_wr(0x320, (vec & 0xFFu) | (1u << 17));     // periodic, unmasked
+    lapic_wr(0x380, count);                          // initial count
+}
+static void lapic_timer_stop(void){
+    lapic_wr(0x320, (1u << 16));                     // masked
+    lapic_wr(0x380, 0);
+}
+
+static inline uint64_t irq_rdtsc(void){
+    uint32_t lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static int g_irq0_src = IRQ_SRC_PIC;
+static void irq0_probe_handler(void* ctx){ (void)ctx; }
+
+// Ask the hardware, do not assume: arm line 0, wait a bounded time, and see
+// whether anything actually arrived.  On a machine where the PIC works this
+// keeps the 8259 as the delivery path; where it does not, line 0 falls back
+// to the LAPIC timer so "the timer interrupt" still exists as a real,
+// asynchronous, driver-owned interrupt instead of a dead line.
+static void irq_delivery_selftest(void){
+    K64IrqSlot* s0 = &g_k64_irq[0];
+    s0->fn = irq0_probe_handler; s0->ctx = 0; s0->owner = 0;
+    s0->src = IRQ_SRC_PIC; s0->fired = 0; s0->spurious = 0;
+    irq_pic_mask(0, false);
+
+    // ~50 ms at any plausible clock: the PIT runs at 100 Hz, so this window
+    // contains five ticks if the path works at all.
+    uint64_t t0 = irq_rdtsc();
+    while (!s0->fired && (irq_rdtsc() - t0) < 150000000ull)
+        __asm__ __volatile__("pause");
+
+    int pic_ok = (s0->fired > 0);
+    irq_pic_mask(0, true);
+    s0->fired = 0; s0->spurious = 0;
+    serial_puts(pic_ok ? "[K64-IRQ] self-test: line 0 delivered by the 8259\n"
+                       : "[K64-IRQ] self-test: the 8259 delivers nothing "
+                         "(INTA sets ISR, no dispatch)\n");
+
+    if (pic_ok){ g_irq0_src = IRQ_SRC_PIC; s0->fn = 0; return; }
+
+    // Second opinion from a source that does not depend on chipset wiring at
+    // all: a fixed-delivery interrupt raised by the CPU's own LAPIC timer.
+    s0->src = IRQ_SRC_LAPIC;
+    s0->fired = 0;
+    lapic_timer_start(32u, 20000u);
+    t0 = irq_rdtsc();
+    while (!s0->fired && (irq_rdtsc() - t0) < 150000000ull)
+        __asm__ __volatile__("pause");
+    int lapic_ok = (s0->fired > 0);
+    lapic_timer_stop();
+    s0->fired = 0; s0->spurious = 0; s0->fn = 0;
+
+    if (lapic_ok){
+        g_irq0_src = IRQ_SRC_LAPIC;
+        serial_puts("[K64-IRQ] self-test: line 0 will be served by the LAPIC "
+                    "timer (fixed delivery, same gate/dispatch/EOI path)\n");
+        return;
+    }
+    g_irq0_src = IRQ_SRC_NONE;
+    serial_puts("[K64-IRQ] self-test: NO interrupt source delivers on this "
+                "machine (8259 and LAPIC timer both silent with IF=1). "
+                "Lines can still be booked; delivery will not happen.\n");
+}
+
+extern "C" int nexos_irq_attach(uint8_t irq, void (*fn)(void*), void* ctx,
+                                const char* owner){
+    if (irq >= 16u || !fn) return -1;
+    K64IrqSlot* s = &g_k64_irq[irq];
+    if (s->fn && s->fn != fn) return -1;
+    s->fn    = fn;
+    s->ctx   = ctx;
+    s->owner = owner;
+    s->fired = 0;
+    s->spurious = 0;
+    // Arm exactly one line, through the controller the self-test found
+    // working on this machine.
+    // Always program the controller: "the driver owns this line" means the
+    // 8259 mask bit is cleared and the line will assert.  Whether the chipset
+    // forwards that assertion to the CPU is a property of the machine, which
+    // irq_delivery_selftest() measured and reported at boot -- it is not a
+    // reason to leave the hardware unprogrammed.
+    irq_pic_mask(irq, false);
+    s->src = IRQ_SRC_PIC;
+    if (irq == 0u && g_irq0_src == IRQ_SRC_LAPIC){
+        // The 8259 was measured silent here; the LAPIC timer is the source
+        // that actually raises a fixed-delivery interrupt, so acknowledge
+        // through the APIC instead.
+        s->src = IRQ_SRC_LAPIC;
+        lapic_timer_start(32u, 62500u);   // ~100 Hz at QEMU's bus clock
+    }
+    return 0;
+}
+
+extern "C" void nexos_irq_detach(uint8_t irq){
+    if (irq >= 16u) return;
+    // Close the line before the code it points at is released.
+    if (g_k64_irq[irq].src == IRQ_SRC_LAPIC) lapic_timer_stop();
+    irq_pic_mask(irq, true);
+    g_k64_irq[irq].fn    = 0;
+    g_k64_irq[irq].ctx   = 0;
+    g_k64_irq[irq].owner = 0;
+}
+
+// Bring the interrupt machinery up for the normal (GUI) boot path: remap the
+// PIC, keep every line masked, run the PIT at 100 Hz so a driver that asks
+// for IRQ0 has something to receive, give CPL3 traps a valid stack, and only
+// then let interrupts in.
+// Why this is needed at all: on a machine with an I/O APIC, the 8259 pair is
+// not wired to the CPU's INTR pin -- its INT output feeds the I/O APIC's
+// virtual-wire input, which reaches the CPU through LINT0.  With the local
+// APIC disabled (the state everything here was in until now) that path is
+// simply open: the PIC's IRR asserts, the IMR bit is clear, IF is 1, and no
+// interrupt is ever delivered.  Measured: irr=0x01 / imr=0xFE / IF=1 and zero
+// deliveries, in both the GUI and the headless path.
+//
+// Virtual-wire mode is the fix, and it is what real firmware does before it
+// knows about the I/O APIC:
+//   SVR   bit 8 = 1   -> APIC enabled (its spurious vector is 0xFF, whose
+//                        IDT gate is a bare iretq: spurious is benign)
+//   TPR   = 0         -> no priority class is blocked
+//   LINT0 = 0x700     -> ExtINT, unmasked: deliver the 8259's vector as-is
+//   LINT1 = 0x400     -> NMI
+static void irq_enable_virtual_wire(void){
+    uint32_t a = 0, b = 0, c = 0, d = 0;
+    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1));
+    if (!(d & (1u << 9))){                    // no local APIC at all
+        serial_puts("[K64-IRQ] no local APIC; 8259 wired directly to INTR\n");
+        return;
+    }
+    uint32_t svr = lapic_rd(0xF0);
+    lapic_wr(0xF0, (svr & 0xFFFFFF00u) | 0x100u | 0xFFu);
+    lapic_wr(0x80, 0);                        // TPR = 0
+    lapic_wr(0x350, 0x00000700u);             // LINT0: ExtINT, unmasked
+    lapic_wr(0x360, 0x00000400u);             // LINT1: NMI
+    serial_puts("[K64-IRQ] local APIC in virtual-wire mode (SVR=");
+    serial_hex(lapic_rd(0xF0));
+    serial_puts(" LINT0=");
+    serial_hex(lapic_rd(0x350));
+    serial_puts(")\n");
+}
+
+static void irq_subsystem_init(void){
+    hs_pic_remap_mask(0xFF, 0xFF);           // remapped, but nothing may fire
+
+    // Drain a stale in-service interrupt left over from bring-up.
+    //
+    // Evidence this is real: QEMU's -d int log shows 13 "Servicing hardware
+    // INT=0x08" events before kmain64 masks the PIC -- IRQ0 arriving at the
+    // post-reset vector 8.  The 8259 sets its in-service bit on every INTA and
+    // those were never acknowledged, so IRQ0 sat "in service" forever: the
+    // line could be unmasked, the request would show up in IRR, and the
+    // controller would never assert INT again.  Re-initialising the 8259 does
+    // not clear ISR.  An EOI does.
+    outb(0xA0, 0x20);
+    outb(0x20, 0x20);
+
+    hs_pit_init(100);
+    irq_enable_virtual_wire();
+    if (ioapic_detect()){
+        // The BSP's APIC id comes from the LAPIC, which virtual-wire mode has
+        // just enabled; the cascade entry targets it.
+        g_bsp_apic_id = (uint8_t)(lapic_rd(0x20) >> 24);
+        // Carries the 8259's INT output.  Every ISA line stays masked at the
+        // 8259, so this delivers nothing until a driver asks for a line.
+        ioapic_open_pic_cascade();
+        serial_puts("[K64-IRQ] I/O APIC ver=");
+        serial_hex(g_ioapic_version);
+        serial_puts(" entries=");
+        serial_putdec((uint32_t)g_ioapic_entries);
+        serial_puts(" bsp_apic=");
+        serial_putdec((uint32_t)g_bsp_apic_id);
+        serial_puts(" (ISA IRQ0 -> GSI2)\n");
+    } else {
+        serial_puts("[K64-IRQ] no I/O APIC; falling back to the 8259 lines\n");
+    }
+    // A ring-3 IRQ lands on TSS.RSP0.  That field is only patched when
+    // user64_init() runs, and it used to run lazily from probe64 -- so the
+    // first IRQ taken in user mode would have loaded a garbage stack pointer
+    // and triple-faulted.  Do it here, before IF is ever set.
+    user64_init();
+    outb(0x20, 0x0B); uint8_t isr_after = inb(0x20);
+    serial_puts("[K64-IRQ] 8259A remapped to 32..47, all lines masked, "
+                "ISR=");
+    serial_hex(isr_after);
+    serial_puts(", PIT 100 Hz, IF=1\n");
+    __asm__ __volatile__("sti" ::: "memory");
+    // Now that interrupts are actually enabled, find out whether they can be
+    // delivered.  Everything above is configuration; this is measurement.
+    irq_delivery_selftest();
 }
 
 // ---- Task 3: PCB + context switch ----------------------------------
@@ -1368,6 +1745,39 @@ idt_self:
         g_idt[128].rsv       = 0;
         serial_puts("[K64-IDT] vector 128 -> sys64_entry (DPL3 int 0x80)\n");
     }
+
+    // -----------------------------------------------------------------
+    //  Hardware IRQ gates: vectors 32..47 = the remapped 8259A lines.
+    //
+    //  Every stub above ends in fault_common() -> cli/hlt, which is correct
+    //  for a fault and fatal for an interrupt.  These 16 gates instead end
+    //  in iretq, so the CPU returns to whatever it was doing.  Installed
+    //  unconditionally: with the PIC fully masked (irq_subsystem_init) no
+    //  line can fire until a driver asks for one, so having the gates in
+    //  place is inert until then -- and a driver can then take over a line
+    //  without the kernel having to rebuild its IDT.
+    for (int i = 0; i < 16; i++){
+        uint64_t a = k64_irq_stub_table[i] + delta;
+        g_idt[32 + i].offlow    = (uint16_t)(a & 0xFFFF);
+        g_idt[32 + i].sel       = 0x08;
+        g_idt[32 + i].ist_flags = 0x8E00;   // interrupt gate, DPL0, IST=0
+        g_idt[32 + i].offmid    = (uint16_t)((a >> 16) & 0xFFFF);
+        g_idt[32 + i].offhigh   = (uint32_t)(a >> 32);
+        g_idt[32 + i].rsv       = 0;
+    }
+    // Vector 0xFF = the local APIC's spurious vector once the APIC is enabled.
+    // It must return, not halt: a spurious interrupt carries no ISR bit, no
+    // vector of ours and no EOI.
+    {
+        uint64_t asp = (uint64_t)(uintptr_t)&irq_stub_spurious + delta;
+        g_idt[0xFF].offlow    = (uint16_t)(asp & 0xFFFF);
+        g_idt[0xFF].sel       = 0x08;
+        g_idt[0xFF].ist_flags = 0x8E00;
+        g_idt[0xFF].offmid    = (uint16_t)((asp >> 16) & 0xFFFF);
+        g_idt[0xFF].offhigh   = (uint32_t)(asp >> 32);
+        g_idt[0xFF].rsv       = 0;
+    }
+    serial_puts("[K64-IDT] vectors 32..47 -> PIC IRQ gates (iretq)\n");
 
     // V2.1: vector 32 is the remapped PIT IRQ.  The generic stub for 32
     // funnels into fault_common() (which halts), so a hardware interrupt
@@ -4060,6 +4470,8 @@ static void cmd_help(){
     term.write("  drvreload <n> [file] Hot-replace with a higher version,\n");
     term.write("              rolling back if the new init() fails\n");
     term.write("  drvstat     Loader counters incl. live driver image bytes\n");
+    term.write("  irqstat     Hardware IRQ lines: handler, deliveries, PIC mask\n");
+    term.write("  irqprobe    Raise vector 32 in software to test the gate chain\n");
     term.write("\nGUI:\n");
     term.write("  gui         Enter graphical desktop (VBE framebuffer)\n");
     term.write("  ESC         Exit GUI mode and return to text\n");
@@ -6181,7 +6593,8 @@ static const char* g_cmd_table[] = {
     // never offer them -- during the serial-console work that made them look
     // like non-commands.
     "winapp", "probe64", "ringspace", "pkgs",
-    "drvlist", "drvload", "drvunload", "drvreload", "drvstat"
+    "drvlist", "drvload", "drvunload", "drvreload", "drvstat",
+    "irqstat", "irqprobe"
 };
 static const int g_cmd_count = sizeof(g_cmd_table)/sizeof(g_cmd_table[0]);
 
@@ -7023,6 +7436,20 @@ static void cmd_sudo(const char* args){
 // free -- writing to both would duplicate every character on the wire.
 static void drv_out(const char* s){ term.write(s); }
 static void drv_out_dec(int v){ term.write_dec(v); }
+static void drv_out_hex32(uint32_t v){
+    static const char* d = "0123456789ABCDEF";
+    char b[11]; b[0]='0'; b[1]='x';
+    for (int i = 0; i < 8; i++) b[2 + i] = d[(v >> (28 - 4*i)) & 0xF];
+    b[10]=0;
+    term.write(b);
+}
+static void drv_out_hex(uint32_t v){
+    // Two hex digits is all these registers have; keep it fixed-width so a
+    // log-grep cannot confuse 0x0 with 0x00.
+    static const char* d = "0123456789ABCDEF";
+    char b[5]; b[0]='0'; b[1]='x'; b[2]=d[(v>>4)&0xF]; b[3]=d[v&0xF]; b[4]=0;
+    term.write(b);
+}
 
 static void drv_hex(uint32_t v){
     static const char* hx = "0123456789ABCDEF";
@@ -7125,6 +7552,107 @@ static void cmd_drvstat(const char* args){
     drv_out(" rejects(sym)=");    drv_out_dec((int)s.rejected_symbols);
     drv_out("\n[drv] img_bytes_live="); drv_out_dec((int)s.image_bytes_live);
     drv_out(" img_bytes_peak=");  drv_out_dec((int)s.image_bytes_peak);
+    drv_out("\n");
+}
+
+// Which hardware lines are actually wired, and how many interrupts each has
+// delivered.  This is the observable proof that a driver owns a line: an
+// attach shows up as a handler name + imr=0, delivery as a rising `fired`,
+// and a detach as handler=- with imr=1 and a frozen counter.
+// Software probe of the gate chain: raise vector 32 with `int`, which walks
+// exactly the same path a hardware IRQ does (IDT gate -> stub -> dispatcher ->
+// handler -> EOI) without needing any device to cooperate.  If this works and
+// a real IRQ does not, the fault is in delivery, not in the wiring.
+static void cmd_irqprobe(const char* args){
+    (void)args;
+    uint64_t e0 = k64_irq_dbg_entry;
+    uint32_t f0 = g_k64_irq[0].fired;
+    __asm__ __volatile__("int $0x20" ::: "memory");
+    uint64_t e1 = k64_irq_dbg_entry;
+    uint32_t f1 = g_k64_irq[0].fired;
+    drv_out("[irqprobe] gate_entry "); drv_out_dec((int)e0);
+    drv_out(" -> "); drv_out_dec((int)e1);
+    drv_out(", fired "); drv_out_dec((int)f0);
+    drv_out(" -> "); drv_out_dec((int)f1);
+    drv_out("\n[irqprobe] ");
+    if (e1 == e0 + 1 && f1 == f0 + 1) drv_out("RESULT: PASS (gate, stub, dispatch, EOI all work)\n");
+    else if (e1 == e0 + 1)            drv_out("RESULT: STUB ONLY (gate runs, dispatch does not)\n");
+    else                              drv_out("RESULT: GATE NOT TAKEN (IDT entry or IF problem)\n");
+}
+
+static void cmd_irqstat(const char* args){
+    (void)args;
+    uint8_t imr0 = inb(0x21), imr1 = inb(0xA1);
+    // The two registers that separate "no request" from "request but no
+    // delivery": IRR is the pending line, ISR is the one being serviced.
+    // An IRR bit that stays set with the line unmasked means the EOI path is
+    // broken; an IRR of 0 means the device never asked (wrong divisor, wrong
+    // channel, dead device).
+    outb(0x20, 0x0A); uint8_t irr0 = inb(0x20);
+    outb(0x20, 0x0B); uint8_t isr0 = inb(0x20);
+    // Channel 0 counter: a stuck value means the PIT is not counting at all.
+    outb(0x43, 0x00); uint8_t pit_lo = inb(0x40), pit_hi = inb(0x40);
+    // The LAPIC is the other candidate for swallowing the line: if the APIC
+    // is enabled (SVR bit 8) the 8259's INT is delivered as ExtINT through
+    // LVT LINT0, and a masked LINT0 drops every 8259 interrupt while the
+    // IRR sits there asserting.  Reading these registers is safe whether or
+    // not the APIC is enabled.
+    volatile uint32_t* lapic = (volatile uint32_t*)(uintptr_t)0xFEE00000ull;
+    uint32_t svr   = lapic[0xF0 / 4];
+    uint32_t lint0 = lapic[0x350 / 4];
+    drv_out("[irq] pic irr="); drv_out_hex(irr0);
+    drv_out(" isr="); drv_out_hex(isr0);
+    drv_out(" pit0="); drv_out_hex((uint32_t)(pit_lo | (pit_hi << 8)));
+    // Full width on purpose: 0x1FF (APIC enabled) and 0xFF (reset, disabled)
+    // differ only in bit 8, and a two-digit print hides exactly that.
+    drv_out(" lapic_svr="); drv_out_hex32(lapic[0xF0 / 4]);
+    drv_out(" tpr="); drv_out_hex32(lapic[0x80 / 4]);
+    drv_out(" irr="); drv_out_hex32(lapic[0x200 / 4]);
+    drv_out(" isr="); drv_out_hex32(lapic[0x100 / 4]);
+    drv_out(" lint0="); drv_out_hex32(lapic[0x350 / 4]);
+    drv_out(" tmr_lvt="); drv_out_hex32(lapic[0x320 / 4]);
+    drv_out(" tmr_cur="); drv_out_hex32(lapic[0x390 / 4]);
+    drv_out(" tmr_div="); drv_out_hex32(lapic[0x3E0 / 4]);
+    drv_out(" gate_entry="); drv_out_dec((int)k64_irq_dbg_entry);
+    drv_out(" gate_vec="); drv_out_dec((int)k64_irq_dbg_vec);
+    (void)svr; (void)lint0;
+    drv_out("\n");
+    int owned = 0, unmasked = 0;
+    uint32_t total = 0;
+    for (int i = 0; i < 16; i++){
+        uint8_t bits   = (uint8_t)((i < 8) ? imr0 : imr1);
+        int     masked = (int)((bits >> (i & 7)) & 1u);
+        const char* h  = g_k64_irq[i].owner ? g_k64_irq[i].owner : "-";
+        if (g_k64_irq[i].fn) owned++;
+        // "armed" is the answer to the only question that matters -- may
+        // hardware deliver on this line right now? -- and it is asked of the
+        // path that is actually in use, not of the 8259 unconditionally.
+        // armed == "the 8259 will assert this line".  Delivery to the CPU is
+        // a separate hop (GSI2/ExtINT) that is up for the whole session.
+        int armed = !masked;
+        if (armed) unmasked++;
+        total += g_k64_irq[i].fired;
+        drv_out("[irq] ");   drv_out_dec(i);
+        drv_out(" vec=");    drv_out_dec(32 + i);
+        drv_out(" handler="); drv_out(h);
+        drv_out(" fired=");  drv_out_dec((int)g_k64_irq[i].fired);
+        drv_out(" spurious="); drv_out_dec((int)g_k64_irq[i].spurious);
+        drv_out(" armed=");  drv_out_dec(armed);
+        drv_out(" src=");    drv_out(g_k64_irq[i].src == IRQ_SRC_LAPIC ? "lapic" :
+                                      g_k64_irq[i].src == IRQ_SRC_NONE  ? "none"  : "pic");
+        drv_out(" imr=");    drv_out_dec(masked);
+        drv_out("\n");
+    }
+    // Read the real IF bit instead of assuming it: "everything is programmed
+    // but IF is 0" is the single most likely reason a line looks dead, and a
+    // summary that hardcodes if=1 would hide exactly that.
+    uint64_t flags = 0;
+    __asm__ __volatile__("pushfq; pop %0" : "=r"(flags));
+    drv_out("[irq] summary owned=");   drv_out_dec(owned);
+    drv_out(" armed=");                drv_out_dec(unmasked);
+    drv_out(" delivered=");            drv_out_dec((int)total);
+    drv_out(" if=");                   drv_out_dec((int)((flags >> 9) & 1u));
+    drv_out(" ioapic=");               drv_out_dec(g_ioapic_ok);
     drv_out("\n");
 }
 
@@ -7518,9 +8046,12 @@ static void cmd_lxguest(void){
 
     int rc = svm_lx_bringup();
 
-    /* svm_lx_bringup() re-enables interrupts at :15038 before reporting.
-     * Restore the shell's known IF=0 state before returning to the prompt. */
-    __asm__ __volatile__("cli");
+    /* svm_lx_bringup() re-enables interrupts before reporting.  The shell
+     * itself now runs with IF=1 (irq_subsystem_init turns interrupts on so a
+     * driver can own a line), so restore THAT state rather than disabling
+     * them -- leaving IF=0 here would silently deafen every driver for the
+     * rest of the session. */
+    __asm__ __volatile__("sti" ::: "memory");
     g_lx_manual_active = false;
     if (rc == 0) term.write("Linux guest exited; NexOS shell resumed.\n");
     else         term.write("Linux guest bring-up failed (see COM1 log).\n");
@@ -7628,6 +8159,8 @@ static void run_command(const char* line){
     else if(!strcmp_(cmd,"drvunload")) cmd_drvunload(args);
     else if(!strcmp_(cmd,"drvreload")) cmd_drvreload(args);
     else if(!strcmp_(cmd,"drvstat"))   cmd_drvstat(args);
+    else if(!strcmp_(cmd,"irqstat"))   cmd_irqstat(args);
+    else if(!strcmp_(cmd,"irqprobe"))  cmd_irqprobe(args);
     else if(!strcmp_(cmd,"pkgs"))    cmd_pkgs(args);
     else if(!strcmp_(cmd,"perm"))    cmd_perm(args);
     else { term.write("Unknown command: "); term.write(cmd);
@@ -17132,6 +17665,14 @@ extern "C" void kmain64(){
 
     // ---- Default-enable GUI (parity with 32-bit kernel) ----
     diag_mark(255, 255, 255, false);   // M6 WHITE : kmain64 reached gui_enter entry (no freeze)
+
+    // ---- Interrupt machinery -------------------------------------------
+    // Deliberately here and not next to build_idt(): the gates are installed
+    // early (they are inert while the PIC is masked), but bringing the 8259A
+    // up needs the heap, because user64_init() allocates the CPL3 stack that
+    // TSS.RSP0 points at.  Everything stays masked, so turning IF on changes
+    // nothing until a driver actually requests a line.
+    irq_subsystem_init();
 
     // Bring the polled COM1 command console up before anything can block, and
     // say so on the wire: an automated run needs to know when input is read.

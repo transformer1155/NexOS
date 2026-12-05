@@ -458,6 +458,31 @@ $(DRVTEST_V2_STAGED): $(DRVTEST_V2)
 drvtest-drv: $(DRVTEST_V1_STAGED) $(DRVTEST_V2_STAGED)
 
 # ---------------------------------------------------------------------
+#  drvirq: the hardware-interrupt fixture
+# ---------------------------------------------------------------------
+#  Claims PIC line 0 and counts timer ticks from the handler, so a running
+#  kernel can be asked "is the IDT actually delivering hardware interrupts to
+#  driver code?" and answer with a number.  Staged as .mod for the same reason
+#  as drvtest: the boot scan must not load it, or `drvload` would have nothing
+#  left to demonstrate (and an IRQ-owning driver would be live during every
+#  boot, which is not what the default image should contain).
+DRVIRQ_DRV        := $(BUILD)/drvirq.drv
+DRVIRQ_STAGED     := $(SFS_DIR)/drvirq.mod
+
+$(BUILD)/drvirq_driver.o: drivers/drvirq_driver.c drivers/driver_contract.h | $(BUILD)
+	$(CC64) -x c $(DRV64_CFLAGS) -Idrivers -c $< -o $@
+
+$(DRVIRQ_DRV): $(BUILD)/drvirq_driver.o | $(BUILD)
+	$(LD64) -m elf_x86_64 -r -o $@ $<
+	@echo "    drvirq.drv -> $@ (ELF64 ET_REL, claims IRQ0)"
+
+$(DRVIRQ_STAGED): $(DRVIRQ_DRV)
+	cp $(DRVIRQ_DRV) $@
+	@echo "    staged $(DRVIRQ_STAGED)"
+
+drvirq-drv: $(DRVIRQ_STAGED)
+
+# ---------------------------------------------------------------------
 #  Hot-loadable driver framework, 64-bit build  (task-8)
 # ---------------------------------------------------------------------
 #  driver_loader.c + driver_elf.c used to be linked ONLY into the 32-bit
@@ -771,7 +796,7 @@ $(SFS_DIR)/badptr: tools/badptr.S | $(SFS_DIR)
 	$(AS) $(ASFLAGS_ELF) tools/badptr.S -o $(BUILD)/badptr.o
 	$(LD) -m elf_i386 -static -Ttext=$(USERDEMO_TEXT) -o $(BUILD)/badptr.elf $(BUILD)/badptr.o
 	$(OBJCOPY) -O binary $(BUILD)/badptr.elf $@
-$(SFS_IMG): $(SFS_WILD) $(STUB_STAGED) $(FONTVEC_STAGED) $(DRVTEST_V1_STAGED) $(DRVTEST_V2_STAGED) $(DOS_COM_STAGED) tools/sfs_gen.py tools/tex_pack.py $(SKILL_BCS) $(SFS_DIR)/userdemo $(BADPTR_BLOBS:%=$(SFS_DIR)/%) $(BADPTR64_BLOBS:%=$(SFS_DIR)/%) $(SFS_DIR)/hello.nex $(SFS_DIR)/apps.man $(STANDALONE_MEX) $(SFS_EXTRA_MEX) | $(BUILD)
+$(SFS_IMG): $(SFS_WILD) $(STUB_STAGED) $(FONTVEC_STAGED) $(DRVTEST_V1_STAGED) $(DRVTEST_V2_STAGED) $(DRVIRQ_STAGED) $(DOS_COM_STAGED) tools/sfs_gen.py tools/tex_pack.py $(SKILL_BCS) $(SFS_DIR)/userdemo $(BADPTR_BLOBS:%=$(SFS_DIR)/%) $(BADPTR64_BLOBS:%=$(SFS_DIR)/%) $(SFS_DIR)/hello.nex $(SFS_DIR)/apps.man $(STANDALONE_MEX) $(SFS_EXTRA_MEX) | $(BUILD)
 	$(PYTHON) tools/tex_pack.py
 	$(PYTHON) tools/sfs_gen.py $(SFS_DIR) $@
 

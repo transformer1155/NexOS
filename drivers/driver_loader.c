@@ -293,8 +293,14 @@ typedef struct DriverDeviceRec {
 } DriverDeviceRec;
 
 typedef struct DriverIrqRec {
-    uint8_t irq;
-    int     used;
+    uint8_t  irq;
+    int      used;
+    /* The installed handler.  Kept so a hot reload can close the gate, hand
+     * the line to the incoming image, and put the old handler back if that
+     * image's init() fails -- without a saved copy the rollback would leave
+     * the driver alive but deaf. */
+    void   (*handler)(void*);
+    void*    ctx;
 } DriverIrqRec;
 
 typedef struct DriverRec {
@@ -418,7 +424,10 @@ int driver_subsystem_init(void)
         g_drivers[i].image_size = 0;
         g_drivers[i].alloc_count = 0;
         for (int k = 0; k < DRV_MAX_DEVICES; ++k) g_drivers[i].devices[k].used = 0;
-        for (int k = 0; k < 4; ++k) { g_drivers[i].irqs[k].used = 0; g_drivers[i].irqs[k].irq = 0; }
+        for (int k = 0; k < 4; ++k) {
+            g_drivers[i].irqs[k].used = 0; g_drivers[i].irqs[k].irq = 0;
+            g_drivers[i].irqs[k].handler = 0; g_drivers[i].irqs[k].ctx = 0;
+        }
         g_drivers[i].as.kind = DRV_ISO_NONE;
         g_drivers[i].as.base = 0;
         g_drivers[i].as.size = 0;
@@ -679,32 +688,88 @@ static int api_unload_pending(void* ctx)
 }
 
 /* ---- IRQ registration ---------------------------------------------------
- * Interrupt table programming is deliberately out of scope for the skeleton;
- * we only record ownership so it can be reclaimed.                          */
+ * A driver asks for a line; the kernel programs the gate and opens the line.
+ *
+ * The two hooks below belong to the kernel, and this file is compiled twice
+ * (32-bit kernel.elf and 64-bit kernel64).  Only the 64-bit kernel has an IDT
+ * it can retarget at run time, so they are WEAK references: on the 32-bit
+ * build they resolve to 0 and the loader falls back to recording ownership
+ * only, exactly as it did before.  A weak undefined symbol is not a link
+ * error either, which keeps tools/check_k64_undefined.sh clean.
+ *
+ * Deliberately NOT a function pointer in DriverKernelAPI: adding a field
+ * would change the struct layout and invalidate every already-built .drv
+ * (the ABI check would reject them all).  A weak symbol costs nothing. */
+extern int  nexos_irq_attach(uint8_t irq, void (*fn)(void*), void* ctx,
+                             const char* owner) __attribute__((weak));
+extern void nexos_irq_detach(uint8_t irq) __attribute__((weak));
+
 static int api_request_irq(uint8_t irq, void (*handler)(void*), void* ctx)
 {
-    (void)handler; (void)ctx;
     DriverRec* d = current_driver_for_calls();
-    if (!d) return DRIVER_ERR_INVALID_ARG;
+    if (!d || !handler) return DRIVER_ERR_INVALID_ARG;
+
+    /* Requesting the same line twice is a no-op, not an error: drivers
+     * frequently re-enter init() on resume. */
+    for (int i = 0; i < 4; ++i)
+        if (d->irqs[i].used && d->irqs[i].irq == irq) return DRIVER_OK;
+
     for (int i = 0; i < 4; ++i) {
-        if (!d->irqs[i].used) {
-            d->irqs[i].used = 1;
-            d->irqs[i].irq  = irq;
-            serial_puts("[DRIVER] request_irq(");
-            puts_dec(irq);
-            serial_puts(") recorded\n");
-            return DRIVER_OK;
+        if (d->irqs[i].used) continue;
+
+        int attached = 0;
+        if (nexos_irq_attach) {
+            if (nexos_irq_attach(irq, handler, ctx, d->name) != 0) {
+                serial_puts("[DRIVER] IRQ ");
+                puts_dec(irq);
+                serial_puts(" is already owned by another driver\n");
+                return DRIVER_ERR_BUSY;
+            }
+            attached = 1;
         }
+        d->irqs[i].used    = 1;
+        d->irqs[i].irq     = irq;
+        d->irqs[i].handler = handler;
+        d->irqs[i].ctx     = ctx;
+        serial_puts("[DRIVER] request_irq(");
+        puts_dec(irq);
+        serial_puts(attached ? ") -> gate armed, PIC line unmasked\n"
+                             : ") recorded (no run-time IRQ table in this build)\n");
+        return DRIVER_OK;
     }
     return DRIVER_ERR_NO_SPACE;
 }
 
 static void api_free_irq(uint8_t irq)
 {
-    DriverRec* d = current_driver_for_calls();
-    if (!d) return;
-    for (int i = 0; i < 4; ++i)
-        if (d->irqs[i].used && d->irqs[i].irq == irq) { d->irqs[i].used = 0; return; }
+    /* Only act when somebody actually books this line.  During a hot reload
+     * the retiring image's unload() still calls free_irq() for lines it used
+     * to own -- by then those bookings have been handed to the incoming
+     * image, and detaching on that call would close the NEW driver's gate. */
+    int booked = 0;
+    for (int i = 0; i < DRV_MAX_DRIVERS && !booked; ++i)
+        for (int k = 0; k < 4; ++k)
+            if (g_drivers[i].irqs[k].used && g_drivers[i].irqs[k].irq == irq) {
+                booked = 1;
+                break;
+            }
+    if (!booked) return;
+
+    /* Close the gate first: the handler lives in the image that is about to
+     * be released, so leaving it armed dispatches into freed code. */
+    if (nexos_irq_detach) nexos_irq_detach(irq);
+
+    /* Then drop the booking wherever it is.  This also runs from teardown(),
+     * where g_current is NOT the retiring driver, so it must not depend on
+     * current_driver_for_calls().  At most one driver can own a line (attach
+     * refuses a second), so clearing every match is safe. */
+    for (int i = 0; i < DRV_MAX_DRIVERS; ++i)
+        for (int k = 0; k < 4; ++k)
+            if (g_drivers[i].irqs[k].used && g_drivers[i].irqs[k].irq == irq) {
+                g_drivers[i].irqs[k].used    = 0;
+                g_drivers[i].irqs[k].handler = 0;
+                g_drivers[i].irqs[k].ctx     = 0;
+            }
 }
 
 /* ---- teardown core ------------------------------------------------------
@@ -990,11 +1055,27 @@ int driver_hot_reload(const char* name, const char* new_path)
         return (int)st;
     }
 
-    /* The new image owns the record's booking tables from here on.  Clear
-     * the retiring image's entries first so a legit reload is not reported
-     * as a double registration / phantom leak. */
+    /* The new image owns the record's booking tables from here on.  Its IRQ
+     * gates are closed FIRST and their handlers saved: those addresses point
+     * into the image that is being replaced, so leaving a line armed would
+     * dispatch into code that is about to be unmapped -- and the incoming
+     * init() must be free to claim the same line.
+     *
+     * (This used to just zero irqs[i].used, which dropped the booking without
+     * ever detaching: the kernel's gate kept firing at the retiring image and
+     * the reload path leaked the line for good.) */
+    struct { uint8_t irq; void (*handler)(void*); void* ctx; } saved[4];
+    int nsaved = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (!old->irqs[i].used) continue;
+        saved[nsaved].irq     = old->irqs[i].irq;
+        saved[nsaved].handler = old->irqs[i].handler;
+        saved[nsaved].ctx     = old->irqs[i].ctx;
+        nsaved++;
+        if (g_api.free_irq) g_api.free_irq(old->irqs[i].irq);
+        old->irqs[i].used = 0;
+    }
     for (int i = 0; i < DRV_MAX_DEVICES; ++i) { old->devices[i].used = 0; old->devices[i].ops = 0; }
-    for (int i = 0; i < 4; ++i) old->irqs[i].used = 0;
 
     DriverRec* prev = g_current;
     g_current = old;
@@ -1004,6 +1085,18 @@ int driver_hot_reload(const char* name, const char* new_path)
     if (rc < 0) {
         serial_puts("[DRIVER] new init failed, rolling back\n");
         reclaim_resources(old);
+        /* Put the retiring driver's lines back: it is still registered and
+         * still expected to work, and its handler was never unmapped. */
+        for (int i = 0; i < nsaved && i < 4; ++i) {
+            if (nexos_irq_attach &&
+                nexos_irq_attach(saved[i].irq, saved[i].handler, saved[i].ctx,
+                                 old->name) == 0) {
+                old->irqs[i].used    = 1;
+                old->irqs[i].irq     = saved[i].irq;
+                old->irqs[i].handler = saved[i].handler;
+                old->irqs[i].ctx     = saved[i].ctx;
+            }
+        }
         image_release(new_img, size);
         new_img = 0;
         old->unload_pending = 0;
@@ -1018,6 +1111,21 @@ int driver_hot_reload(const char* name, const char* new_path)
     ElfDriverImage* old_img  = old->image;
     uint32_t        old_size = old->image_size;
 
+    /* The incoming init() registered its own devices and IRQ lines into this
+     * same record.  Move them aside so the retiring image's teardown cannot
+     * reclaim them by accident: unload() runs against an empty booking table,
+     * and the new bookings are put back immediately afterwards. */
+    DriverIrqRec    keep_irqs[4];
+    DriverDeviceRec keep_devices[DRV_MAX_DEVICES];
+    for (int i = 0; i < 4; ++i) {
+        keep_irqs[i] = old->irqs[i];
+        old->irqs[i].used = 0; old->irqs[i].handler = 0; old->irqs[i].ctx = 0;
+    }
+    for (int i = 0; i < DRV_MAX_DEVICES; ++i) {
+        keep_devices[i] = old->devices[i];
+        old->devices[i].used = 0; old->devices[i].ops = 0;
+    }
+
     old->unload_pending = 0;
     old->state = DRV_STATE_UNLOADING;
     {
@@ -1027,6 +1135,9 @@ int driver_hot_reload(const char* name, const char* new_path)
         g_current = save;
     }
     reclaim_resources(old);
+
+    for (int i = 0; i < 4; ++i) old->irqs[i] = keep_irqs[i];
+    for (int i = 0; i < DRV_MAX_DEVICES; ++i) old->devices[i] = keep_devices[i];
 
     image_release(old_img, old_size);   /* was leaked on every reload before */
 

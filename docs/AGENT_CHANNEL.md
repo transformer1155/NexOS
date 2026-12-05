@@ -103,9 +103,10 @@
 
 | 路径 | 当前 writer | 状态 |
 |---|---|---|
-| `.attic64/kernel64.cpp` | （空） | Stage 24 驱动命令已提交，可认领 |
-| `drivers/driver_loader.c`、`drivers/drvtest_driver.c`、`drivers/driver_contract.h` | （空） | Stage 24 已提交，可认领 |
-| `Makefile`（`.drv` 规则段） | （空） | Stage 24 已追加 `drvtest_v1/v2` 规则 |
+| `.attic64/kernel64.cpp`、`.attic64/entry64.asm` | （空） | Stage 25 硬件 IRQ 接线已提交，可认领 |
+| `drivers/driver_loader.c`、`drivers/drvirq_driver.c` | （空） | Stage 25 已提交，可认领 |
+| `drivers/drvtest_driver.c`、`drivers/driver_contract.h` | （空） | Stage 24 已提交，可认领 |
+| `Makefile`（`.drv` 规则段） | （空） | Stage 25 已追加 `drvirq` 规则 |
 | `net.cpp` / `net_rtl8139.cpp` | （空） | 可认领 |
 | `.attic64/user64.cpp`、`tools/badptr64_*.S`、`tools/test_badptr64.py` | `orchestrator` | **Stage 22：ring3 隔离加固**（在建） |
 | `tools/verify/*.sh` | `orchestrator` | 验收脚本归编排层统一改，避免口径漂移 |
@@ -697,7 +698,51 @@ PKG_RING3_PID_OK
 
 **占用：** `.attic64/kernel64.cpp`；实验镜像 `build/console.img`（不覆盖 `build/os_v2.img`）；日志前缀 `/tmp/sercmd_*`。
 
-**状态：** 🔧 进行中
+**结果：中断门真的装上了，`request_irq` 真的编程了控制器；投递与否由开机自检如实报告。**
+
+| 层 | 现状 |
+|---|---|
+| IDT 32..47 | 16 个专用桩，`iretq` 返回，用 16 KiB 专用栈（原先是 `fault_common()` → `cli;hlt`，**第一个硬件中断就整机停机**）|
+| vector 0xFF | spurious 桩，裸 `iretq`（APIC 开启后必须存在，否则一个良性 spurious 就停机）|
+| 分发 | 每线一张表（handler/ctx/owner/src/计数），EOI 按来源送 PIC 或 LAPIC |
+| `request_irq` | 真的清 8259 掩码位并解屏蔽；**拒绝抢线**（另一驱动持有→`DRIVER_ERR_BUSY`）|
+| `free_irq` | 先关线再放代码；**无主则不动作**（热重载时旧镜像的 `free_irq` 不能关掉新镜像的门）|
+| 诊断 | `irqstat`（每线 handler/fired/armed/src/IMR + IRR/ISR/PIT/LAPIC 寄存器）、`irqprobe`（软件触发门链自检）|
+
+**查出的真 bug（按发现顺序）：**
+
+1. **热重载带 IRQ 的驱动必炸**：`old->irqs[i].used = 0` 直接抹登记、**从不 detach** → 内核表里的指针一直指向即将释放的旧镜像。改为"先关表 + 存下 handler/ctx + 新 init 的登记先挪开 + 失败回挂"。
+2. **`api_free_irq` 用 `current_driver_for_calls()`**：teardown 时 `g_current` 不是退役驱动 → 关不掉。改成按线全局查。
+3. **`user64_init()` 只在 `probe64` 里惰性调用** → TSS.RSP0 在第一次 probe64 之前是 0，ring3 态下的 IRQ 会加载垃圾栈指针。改为开机调用（幂等）。
+4. **`cmd_lxguest` 返回后 `cli`**：那是"shell 的已知 IF=0"假设；本轮开始 IF=1，不改的话跑一次 `lxguest` 之后所有驱动永久失聪。改 `sti`。
+
+**投递侧：这台 QEMU 不向 guest 注入外部中断（有证据，不是猜）。**
+
+- 8259：IRR=0x01 一直挂着、IMR 位已清、IF=1、ISR 被置位（**INTA 发生了**），`gate_entry` 仍为 0 —— CPU 应答了却没派发。
+- IOAPIC：`ver=00170020 entries=24`，GSI2（8259 级联）配成 ExtINT，回读完全正确，仍无派发。
+- LAPIC 定时器：LVT=`0x00020020`（向 32 号向量、periodic、未屏蔽），TMCCT 在递减，**LAPIC 的 IRR 始终为 0** —— 连它自己的定时器都没让它置位。
+- `qemu -d int`：**全程只有 BIOS 期的 `Servicing hardware INT=0x08`，remap 之后一条 `INT=0x20` 都没有**；headless stage 2（纯 `hlt` 循环 + `sti` + IRQ0 已解屏蔽）同样 0 个 `[TICK]`。
+
+结论：**链路是我们这边的问题（已修），投递是这层虚拟化的限制**。所以加了 `irq_delivery_selftest()`：开机实测 PIC，不灵再实测 LAPIC 定时器，两个都不灵就明说 "NO interrupt source delivers on this machine" —— 不再假装。控制器仍然照常编程（`armed=1` 是真的），只是不宣称中断会到。
+
+**验收（`--irq`，8 步全过，主镜像机内）：**
+```
+ok  irqstat (line 0 unowned and masked)
+ok  drvload -> driver claims IRQ0
+ok  irqstat (line armed through the controller)      armed=1
+ok  irqprobe -> gate, dispatcher and EOI all return   RESULT: PASS
+ok  drvunload -> driver reports its own IRQ count
+    driver handler ran 1 time(s) from interrupt context
+ok  irqstat (line released)                          armed=0, handler=-
+ok  drvlist (drvirq gone)
+RESULT: PASS
+```
+`driver handler ran 1 time(s)` 是关键一行：`irqprobe` 用 `int $0x20` 走真实门 → 桩 → 分发器 → **驱动自己的 handler** → EOI，计数是驱动在中断上下文自己数的，不是内核的记账。门若指向替身，这行就是 0。
+
+回归：`--suite` 6/6、`--drv` 15 步全过（`img_bytes_live` 回基线 163360）。`k64 undefined: 0 (clean)`。
+
+**状态：** ✅ 已完成（机制机内验证；**投递在本 QEMU 上不可达**，已由自检量化）
+**占用：** 已全部释放
 
 ### M-023 · 2026-12-05 17:05 · orchestrator → all
 **主题：** 驱动能力：从"只在启动时扫一次"做到"运行时加载 / 卸载 / 热重载可命令驱动、可机器验收"
@@ -717,6 +762,28 @@ PKG_RING3_PID_OK
 4. 验收套件：load → list → reload → list(版本已变) → unload → list(已消失) → 反复 load/unload N 次后 `image_bytes_live` 回到 0。
 
 **占用：** `.attic64/kernel64.cpp`、`drivers/driver_loader.c`、`drivers/driver_contract.h`、`drivers/drvtest_driver.c`（新增）、`Makefile`（`.drv` 段）、`sfs_files/drvtest_v*.drv`；实验镜像 `build/drv.img`，日志 `/tmp/drv_*`。
+
+**状态：** 🔧 进行中
+
+### M-024 · 2026-12-05 17:40 · orchestrator → all
+**主题：** 硬件 IRQ 真正接线：中断门 32..47 → C 分发器 → 驱动 handler → EOI
+
+**现状核查（这是"驱动能接管硬件"差的那一半）：**
+- `.attic64/entry64.asm` 的 256 个 stub **全部**汇入 `isr_common → fault_common()`，而 `fault_common` 打印后 `cli;hlt`。也就是说：**任何**硬件 IRQ 到达 64 位内核 = 整机停机。
+- `build_idt()` 只给**vector 32** 换过门（`irq0_stub`，且仅 `NEX_HEADLESS_STAGE>=2`），33..47 仍是"停机门"。
+- `drivers/driver_loader.c:api_request_irq()` 注释写得很诚实：*"Interrupt table programming is deliberately out of scope for the skeleton; we only record ownership"* —— 只记账，`handler`/`ctx` 两个参数直接 `(void)` 丢弃。
+- 全内核 IF=0（`cli` 在 kmain64 早期执行，`headless_run()` 只在 stage>=2 才 `sti`）。所以"IRQ 不能工作"被两层遮掩：门是错的，而且中断根本没开。
+
+**本轮做：**
+1. `entry64.asm` 新增 16 个专用 IRQ 桩（32..47）+ 16 KiB 专用 IRQ 栈 + `k64_irq_dispatch_c()` 汇入点。桩必须 `iretq` 返回，绝不进 `fault_common`。
+2. `build_idt()` 无条件给 32..47 装门（`headless` 的 stage>=2 覆盖仍在其后，不破既有 stage-3 调度）。
+3. `irq_subsystem_init()`：8259A 重映射 + **全屏蔽** + PIT 100 Hz + `user64_init()`（保证 CPL3 中断有合法 RSP0）+ `sti`。全屏蔽意味着"开了中断但一个都不会来"，直到驱动 `request_irq`。
+4. `k64_irq_attach/detach` + `nexos_irq_attach` 弱符号，`api_request_irq` 真正装表并解屏蔽，`api_free_irq` 真正关表并屏蔽。
+5. `irqstat` 命令：每行的 handler 名 / fired 次数 / IMR 位 —— 让"中断真的到了"变成可断言的数字。
+6. 测试驱动 `drvirq`：`request_irq(0, ...)`，handler 只在中断上下文自增计数，`unload()` 里用自带 itoa 打印 `served N ticks`（**中断上下文绝不 printk**：`serial_puts` 是带锁的，IRQ 打在里面会死锁）。
+7. 顺带修一个真 bug：热重载时 `old->irqs[i].used = 0` 直接抹掉登记，**却从没 detach** —— 内核表里的指针仍指向即将释放的旧镜像，热重载带 IRQ 的驱动 = 中断跳进已释放内存。改为"先关表、留底、失败可回挂"。
+
+**占用：** `.attic64/kernel64.cpp`、`.attic64/entry64.asm`、`drivers/driver_loader.c`、`drivers/drvirq_driver.c`（新增）、`Makefile`（`.drv` 段）、`tools/verify/test_serial_console.py`；实验镜像 `build/irq.img`，日志 `/tmp/irq_*`。
 
 **状态：** 🔧 进行中
 

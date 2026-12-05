@@ -323,6 +323,131 @@ irq0_stub:
     iretq
 
 ; =====================================================================
+;  Hardware IRQ gates 32..47 (8259A remapped) -- generic, driver-owned
+; ---------------------------------------------------------------------
+;  Why these exist: every one of the 256 generic stubs above funnels into
+;  isr_common -> fault_common(), and fault_common prints then does cli/hlt.
+;  For a synchronous fault that is right.  For a HARDWARE interrupt it is
+;  catastrophic: the first timer tick the moment a driver unmasks a PIC line
+;  parks the whole machine.  Until now the only gate that could return was
+;  vector 32, and only in a headless build.
+;
+;  One stub per line, each pushing its own immediate vector, so the C side
+;  never has to guess which line fired.  The dispatcher runs on a dedicated
+;  16 KiB stack: an IRQ can arrive on any kernel stack, including one that is
+;  already deep (a driver calling into the loader, a PE slice, a syscall),
+;  and the interrupted frame must not be damaged.
+;
+;  Frame at stub entry (CPL0 interrupted, interrupt gate, IST=0):
+;      [rsp] = rip   [rsp+8] = cs   [rsp+16] = rflags
+;  When the CPU came from CPL3 it also pushed rsp and ss.  We push a dummy
+;  error code + the vector on top, so the saved frame is uniform, and iretq
+;  restores either shape by itself (it decides from the saved CS.RPL).
+; =====================================================================
+%macro K64_IRQ_STUB 1
+global irq_stub_%1
+irq_stub_%1:
+    push qword 0                ; dummy error code: identical frame shape
+    push qword %1               ; the vector this gate is bound to
+    jmp k64_irq_common
+%endmacro
+
+section .text
+%assign k64iv 32
+%rep 16
+    K64_IRQ_STUB k64iv
+    %assign k64iv k64iv+1
+%endrep
+
+k64_irq_common:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+
+    ; r15..rax occupy 120 bytes, then the vector we pushed as an immediate.
+    mov rdi, [rsp + 120]        ; vector number -> arg0
+    ; Two counters the C side reads back: "did the gate run at all" and "what
+    ; vector did the CPU say", which are the only two things that can be
+    ; wrong when an interrupt is acknowledged but never dispatched.
+    inc qword [k64_irq_dbg_entry]
+    mov [k64_irq_dbg_vec], rdi
+    mov rax, rsp                ; the frame to restore on the way out
+
+    mov rsp, k64_irq_stack_top
+    and rsp, -16                ; SysV: rsp%16 == 0 immediately before call
+    push rax                    ; [rsp+8]  = interrupted frame
+    push rax                    ; [rsp]    = padding (keeps the 16 alignment)
+    cld
+    call k64_irq_dispatch_c     ; handler + EOI live on the C side
+
+    add rsp, 8
+    mov rsp, [rsp]              ; back onto the interrupted stack
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16                 ; drop the pushed vector + dummy error code
+    iretq
+
+; Spurious-interrupt gate.  With the local APIC enabled (virtual-wire mode,
+; see kernel64.cpp:irq_subsystem_init) the CPU can deliver a spurious
+; interrupt with no in-service bit; there is no error code, nothing to
+; acknowledge and nothing to dispatch -- the only correct response is to
+; return.  Routing it to a fault stub (what the generic table does) would
+; halt the machine on a condition that is entirely benign.
+global irq_stub_spurious
+irq_stub_spurious:
+    iretq
+
+; Gate addresses for kernel64.cpp::build_idt().  Index i == vector 32+i.
+section .data
+align 8
+global k64_irq_stub_table
+k64_irq_stub_table:
+%assign k64iv 32
+%rep 16
+    dq irq_stub_%+ k64iv
+    %assign k64iv k64iv+1
+%endrep
+
+extern k64_irq_dispatch_c
+
+section .bss
+align 16
+k64_irq_stack:      resb 16384
+k64_irq_stack_top:
+global k64_irq_dbg_entry
+global k64_irq_dbg_vec
+k64_irq_dbg_entry:  resq 1
+k64_irq_dbg_vec:    resq 1
+
+section .text
+
+; =====================================================================
 ;  ring-3 syscall entry (int 0x80) + 64-bit setjmp/longjmp
 ; ---------------------------------------------------------------------
 ;  The int 0x80 gate (DPL3, installed by kernel64.cpp::build_idt) is an

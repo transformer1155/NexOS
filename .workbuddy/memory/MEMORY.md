@@ -38,6 +38,15 @@
 - **夹具**：`drvtest_v1/v2.mod`（同名 1.0/1.1）。**必须是 `.mod`**：boot scan 只枚举 `*.drv`，用 `.drv` 会被开机自动加载，运行时加载就测不到。hot reload 还要求版本递增。
 - **验收**：`python3 tools/verify/test_serial_console.py --drv build/os_v2.img`（15 步，含 rollback）。
 
+## 硬件 IRQ（Stage 25）关键事实
+- **门**：`entry64.asm` 的 256 个 stub **全部**进 `fault_common()`（`cli;hlt`）——所以 32..47 必须换成专用桩（`k64_irq_common`，16 KiB 专用栈，`iretq`）。vector 0xFF 还要一个裸 `iretq` 的 spurious 桩（APIC 一开就可能来）。
+- **分发**：`g_k64_irq[16]` 每线一张表（handler/ctx/owner/src/fired），EOI 按 `src` 送 PIC 或 LAPIC。中断上下文**只能数数**，绝不 `serial_puts`（带锁，IRQ 打进去必死锁）。
+- **IF 从 Stage 25 起是 1**（`irq_subsystem_init()` 末尾 `sti`）。任何"已知 IF=0"的假设都得改——已经踩过 `cmd_lxguest` 返回后 `cli` 导致驱动永久失聪。
+- **`user64_init()` 必须开机调用**：它补 TSS.RSP0；原来只在 `probe64` 里惰性调，没跑过 probe64 时 ring3 来 IRQ 会加载垃圾栈。
+- **热重载带 IRQ**：先 `detach`（存 handler/ctx）→ 新 init 的登记先**挪开** → 旧 `unload()` + reclaim → 再放回；失败回挂。`api_free_irq` 必须"无主则不动作"，否则旧镜像的 `free_irq` 会关掉新镜像的门。
+- **⚠️ 这台 QEMU 不向 guest 注入外部中断**（不是我们写错）：8259 `IRR=0x01` + IMR 已清 + IF=1 + **ISR 被置位（INTA 真发生）** 但 `gate_entry=0`；IOAPIC GSI2 ExtINT 回读正确也无派发；**LAPIC 定时器 TMCCT 递减但 LAPIC IRR 恒 0**；`qemu -d int` 只有 BIOS 期 `INT=0x08`，remap 后零条 `INT=0x20`。所以 `irq_delivery_selftest()` 开机实测并如实报告，不假装。
+- **验收**：`--irq`（8 步）。关键判据 `driver handler ran N time(s) from interrupt context` —— `irqprobe` 用 `int $0x20` 走真实门→桩→分发→**驱动 handler**→EOI，计数由驱动自己在中断上下文数。**先证明链路、再证明硬件**，别把虚拟化限制当自己的 bug。
+
 ## Win32 兼容层 D0（协作式 PE）关键事实
 - **调用链**：`win64_run()` 加载完 → `compat_pe_start(entry_rva, base)` → 首片 `compat_pe_resume(1)`（跑到第一个让出点）→ 最多 8 片补齐 → 仍在 RUNNING 就交给 `compat_pump()`（`mforms.cpp:3090` 每帧 `compat_pump(4)`）。
 - **让出点只有 4 类**：`Sleep` / `GetMessageA,W` / `PeekMessageA` / `ExitProcess`，函数体第一行 `PE_TICK()`（`#define PE_TICK() compat_pe_tick()`，非 64 位编译为空）。没有让出点的 PE 就是同步跑完，这是语义边界不是 bug。
