@@ -32,6 +32,10 @@ extern "C" void   pmm_free_range(uint32_t pa, uint32_t pages);
 extern "C" int    kern_fs_create(const char* name, const unsigned char* data,
                                  int len);
 extern "C" void   apms_event(int code, const char* tag, const char* msg);
+// Serial console (C linkage, defined in kernel64.cpp).  Used to leave a
+// visible trail when the frame loop -- not the command path -- is what
+// finishes a PE, which is the whole point of cooperative scheduling.
+extern "C" void   pm_serial(const char* s);
 
 // The MKFS volume is a file-static inside kernel64.cpp; we reach it through
 // these hooks, which the kernel installs at boot.
@@ -112,10 +116,10 @@ static uint32_t       g_pe_next_session = 1;
 static int            g_pe_cur = -1;    // index of the running PE
 
 // The kernel-side context of the frame loop, used to switch back into it.
-// g_kernel_ctx is the kernel's checkpoint; g_pe_ctx is the PE's parked ctx.
+// g_kernel_ctx is the kernel's checkpoint.  The PE's parked registers live
+// in its own PeContext (g_pe[slot].ctx) so four sessions don't share one.
 static CompatCtx      g_kernel_ctx;
 static CompatCtx*     g_kernel_ctxp = &g_kernel_ctx;
-static CompatCtx      g_pe_ctx;
 // 1 only while PE code is actually executing on the PE stack.  Guards
 // compat_abort_pe() so a fault in the *kernel* frame loop (with a PE
 // merely suspended) does not wrongly longjmp back into the PE.
@@ -359,6 +363,8 @@ extern "C" void compat_on_fault(uint32_t vec, uint32_t err, uint64_t rip, uint64
     }
 }
 
+static void compat_pe_log_end(const char* what);   // fwd: defined in the D0 section
+
 extern "C" void compat_abort_pe(void){
     // Leave the faulting PE for good and re-enter the kernel frame loop.
     // compat_longjmp restores the callee-saved registers and the stack
@@ -373,6 +379,7 @@ extern "C" void compat_abort_pe(void){
         g_pe[g_pe_cur].state = PE_STATE_ABORTED;
         g_pe[g_pe_cur].faulted = 1;
         g_in_pe_exec = 0;
+        compat_pe_log_end("aborted by fault");
         compat_longjmp(g_kernel_ctxp, 1);
     }
     // Not inside a PE run: nothing safe to do; the caller parks the machine.
@@ -574,7 +581,11 @@ extern "C" void compat_leak_check(void){
         g_total_leaks++;
         char note[COMPAT_EV_STR];
         int j = 0;
-        for (int i = 0; i < 10 && note[j]; i++) note[j++] = "kind ";
+        // This used to be `note[j++] = "kind "` -- a pointer assigned to a
+        // char, which -fpermissive lets through as a warning and which wrote
+        // the low byte of a string literal address into the note.
+        const char* pre = "kind ";
+        for (int i = 0; pre[i] && j < COMPAT_EV_STR - 1; i++) note[j++] = pre[i];
         const char* kinds[] = { "FREE","HEAP","FILE","DIR","MUTEX","SEM","EVENT",
                                 "COND","PROC","THREAD","JOB","TIMER","SOCK","PIPE",
                                 "MSGQ","SHM","CFG","WIN","DEV","ARENA","PERF" };
@@ -733,9 +744,65 @@ extern "C" uint32_t compat_pe_session(void){
 }
 
 // The trampoline the PE entry returns into.  Reaching it means the PE
-// finished normally.
-extern "C" void compat_pe_entry_trampoline(void);
+// finished normally.  We are on the PE stack with the entry's return value
+// in eax.
+//
+// The bare C function this used to be was wrong twice over: the compiler's
+// prologue clobbered eax before we could read it, and pending_ret was never
+// assigned anywhere, so every PE reported exit code 0.  A naked stub hands
+// eax to compat_pe_finish(), which records it and longjmps back.
+extern "C" __attribute__((naked)) void compat_pe_entry_trampoline(void){
+    __asm__ __volatile__(
+        "movl %%eax, %%edi\n"          // arg0 = the entry's return value
+        "andq $-16, %%rsp\n"           // realign: entry returned with rsp%16==8
+        "call compat_pe_finish\n"
+        "hlt\n"                        // compat_pe_finish never returns
+        : : : "memory");
+    __builtin_unreachable();
+}
 
+extern "C" void compat_pe_finish(uint64_t retval){
+    int slot = g_pe_cur;
+    if (slot >= 0 && slot < COMPAT_PE_MAX){
+        g_pe[slot].pending_ret = (uint32_t)retval;
+        g_pe[slot].retval      = retval;
+        g_pe[slot].state       = PE_STATE_EXITED;
+    }
+    g_in_pe_exec = 0;
+    compat_pe_log_end("exited");
+    compat_longjmp(g_kernel_ctxp, 1);
+}
+
+extern "C" int compat_in_pe(void){ return g_in_pe_exec; }
+
+// One line of evidence on the serial port whenever a session ends, naming
+// the session, how it ended, its exit code and how many yield points it
+// passed.  When the frame loop is what finishes the PE, this line is the
+// only trace the terminal ever sees -- hence the explicit "frame loop" note.
+static void compat_pe_log_end(const char* what){
+    char b[112];
+    int n = 0;
+    #define P(s) do { const char* _s = (s); while (*_s && n < 104) b[n++] = *_s++; } while (0)
+    #define N(v) do { char _t[12]; int _i = 0; uint32_t _v = (uint32_t)(v); \
+        if (!_v) _t[_i++] = '0'; \
+        while (_v && _i < 11) { _t[_i++] = (char)('0' + (_v % 10)); _v /= 10; } \
+        while (_i && n < 104) b[n++] = _t[--_i]; } while (0)
+    P("[compat] PE session "); N(g_pe_cur >= 0 ? g_pe[g_pe_cur].session : 0);
+    P(" "); P(what);
+    if (g_pe_cur >= 0){
+        P(" rc=");    N((uint32_t)g_pe[g_pe_cur].retval);
+        P(" calls="); N(g_pe[g_pe_cur].api_calls);
+    }
+    P("\n");
+    b[n] = 0;
+    pm_serial(b);
+    #undef P
+    #undef N
+}
+
+// =====================================================================
+//  Session lifecycle (D0)
+// =====================================================================
 extern "C" int compat_pe_start(uint64_t entry_rva, uint64_t image_base){
     int slot = -1;
     for (int i = 0; i < COMPAT_PE_MAX; i++)
@@ -746,13 +813,17 @@ extern "C" int compat_pe_start(uint64_t entry_rva, uint64_t image_base){
     PeContext* p = &g_pe[slot];
     p->state = PE_STATE_RUNNING;
     p->api_calls = 0;
-    p->budget = 64;             // yield after this many API calls
+    p->budget = 0;              // 0 ticks left == yield at the first tick
     p->faulted = 0;
     p->last_slot = -1;
     p->session = g_pe_next_session++;
     p->retval = 0;
+    p->pending_ret = 0;
+    p->started = 0;
     p->image_base = image_base;
     p->entry_rva = entry_rva;
+    // A recycled slot must not resume into the previous session's stack.
+    for (unsigned i = 0; i < sizeof(CompatCtx); i++) ((uint8_t*)&p->ctx)[i] = 0;
 
     // ---- allocate the PE's own stack -------------------------------
     // The PE must NOT run on the kernel stack: a stack overflow inside
@@ -771,36 +842,34 @@ extern "C" int compat_pe_start(uint64_t entry_rva, uint64_t image_base){
     return (int)p->session;
 }
 
-// The trampoline the PE entry returns into.  Reaching it means the PE
-// finished normally.  We are on the PE stack with the entry's return
-// value in eax.
-extern "C" void compat_pe_entry_trampoline(void){
-    int slot = g_pe_cur;
-    if (slot >= 0 && slot < COMPAT_PE_MAX){
-        g_pe[slot].state = PE_STATE_EXITED;
-        g_pe[slot].retval = (uint64_t)(uint32_t)g_pe[slot].pending_ret;
-    }
-    g_in_pe_exec = 0;
-    // Hand control back to the kernel the same way the yield path does.
-    compat_longjmp(g_kernel_ctxp, 1);
+extern "C" int compat_pe_state(void){
+    if (g_pe_cur < 0) return PE_STATE_IDLE;
+    return (int)g_pe[g_pe_cur].state;
+}
+
+extern "C" uint64_t compat_pe_retval(void){
+    if (g_pe_cur < 0) return 0;
+    return g_pe[g_pe_cur].retval;
 }
 
 // The cooperative yield point.
 //
-// The win32 trampoline calls this once the PE has used up its API-call
-// budget.  We save the PE's context (setjmp) and longjmp back into the
-// kernel checkpoint; the next compat_pe_resume() restores us with another
-// longjmp and we return into the PE exactly where we left off.
+// A Win32 API function that is safe to suspend at calls compat_pe_tick(),
+// which calls this once the slice's tick budget is used up.  We park the
+// PE's registers (setjmp) and longjmp back into the kernel checkpoint; the
+// next compat_pe_resume() restores us with another longjmp and the PE
+// continues right after its setjmp call, with a consistent stack.
 //
-// The context mechanics are the classic setjmp/longjmp ones:
+// The mechanics are the classic setjmp/longjmp ones:
 //   compat_setjmp() stores rsp pointing AT the return-address slot and
 //   the caller's return address as the resume rip.
 //   compat_longjmp() restores rsp, writes the resume rip into that slot
-//   and executes `ret`, so the resumed function continues right after its
-//   setjmp call with a consistent stack.
+//   and executes `ret`.
 extern "C" void compat_pe_yield(void){
+    int slot = g_pe_cur;
+    if (slot < 0 || slot >= COMPAT_PE_MAX) return;
     g_in_pe_exec = 0;                       // leaving PE execution
-    if (compat_setjmp(&g_pe_ctx) == 0){
+    if (compat_setjmp(&g_pe[slot].ctx) == 0){
         // First time through: park the PE context and return to the kernel.
         // val 1 (not 0) so the resume checkpoint's setjmp returns != 0 and
         // does NOT re-enter the PE-launch branch.
@@ -810,17 +879,36 @@ extern "C" void compat_pe_yield(void){
     g_in_pe_exec = 1;
 }
 
-// Advance the PE by at most `budget` API calls.
+// Called at the top of every yield-capable Win32 API function.
 //
-// The PE runs on its own stack.  Every time it calls into a trampoline
-// and has used up its call budget, the trampoline calls compat_pe_yield(),
-// which parks the PE context and switches back to the kernel.
-// compat_pe_resume() then switches the PE back in.
+// budget == 0 means "yield at the very next opportunity", which is what the
+// synchronous entry path asks for (run to the first natural suspension so
+// the caller sees the windows the PE created).  Otherwise the slice gets
+// `budget` calls before it has to hand the CPU back.
+extern "C" void compat_pe_tick(void){
+    if (!g_in_pe_exec) return;
+    int slot = g_pe_cur;
+    if (slot < 0 || slot >= COMPAT_PE_MAX) return;
+    PeContext* p = &g_pe[slot];
+    if (p->state != PE_STATE_RUNNING) return;
+    p->api_calls++;
+    if (p->budget){
+        p->budget--;
+        if (p->budget) return;               // still inside this slice
+    }
+    compat_pe_yield();
+}
+
+// Advance the PE by at most `budget` yield-capable API calls.
 //
-// This is the cooperative yield that keeps the frame loop -- and hence
-// the AI's view of the world -- alive while the PE runs.
+// The PE runs on its own stack.  Every time it reaches a yield point and has
+// used up its call budget, compat_pe_tick() parks the PE context and
+// switches back to the kernel.  compat_pe_resume() then switches it back in.
+//
+// This is the cooperative yield that keeps the frame loop -- and hence the
+// AI's view of the world -- alive while the PE runs.
 extern "C" int compat_pe_resume(int budget){
-    if (budget <= 0) budget = 1;
+    if (budget < 0) budget = 0;
     if (g_pe_cur < 0) return 0;
     PeContext* p = &g_pe[g_pe_cur];
     if (p->state != PE_STATE_RUNNING) return 0;
@@ -843,12 +931,12 @@ extern "C" int compat_pe_resume(int budget){
             // Switch into the PE: we never return from this call; control
             // comes back via a longjmp into the checkpoint above.
             g_in_pe_exec = 1;
-            compat_fiber_switch(&g_pe_ctx, (uint64_t)(uintptr_t)sp,
+            compat_fiber_switch(&p->ctx, (uint64_t)(uintptr_t)sp,
                                 p->image_base + p->entry_rva);
         } else {
             // ---- resume the parked PE ----
             g_in_pe_exec = 1;
-            compat_longjmp(&g_pe_ctx, 1);
+            compat_longjmp(&p->ctx, 1);
         }
     }
     // We are back: the PE yielded, exited, or faulted.
@@ -971,6 +1059,10 @@ extern "C" void compat_init(void){
         g_pe[i].state = PE_STATE_IDLE;
         g_pe[i].session = 0;
         g_pe[i].last_slot = -1;
+        g_pe[i].started = 0;
+        g_pe[i].stack = 0;      // fresh boot: no session owns a stack yet
+        for (unsigned k = 0; k < sizeof(CompatCtx); k++)
+            ((uint8_t*)&g_pe[i].ctx)[k] = 0;
     }
     if (!g_dummy_pool){
         g_dummy_pool = (uint8_t*)kmalloc(COMPAT_DUMMY_SLOTS * COMPAT_DUMMY_SIZE);

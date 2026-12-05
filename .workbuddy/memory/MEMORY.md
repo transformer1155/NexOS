@@ -31,6 +31,16 @@
 - **TLB 刷新必须写 `mov %0, %%cr3`（AT&T 源,目标）**。写成 `mov %%cr3,%0` 只是读 CR3，TLB 从不刷新，症状是"页表内容经内核读回完全正确，但 CPU 执行的是上一个程序的代码"（dTLB 因写入新建条目所以对，iTLB 留着旧翻译）。`map_in` 里另有逐页 `invlpg`。
 - **验收**：`python3 tools/test_badptr64.py build/os_v2.img` → 期望 `=== BADPTR64 TEST PASS ===`。含 6 个 payload（NULL/LOW/HIGH/KERNEL/UNMAPPED/ring64ok）+ `ringspace` 两空间隔离自测。判据：4 个 `cr2` 互不相同（`0x0/0x1000/0xFFFFFFFFC0000000/0x100000`）、`B_mapped=0`、`RING3_OK_64`/`PID_OK_64`/`exit code 7`。
 
+## Win32 兼容层 D0（协作式 PE）关键事实
+- **调用链**：`win64_run()` 加载完 → `compat_pe_start(entry_rva, base)` → 首片 `compat_pe_resume(1)`（跑到第一个让出点）→ 最多 8 片补齐 → 仍在 RUNNING 就交给 `compat_pump()`（`mforms.cpp:3090` 每帧 `compat_pump(4)`）。
+- **让出点只有 4 类**：`Sleep` / `GetMessageA,W` / `PeekMessageA` / `ExitProcess`，函数体第一行 `PE_TICK()`（`#define PE_TICK() compat_pe_tick()`，非 64 位编译为空）。没有让出点的 PE 就是同步跑完，这是语义边界不是 bug。
+- **`compat_pe_tick` 的 budget 语义**：`budget==0` = 下一个让出点立刻挂起（首片用）；`budget==N` = 过 N 个让出点后挂起。
+- **PE 的寄存器上下文必须每槽一份**（`PeContext.ctx`），原来全局单例 `g_pe_ctx` 让 `COMPAT_PE_MAX=4` 实际只能跑一个。
+- **退出码必须由 naked trampoline 取 eax**：普通 C 函数 prologue 会冲掉 eax，且 `pending_ret` 历史上从无写入点 → 所有 PE 退出码恒 0。
+- **并发保护**：`compat_pe_active()>0` 时 `win64_run` 返回 -8，否则新加载会 `w32_free_image()` 掉挂起 PE 正在执行的镜像。
+- **验收**：`./tools/verify/test_pe_fiber_host.sh`（宿主 g++，1 秒，15 条断言，含两次挂起/恢复点/退出码/无让出点/fault 路径）。
+- **⚠️ 机内未验 + 产品缺口**：64 位 QEMU 启动即 GUI，无串口命令输入；PS/2 鼠标 headless 无法定位；托管壳 `Demo.cs:455 OnKey` 全是单字母热键，**没有运行对话框/终端**，`launch_pe_exe()` 只挂在旧 native 门户桌面。→ **64 位 GUI 目前没有任何路径能调到 `win32_run()`**。用 `sfs_files/hello64.exe`（PE32+，1260 B）可一次跑通，前提是先给个入口。
+
 ## Linux guest（L2）关键事实
 - **guest 内核必须恰好是 `7.2.15+kali-amd64`**（14,545,408 B，`setup_sects=39 payload=20480 init_size=63234048`），因为 `tools/lx/modules/*.ko` 的 vermagic 就是它。用别的内核（如 `linux_root/vmlinuz` 那个 Alpine 6.6.142）会得到 `this_module section size must match` → virtio 全部加载失败 + 跑 `nmi_selftest` 空转 30–200 秒烧穿滴答配额，**看起来像驱动全崩，实际是内核装错**。持久副本在 `tools/lx/kernel/vmlinuz-7.2.15+kali-amd64`（不进 build/），恢复用 `tools/lx/fetch_guest_kernel.sh`（自带指纹校验）。
 - **2-vCPU（`0x5025=1`）Linux guest 已通**（commit `45fe60c`）：关键是 ICR 目的解析——Linux 用 **flat 逻辑目的模式**发 IPI（`ICR[11]=1`，此时 `ICR[19:12]` 是**位图** CPU0=bit0/CPU1=bit1，不是物理 apic id），按物理 id 解析会丢掉全部 INIT/SIPI；另外首次 STARTUP 必须按 **vCPU 下标**匹配（AP 的 LAPIC 对象要等 `lx_start_ap()` 里 `lapic_init(idx,idx)` 之后才存在）。`run_linux_guest_smp_kvm.sh` 19/19 含 `CPU1 came up under Linux`。7 条网络/存储脚本仍默认单 vCPU 是**为了快**（2 vCPU 会翻倍 HLT exits、约三倍墙钟），`LXSMP=1` 可开。

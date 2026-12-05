@@ -160,6 +160,18 @@ typedef struct {
 } CompatIatSnapshot;    // 32 bytes
 
 // ---------------------------------------------------------------------
+//  Context primitive (D0/D4)
+// ---------------------------------------------------------------------
+// Declared here rather than at the bottom of the file because PeContext
+// now carries one per slot: with COMPAT_PE_MAX == 4 sessions but a single
+// global context, a second start() would silently strand the first PE's
+// saved registers.
+typedef struct {
+    uint64_t rbx, rbp, r12, r13, r14, r15;
+    uint64_t rsp, rip;
+} CompatCtx;
+
+// ---------------------------------------------------------------------
 //  PE execution context (D0: the cooperative fiber)
 // ---------------------------------------------------------------------
 // win32_run() used to call the PE entry synchronously, which froze the
@@ -188,6 +200,7 @@ typedef struct {
     uint32_t started;  // 1 once the fiber has been entered at least once
     uint32_t pending_ret; // PE entry's return value
     int32_t  last_slot;// IAT slot of the most recent API call
+    CompatCtx ctx;     // this session's parked registers (yield/resume)
 } PeContext;
 
 #define COMPAT_PE_MAX      4       // concurrent PE sessions
@@ -318,6 +331,18 @@ int      compat_pe_active(void);
 uint32_t compat_pe_session(void);
 int      compat_pe_start(uint64_t entry_rva, uint64_t image_base);
 int      compat_pe_resume(int budget);
+// Called by the Win32 API functions that are safe to yield at (Sleep,
+// GetMessage, PeekMessage, ExitProcess, PostQuitMessage).  No-op unless a
+// PE is actually executing, so the same call sites work in a synchronous
+// "load and run" context too.
+void     compat_pe_tick(void);
+// Reached from the naked entry trampoline with the PE's eax in rdi.
+void     compat_pe_finish(uint64_t retval);
+// 1 while PE code (not the kernel frame loop) is executing.
+int      compat_in_pe(void);
+// PE_STATE_* of the current session, and its exit code once it has ended.
+int      compat_pe_state(void);
+uint64_t compat_pe_retval(void);
 void     compat_health_sample(void);
 void     compat_leak_check(void);
 void     compat_summary(void);
@@ -334,10 +359,7 @@ void compat_attach_volume(CompatReadHook rd, CompatWriteHook wr);
 }
 
 // --- 64-bit setjmp / longjmp (nexos_compat_asm.S) --------------------
-typedef struct {
-    uint64_t rbx, rbp, r12, r13, r14, r15;
-    uint64_t rsp, rip;
-} CompatCtx;
+// CompatCtx is declared near the top of this header (PeContext embeds one).
 
 extern "C" int  compat_setjmp(CompatCtx* c);
 extern "C" void compat_longjmp(CompatCtx* c, int val);

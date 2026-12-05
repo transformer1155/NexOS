@@ -40,6 +40,16 @@ extern "C" int kern_fs_create(const char* name, const unsigned char* data, int l
 #  define W64_EXEC 0
 #endif
 
+// Cooperative PE scheduling (D0).  A yield point is a Win32 API whose
+// semantics already tolerate being suspended: Sleep, the message pump, and
+// process exit.  On a 32-bit build there is no compat layer, so these
+// compile to nothing.
+#if W64_EXEC
+#  define PE_TICK() compat_pe_tick()
+#else
+#  define PE_TICK() ((void)0)
+#endif
+
 // ---------------------------------------------------------------------
 //  Serial debug + host callbacks
 // ---------------------------------------------------------------------
@@ -741,7 +751,7 @@ static uint32_t WINAPI K_GetCurrentProcessId(void){ return 0x0BAD; }
 static uint32_t WINAPI K_GetCurrentThreadId(void){ return 0x0BAE; }
 static uint32_t WINAPI K_GetCurrentProcess(void){ return 0xFFFFFFFFu; }
 static uint32_t WINAPI K_GetTickCount(void){ g_tick += 16; return g_tick; }
-static void     WINAPI K_Sleep(uint32_t ms){ g_tick += ms; }
+static void     WINAPI K_Sleep(uint32_t ms){ PE_TICK(); g_tick += ms; }
 static uint32_t WINAPI K_GetCommandLineA(void){ return (uint32_t)(uintptr_t)(void*)g_cmdline; }
 static uint32_t WINAPI K_GetACP(void){ return 936; }        // GBK
 static uint32_t WINAPI K_GetOEMCP(void){ return 936; }
@@ -757,7 +767,9 @@ static void WINAPI K_ExitProcess(uint32_t code){
     g_quit = true;
     // Return normally: the loader called the entry point and will regain
     // control when it returns.  A real ExitProcess never returns, but we
-    // cannot longjmp out of ring-0 app code safely.
+    // cannot longjmp out of ring-0 app code safely -- the only unwind path
+    // we have is compat_pe_abort, which is for faults.
+    PE_TICK();
 }
 
 // ---------------------------------------------------------------------
@@ -1385,12 +1397,17 @@ static uint32_t WINAPI U_LoadCursorA(uint32_t, const char*){ return 0x902; }
 static int WINAPI U_GetMessageA(W32Msg* m, uint32_t, uint32_t, uint32_t){
     // Deliver a bounded, deterministic message stream: the app paints its
     // window, then receives WM_QUIT so WinMain returns to the loader.
+    //
+    // This is the canonical yield point: a real message loop blocks here,
+    // so suspending the PE at this boundary is exactly what an OS would do.
+    PE_TICK();
     if (m) w_set(m, 0, sizeof(*m));
     if (g_quit || ++g_getmsg_n > 2) return 0;
     if (m){ m->message = 0x0113; m->hwnd = 0; }   // WM_TIMER, harmless
     return 1;
 }
 static int WINAPI U_PeekMessageA(W32Msg* m, uint32_t, uint32_t, uint32_t, uint32_t){
+    PE_TICK();
     if (m) w_set(m, 0, sizeof(*m));
     return 0;
 }
@@ -2184,6 +2201,13 @@ static int win64_run(const char* filename, const char* args, int info_only){
     for (int i=0;i<W32_MAX_DC;i++)      g_dc[i].used  = false;
     for (int i=0;i<W32_MAX_OBJ;i++)     g_obj[i].used = false;
 
+    // A suspended PE still owns the previous session's image (g_image) and
+    // its own stack.  Loading another one would free that image under a live
+    // PE, so refuse until the frame loop finishes the current session.
+    if (compat_pe_active() > 0){
+        rep("  -> a PE session is still running; refusing to load another\n");
+        return -8;
+    }
     if (!filename || !g_reader) return -1;
     w_ncpy(g_modpath, filename, 64);
     g_cmdline[0] = 0;
@@ -2397,27 +2421,77 @@ static int win64_run(const char* filename, const char* args, int info_only){
     }
     g_apool_use = 0;
 
-    rep("  Executing 64-bit entry point...\n");
-    w32_serial("[WIN64] calling PE32+ entry at ");
+    // ---- hand the image to the cooperative compat layer (D0) ----------
+    // The PE no longer runs to completion inside this call.  It becomes a
+    // fiber on its own stack and gets one slice: that slice lasts until the
+    // first API it is safe to suspend at (Sleep / GetMessage / PeekMessage /
+    // ExitProcess) or until the entry returns.
+    //
+    // Why one slice and not zero: a Win32 program creates and shows its
+    // windows *before* it enters the message loop, so by the time we suspend
+    // at the first GetMessage the window list is already populated.  Callers
+    // that surface windows right after win32_run() (gui_launch_win32) keep
+    // working unchanged.  A program with no yield point simply runs to
+    // completion, exactly as it did before -- cooperative scheduling can
+    // only suspend code that offers a suspension point.
+    int sess = compat_pe_start((uint64_t)entry_rva,
+                               (uint64_t)(uintptr_t)g_base);
+    if (sess <= 0){
+        rep("  -> compat layer refused the session (no free slot or stack)\n");
+        w32_free_image();
+        return -7;
+    }
+    w32_serial("[WIN64] PE session ");
+    w32_serial_hex64((uint64_t)(uint32_t)sess);
+    w32_serial(" entry at ");
     w32_serial_hex64((uint64_t)(uintptr_t)(g_base + entry_rva));
     w32_serial("\n");
+    rep("  Session        : "); rep_num((uint32_t)sess);
+    rep(" (cooperative; first slice runs to the first suspend point)\n");
 
-    typedef int (WINAPI *Entry64)(void);   // WINAPI == ms_abi on x86-64
-    Entry64 fn = (Entry64)(void*)(g_base + entry_rva);
-    int rc = fn();
-    w32_serial("[WIN64] PE32+ entry returned rc=");
-    w32_serial_hex64((uint64_t)(uint32_t)rc);
-    w32_serial("\n");
-    rep("  Exit code      : "); rep_num((uint32_t)(g_quit ? g_exitcode : rc)); rep("\n");
+    compat_pe_resume(1);            // 1 == suspend at the first yield point
 
-    if (g_con_len){
-        rep("--- console output ---\n");
-        rep(g_con);
-        if (g_con[g_con_len-1] != '\n') rep("\n");
+    // Then let it finish here if it only needed a couple of suspensions.
+    // A program whose message loop is bounded (every PE we ship ends after
+    // three GetMessage calls) completes inside this call, so the console
+    // report and exit code below stay meaningful and the terminal command
+    // path -- which has no per-frame pump -- never hangs.  A genuinely
+    // long-running PE stops after MAX_SLICES and is left to the frame loop.
+    const int MAX_SLICES = 8;
+    int slices = 1;
+    while (compat_pe_state() == PE_STATE_RUNNING && slices < MAX_SLICES){
+        compat_pe_resume(64);
+        slices++;
     }
-    int wins = 0;
-    for (int i = 0; i < W32_MAX_WINDOWS; i++) if (g_win[i].used) wins++;
-    rep("  Windows created: "); rep_num((uint32_t)wins); rep("\n");
+
+    const int st = compat_pe_state();
+    if (st == PE_STATE_EXITED || st == PE_STATE_ABORTED){
+        int rc = (int)compat_pe_retval();
+        if (g_quit) rc = g_exitcode;
+        w32_serial(st == PE_STATE_EXITED ? "[WIN64] PE session exited rc="
+                                         : "[WIN64] PE session aborted rc=");
+        w32_serial_hex64((uint64_t)(uint32_t)rc);
+        w32_serial("\n");
+        rep(st == PE_STATE_EXITED ? "  State          : exited\n"
+                                  : "  State          : aborted by a fault (kernel survived)\n");
+        rep("  Exit code      : "); rep_num((uint32_t)rc); rep("\n");
+
+        if (g_con_len){
+            rep("--- console output ---\n");
+            rep(g_con);
+            if (g_con[g_con_len-1] != '\n') rep("\n");
+        }
+        int wins = 0;
+        for (int i = 0; i < W32_MAX_WINDOWS; i++) if (g_win[i].used) wins++;
+        rep("  Windows created: "); rep_num((uint32_t)wins); rep("\n");
+    } else {
+        // Suspended: the frame loop owns it from here (compat_pump()).
+        w32_serial("[WIN64] PE session suspended; frame loop continues it\n");
+        rep("  State          : suspended (the frame loop resumes it each frame)\n");
+        int wins = 0;
+        for (int i = 0; i < W32_MAX_WINDOWS; i++) if (g_win[i].used) wins++;
+        rep("  Windows so far : "); rep_num((uint32_t)wins); rep("\n");
+    }
     return 0;
 }
 #endif
