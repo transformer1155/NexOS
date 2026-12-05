@@ -62,6 +62,11 @@ extern "C" svc_fn svc_lookup(const char* name);
 #include "ttf_render.h"     // hardened TTF engine (validated + LRU cached)
 #endif
 
+// FreeType glyph-cache counters (font_engine.cpp).  Declared here because a
+// linkage specification is not allowed at block scope.
+extern "C" void font_engine_glyph_stats(int* glyphs, int* hits,
+                                        int* misses, int* atlas_pages);
+
 #if defined(__x86_64__)
 // Background GGUF decode job (owned by kernel64.cpp).  The managed AiChat
 // window arms it and polls the text; the overlay pass advances a few layers
@@ -7171,6 +7176,26 @@ struct Win11Desktop {
             fps_t0 = now_ms;
             fps_frames = 0;
             telem_frame_end(perf_dmgpx);
+            // One-shot: prove the GUI text path is served by the FreeType
+            // engine rather than the baked bitmap fonts.  glyphs=0 means the
+            // engine was never asked for a GUI glyph.
+            {
+                static int font_stats_done = 0;
+                if (!font_stats_done) {
+                    int fgc = 0, fhit = 0, fmiss = 0, fatl = 0;
+                    font_engine_glyph_stats(&fgc, &fhit, &fmiss, &fatl);
+                    font_stats_done = 1;
+                    serial_puts("[K64-FONT] engine serving GUI: glyphs=");
+                    serial_putdec(fgc);
+                    serial_puts(" hits=");
+                    serial_putdec(fhit);
+                    serial_puts(" misses=");
+                    serial_putdec(fmiss);
+                    serial_puts(" atlas=");
+                    serial_putdec(fatl);
+                    serial_puts("\n");
+                }
+            }
         }
     }
 

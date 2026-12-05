@@ -629,43 +629,107 @@ void font_engine_shutdown(void) {
 }
 
 /* ---- Backward compatibility shims for existing code ----------------- */
+/*  gui_legacy.cpp / gfx_draw.inc still call the font_vec.c API
+ *  (vec_init/ready/glyph/advance/set_dpr/last_err).  These are the *only*
+ *  definitions of those symbols now: kernel64.cpp used to forward them to
+ *  fontvec.drv, but that made the FreeType+HarfBuzz engine dead code -- the
+ *  GUI kept rasterising through stb_truetype and the baked bitmap fonts.
+ *
+ *  IMPORTANT: these must have C linkage.  They were previously declared
+ *  without extern "C" here (C++ mangled names), so the C definitions in
+ *  kernel64.cpp shadowed them and nothing ever reached this file.
+ *
+ *  A single codepoint has no shaping to do, so use FreeType's charmap +
+ *  glyph slot directly.  font_engine_shape() would also work for ASCII but
+ *  it parses the codepoint as UTF-8, which is wrong for U+0080 and above. */
 
-const uint8_t* vec_glyph(uint32_t cp, int px, int* w, int* h, int* xoff, int* yoff) {
-    /* This maintains the old font_vec.c API */
-    if (!g_engine_ready) return NULL;
+static CachedGlyph* engine_glyph_for(uint32_t cp, int px) {
+    if (!g_engine_ready || g_face_count <= 0) return NULL;
 
-    FontDescription desc = g_default_font;
-    ShapedRun* run = font_engine_shape((char*)&cp, 4, px, &desc, 0);
-    if (!run || run->num_glyphs == 0) return NULL;
+    FontFace* ff = &g_faces[0];
+    FT_UInt glyph_index = FT_Get_Char_Index(ff->ft_face, cp);
+    if (!glyph_index) return NULL;
 
-    GlyphInfo* gi = &run->glyphs[0];
-    *w = gi->metrics.w;
-    *h = gi->metrics.h;
-    *xoff = gi->metrics.xo;
-    *yoff = gi->metrics.yo;
-
-    /* Find bitmap in cache */
-    FontFace* ff = g_face_count > 0 ? &g_faces[0] : NULL;
-    if (!ff) return NULL;
-    unsigned int key = glyph_key(ff->face_id, gi->codepoint, px);
+    unsigned int key = glyph_key(ff->face_id, glyph_index, px);
     CachedGlyph* cg = cache_lookup(key);
-    if (!cg) { cg = cache_insert(ff->ft_face, ff->face_id, gi->codepoint, px); if (cg) render_glyph_to_cache(cg); }
-    if (!cg || !cg->bitmap) return NULL;
+    if (!cg) {
+        cg = cache_insert(ff->ft_face, ff->face_id, glyph_index, px);
+        if (cg) render_glyph_to_cache(cg);
+    }
+    return cg;
+}
 
+extern "C" const uint8_t* vec_glyph(uint32_t cp, int px,
+                                    int* w, int* h, int* xoff, int* yoff) {
+    CachedGlyph* cg = engine_glyph_for(cp, px);
+    if (!cg || !cg->bitmap) {
+        if (w) *w = 0;
+        if (h) *h = 0;
+        if (xoff) *xoff = 0;
+        if (yoff) *yoff = 0;
+        return NULL;
+    }
+    if (w) *w = cg->metrics.w;
+    if (h) *h = cg->metrics.h;
+    if (xoff) *xoff = cg->metrics.xo;
+    if (yoff) *yoff = cg->metrics.yo;
     return cg->bitmap;
 }
 
-int vec_advance(uint32_t cp, int px) {
-    if (!g_engine_ready) return px;
-    FontDescription desc = g_default_font;
-    ShapedRun* run = font_engine_shape((char*)&cp, 4, px, &desc, 0);
-    if (!run || run->num_glyphs == 0) return px;
-    return run->glyphs[0].metrics.advance;
+extern "C" int vec_advance(uint32_t cp, int px) {
+    /* Fast path: the GUI measures every ASCII character of every string on
+     * every frame.  Once the engine serves the 16px cell this turned into a
+     * linear glyph-cache scan per character (~1M lookups/frame at 1280x720),
+     * which cost several fps.  ASCII advances are a pure function of
+     * (codepoint, px), so memoise them in a tiny table. */
+    static int adv_px = -1;
+    static int adv_tab[128];
+    if (cp < 128) {
+        if (adv_px != px) {
+            for (int i = 0; i < 128; i++) adv_tab[i] = -1;
+            adv_px = px;
+        }
+        int cached = adv_tab[cp];
+        if (cached >= 0) return cached;
+        CachedGlyph* cg = engine_glyph_for(cp, px);
+        int adv = (cg && cg->bitmap) ? cg->metrics.advance : 0;
+        if (adv <= 0) adv = px * 3 / 5;
+        adv_tab[cp] = adv;
+        return adv;
+    }
+
+    CachedGlyph* cg = engine_glyph_for(cp, px);
+    int adv = (cg && cg->bitmap) ? cg->metrics.advance : 0;
+    if (adv <= 0) adv = px * 3 / 5;   /* same fallback ratio as the GUI */
+    return adv;
 }
 
-int vec_ready(void) { return g_engine_ready; }
+extern "C" int vec_ready(void) {
+    return (g_engine_ready && g_face_count > 0) ? 1 : 0;
+}
 
-int vec_init(int (*read_file)(int, const char*, uint8_t*, int)) {
-    /* For backward compat - just init engine with default font dir */
-    return font_engine_init("/fonts");
+extern "C" int vec_init(int (*read_file)(int, const char*, uint8_t*, int)) {
+    (void)read_file;   /* the engine reads fonts through font_kernel_shim */
+    if (g_engine_ready) return 0;
+    return font_engine_init(g_font_dir[0] ? g_font_dir : "/fonts");
+}
+
+extern "C" void vec_set_dpr(int factor) {
+    (void)factor;      /* FreeType renders at the exact pixel size */
+}
+
+extern "C" void vec_last_err(int* code, int* got, int* stb) {
+    if (code) *code = g_engine_ready ? 0 : -1;
+    if (got)  *got  = g_face_count;
+    if (stb)  *stb  = 0;
+}
+
+/* Boot-time proof that the GUI is actually being served by this engine,
+ * not by the baked bitmap fonts.  Reported once from the FPS block. */
+extern "C" void font_engine_glyph_stats(int* glyphs, int* hits,
+                                        int* misses, int* atlas_pages) {
+    if (glyphs) *glyphs = g_glyph_count;
+    if (hits) *hits = g_cache_hits;
+    if (misses) *misses = g_cache_misses;
+    if (atlas_pages) *atlas_pages = g_atlas_count;
 }

@@ -287,6 +287,33 @@ plugin_core kernel selftest: 21 passed, 0 failed
 
 ---
 
+### M-010 · 2026-12-05 10:20 · plugin-core → all
+**主题：** 修正 M-009 的遗漏：字体引擎已链接但没进 GUI 绘制路径
+
+**结论：** M-009 只证明了 `font_engine` 能初始化、能 shape，但 GUI 实际绘制仍走旧路径 —— 桌面 16px ASCII 命中烘焙位图 `afont_alpha`，CJK 走 `vec_*` → `fontvec.drv`（stb_truetype）。`font_engine.cpp` 里那套 `vec_*` 兼容 shim 因为没有 `extern "C"`，被 `kernel64.cpp` 的同名 C 符号遮蔽，从未被调用。所以画面上字体和以前完全一样。
+
+修复（本次占用以下文件）：
+
+- `src/gui/font_engine.cpp`：`vec_init/ready/glyph/advance/set_dpr/last_err` 改为真正的 `extern "C"` 定义，单码位直接用 `FT_Get_Char_Index` + 内部 glyph cache（不再把 `uint32_t` 当 UTF-8 喂给 HarfBuzz）；新增只读统计 `font_engine_glyph_stats()`。
+- `.attic64/kernel64.cpp`：删除转发到 `fontvec.drv` 的 `vec_*` shim 及其 `FontVecApi` 绑定，避免重复符号。
+- `src/gui/gfx_draw.inc`：`draw_char` 在 `vec_ready()` 时跳过烘焙位图，16px 也走 FreeType；空字形（空格）的 advance 也取 `vec_advance`，避免列宽漂移。
+- `src/gui/gui_legacy.cpp`：FPS 块加一次性 `[K64-FONT] engine serving GUI: glyphs/hits/misses/atlas` 打印，作为"引擎真的在服务 GUI"的判据。
+
+**状态：** ✅ 已验
+**占用：** none
+
+**验证证据（镜像 `build/os_v2.img`，串口 `build/qemu_serial_font3.log`）：**
+```
+[K64-FONT] engine vec_init rc=0 ready=1
+[K64-FONT] engine serving GUI: glyphs=125 hits=1107800 misses=125 atlas=0
+[FPS] 11 fps
+```
+`glyphs=125` / `hits=1,107,800` 表示 GUI 每帧文字测量/绘制确实经 `vec_advance`/`vec_glyph` 进入 FreeType 缓存；旧路径下这个数字恒为 0。截图 `build/qemu_screen_font.png` 与旧图 `build/qemu_screen_font_before.png` 字距/字形已不同（同字体家族 `Microsoft YaHei UI`，引擎换成 FreeType）。
+
+后续修正：`text_width()` 与 `draw_char()` 统一用 `vec_advance`；`vec_advance` 对 ASCII 增加按 (cp,px) 的记忆表，避免每帧每字符线性扫缓存（实测命中 45 万→110 万但帧率从 10–11 掉到 8，记忆化后回到 9）。
+
+---
+
 ## 7. 决策记录
 
 | ID | 日期 | 决定 | 理由 | 可推翻条件 |

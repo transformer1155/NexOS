@@ -132,8 +132,11 @@ inline int Graphics::draw_char(int x, int y, char ch, Color fg, Color bg) {
 
         // (0) Native 16x16 8-bit-alpha bitmap (uniform with the CJK 24x24
         //     bitmap).  Grayscale-blended (alpha, not binary) so glyph edges
-        //     are anti-aliased; preferred at the default 16px size.
-        if (g_font_mode != 0 && g_font_px == AFONT_H &&
+        //     are anti-aliased; preferred at the default 16px size -- unless
+        //     the FreeType engine is ready, in which case the vector path (1)
+        //     is preferred at every size (including 16px) so the GUI text is
+        //     actually rasterised by the linked-in font engine.
+        if (g_font_mode != 0 && !vec_ready() && g_font_px == AFONT_H &&
             c >= AFONT_FIRST && c < AFONT_FIRST + AFONT_COUNT) {
             int idx = c - AFONT_FIRST;
             const uint8_t* g = afont_alpha[idx];
@@ -187,6 +190,13 @@ inline int Graphics::draw_char(int x, int y, char ch, Color fg, Color bg) {
                 int adv = vec_advance(c, g_font_px);
                 (void)cached;
                 return adv > 0 ? adv : (w + 1);
+            }
+            // Blank / unmapped glyph (e.g. space): no ink to blit, but the
+            // advance still has to match vec_advance() so layout columns do
+            // not drift away from the measured text width.
+            if (vec_ready()) {
+                int adv = vec_advance(c, g_font_px);
+                if (adv > 0) return adv;
             }
         }
 
@@ -489,7 +499,12 @@ inline int Graphics::text_width(const char* s) {
                 continue;
             }
             if (c < 0x80) {
-                if (g_font_mode != 0 && g_font_px == AFONT_H &&
+                // Match draw_char(): once the FreeType engine is ready the
+                // vector advance is authoritative at every size, including the
+                // 16px AFONT cell.  Measuring with afont_adv while drawing
+                // with FreeType made labels wider than their reserved box, so
+                // the desktop icon captions were silently clipped.
+                if (g_font_mode != 0 && !vec_ready() && g_font_px == AFONT_H &&
                     c >= AFONT_FIRST && c < AFONT_FIRST + AFONT_COUNT)
                     line_width += afont_adv[c - AFONT_FIRST];
                 else

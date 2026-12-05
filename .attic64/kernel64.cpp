@@ -8588,71 +8588,14 @@ extern "C" const char* nexos_fs_drv_name(int idx){
     return 0;
 }
 
-// ---- font_vec forwarding shims ---------------------------------------
-//  The vector rasteriser is no longer linked in: it arrives as
-//  fontvec.drv.  gui.cpp's call sites are unchanged, and when the driver is
-//  absent (or its TTF failed to load) every entry reports "not ready", so
-//  gui.cpp takes the baked bitmap-font path.  That is the required
-//  graceful degradation -- never a fault, never a blank screen.
-typedef struct FontVecApi {
-    int  (*init)(int (*read_file)(int, const char*, uint8_t*, int));
-    int  (*ready)(void);
-    const uint8_t* (*glyph)(uint32_t, int, int*, int*, int*, int*);
-    int  (*advance)(uint32_t, int);
-    void (*set_dpr)(int);
-    void (*last_err)(int*, int*, int*);
-} FontVecApi;
-
-static const FontVecApi* g_vec_api = 0;
-
-// Recover the table the driver published in DriverHeader.reserved[0..1].
-static void vec_api_bind(void){
-    if (g_vec_api) return;
-    const DriverHeader* h = driver_find("fontvec");
-    if (!h) { return; }                       // driver not loaded: bitmap font
-    uintptr_t p = (uintptr_t)h->reserved[0] | ((uintptr_t)h->reserved[1] << 32);
-    if (!p) { return; }
-    g_vec_api = (const FontVecApi*)p;
-    serial_puts("[GUI] fontvec driver bound\n");
-}
-
-extern "C" int vec_ready(void){
-    vec_api_bind();
-    if (!g_vec_api || !g_vec_api->ready) return 0;
-    return g_vec_api->ready() ? 1 : 0;
-}
-
-extern "C" int vec_init(int (*read_file)(int, const char*, uint8_t*, int)){
-    vec_api_bind();
-    if (!g_vec_api || !g_vec_api->init) return -1;
-    return g_vec_api->init(read_file);
-}
-
-extern "C" const uint8_t* vec_glyph(uint32_t cp, int px, int* w, int* h,
-                                     int* xoff, int* yoff){
-    vec_api_bind();
-    if (!g_vec_api || !g_vec_api->glyph) return 0;
-    return g_vec_api->glyph(cp, px, w, h, xoff, yoff);
-}
-
-extern "C" int vec_advance(uint32_t cp, int px){
-    vec_api_bind();
-    if (!g_vec_api || !g_vec_api->advance) return px;   // same fallback as font_vec.c
-    return g_vec_api->advance(cp, px);
-}
-
-extern "C" void vec_set_dpr(int factor){
-    vec_api_bind();
-    if (g_vec_api && g_vec_api->set_dpr) g_vec_api->set_dpr(factor);
-}
-
-extern "C" void vec_last_err(int* code, int* got, int* stb){
-    vec_api_bind();
-    if (g_vec_api && g_vec_api->last_err) { g_vec_api->last_err(code, got, stb); return; }
-    if (code) *code = -1;                 // -1: no rasteriser at all
-    if (got)  *got  = 0;
-    if (stb)  *stb  = 0;
-}
+// ---- font_vec compatibility API --------------------------------------
+//  vec_init/ready/glyph/advance/set_dpr/last_err are defined by
+//  src/gui/font_engine.cpp (extern "C") and rasterise through FreeType.
+//  They used to live here as forwarding shims to the hot-loaded
+//  fontvec.drv (stb_truetype); that kept the linked-in FreeType engine
+//  dead code, because these C definitions shadowed the engine's mangled
+//  ones.  fontvec.drv may still be loaded (driver scan), but the GUI text
+//  path no longer routes through it.
 
 // =====================================================================
 //  AMD-V (SVM) bring-up, in-kernel  (Option C)
@@ -16609,19 +16552,17 @@ extern "C" void kmain64(){
     if(g_vbe_active){
         register_gui_callbacks();
 
-        // ---- Bring the vector rasteriser up as soon as SFS reads are ---------
-        // ---- available, and log the outcome.                            -----
-        //  The rasteriser now lives in fontvec.drv: vec_init() goes through
-        //  the vec_* shims -> driver_find("fontvec") -> the driver's own
-        //  font_vec.c, which reads msyh.ttf out of SFS with the callback we
-        //  hand it.  Doing it here (instead of waiting for gui_init's font
-        //  section, which first loads the multi-megabyte BAKED bitmaps) means
-        //  the vector path is exercised and reported even if the legacy bitmap
-        //  loads are slow or skipped, and gui_init's own vec_init() then just
-        //  returns 0 immediately (font_vec.c is idempotent).
+        // ---- Bring the font engine up as soon as SFS reads are available ----
+        //  vec_init() is now defined by src/gui/font_engine.cpp and rasterises
+        //  with FreeType + HarfBuzz (the vec_* API is kept so gui_legacy.cpp
+        //  does not change).  Doing it here (instead of waiting for gui_init's
+        //  font section, which first loads the multi-megabyte BAKED bitmaps)
+        //  means the vector path is exercised and reported even if the legacy
+        //  bitmap loads are slow or skipped, and gui_init's own vec_init()
+        //  then just returns 0 immediately (font_engine_init is idempotent).
         {
             int vr = vec_init(k64_read_file_cb);
-            serial_puts("[K64-FONT] driver vec_init rc=");
+            serial_puts("[K64-FONT] engine vec_init rc=");
             serial_puts_dec(vr);
             serial_puts(" ready=");
             serial_puts_dec(vec_ready());
