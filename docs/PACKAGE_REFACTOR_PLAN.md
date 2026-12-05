@@ -194,6 +194,12 @@ i64  sys_pkg_events(PkgEvent* out, int max);
 - **验收**：基线报告 + ABI 文档 + 空壳 `PACKAGE_MODE` 构建通过（行为与旧版一致）。
 
 ### P1 · 显示服务与 native 包装载（2–3 周）
+
+> **P1a 交付记录（2026-12-05）：** 包执行层已真机跑通 ——
+> - `src/pkg/pkgexec.{h,cpp}`：SFS 注册表（`packages.man` ← manifest 树生成）+ 同步生命周期 + 0x0100 号段处理器（`PKG_LIST` 可用，win/surface/ev 留给 P1b）
+> - shell 命令 `pkgs list | pkgs run <id>`；`nexos.app.hello` 经注册表启动、在 ring3 跑完干净退出（`PKGEXEC TEST PASS`，rc=0x42）
+> - 容量：kernel64.bin 2,713,072 B（333 spare sectors）；`k64 undefined: 0`
+> - 待 Stage 22：`sys64_dispatch` 挂接 0x0100 段（3 行）、导出 `user64_run_blob`（拿真实 rc）——频道 M-021
 - 从 `gui_legacy.cpp` 抽出：surface 分配、窗口 z-order、damage 合成、输入队列、裁剪。
 - 建立 `win/surface/event` C ABI；实现 `hello` native 包（画一个窗口 + 响应按键）。
 - `plugin_core` 接入窗口能力位 `GUI_WINDOW`；未签名包不能拿 framebuffer。

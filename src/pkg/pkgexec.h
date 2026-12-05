@@ -1,0 +1,66 @@
+// =====================================================================
+//  pkgexec.h -- package execution layer (P1a of the all-packages plan)
+// ---------------------------------------------------------------------
+//  Owns:
+//    * the SFS-side package registry (sfs_files/packages.man, generated
+//      by tools/pkg/gen_packages_man.py from packages/*/manifest.json)
+//    * the package capability table (NEX_CAP_* bits, include/nexos/abi_v1.h)
+//    * the 0x0100 package syscall segment handlers (pkg_syscall), wired
+//      into sys64_dispatch by the Stage 22 owner (channel M-019/M-020)
+//    * the synchronous package lifecycle (pkgexec_run) until a
+//      scheduler exists
+//
+//  NOT owned here: the int 0x80 gate, Sys64Regs, the core syscall
+//  numbers, the per-process address spaces (user64.cpp / entry64.asm,
+//  Stage 22).  pkgexec consumes them and never re-implements them.
+// =====================================================================
+#ifndef NEXOS_PKGEXEC_H
+#define NEXOS_PKGEXEC_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define PKGEXEC_MAX_PACKAGES 16
+#define PKGEXEC_ID_MAX       64
+#define PKGEXEC_NAME_MAX     64
+#define PKGEXEC_ENTRY_MAX    32
+
+typedef struct PkgExecInfo {
+    char     id[PKGEXEC_ID_MAX];      // bundle id, e.g. nexos.app.hello
+    char     name[PKGEXEC_NAME_MAX];  // display name
+    char     entry[PKGEXEC_ENTRY_MAX];// flat SFS file name of the entry blob
+    uint32_t caps;                    // NEX_CAP_* mask
+    uint32_t runtime;                 // NEX_RUNTIME_*
+    uint32_t boot;                    // 1 = part of the boot set
+} PkgExecInfo;
+
+/* Parse sfs_files/packages.man.  Safe to call once at boot; later calls
+ * are no-ops.  Never throws - a missing or malformed registry leaves
+ * the table empty and the system fully functional. */
+void pkgexec_init(void);
+
+/* Registry queries (kernel-side, e.g. for shell commands). */
+int  pkgexec_count(void);
+int  pkgexec_list(PkgExecInfo* out, int max);
+int  pkgexec_find(const char* id, PkgExecInfo* out);   // 0 = ok
+
+/* Synchronous run: load the entry blob through the Stage 22 probe path
+ * and execute it in ring 3.  Returns the payload exit code when the
+ * user64 export provides one, -1 otherwise (interim). */
+long pkgexec_run(const char* id);
+
+/* The 0x0100 package syscall segment.  Called from sys64_dispatch for
+ * NEX_SYS base range requests; runs while the CALLING package's CR3 is
+ * current (synchronous model), so user-window pointers may be
+ * dereferenced after a range check - exactly like the core SYS_WRITE
+ * handler does.  Returns the value for rax (negative = -NEX_E*). */
+int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NEXOS_PKGEXEC_H */

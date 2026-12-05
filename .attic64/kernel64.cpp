@@ -6853,8 +6853,78 @@ static void cmd_sudo(const char* args){
 }
 // ring-3 probe command (user64.cpp): runs a flat 64-bit blob in ring 3
 extern "C" void cmd_probe64(const char* args);
+extern "C" void pkgexec_init(void);
+extern "C" long pkgexec_run(const char* id);
+extern "C" int  pkgexec_count(void);
+extern "C" int  pkgexec_list(void* out, int max);
+extern "C" int  pkgexec_find(const char* id, void* out);
 // per-process address space selftest (user64.cpp): two spaces, one page
 extern "C" void cmd_ringspace(const char* args);
+
+// ---- pkg shell command: list / run packages from the pkgexec registry ----
+static void cmd_pkgs(const char* args){
+    if (!args || !args[0] || !strcmp_(args, "list")){
+        int n = pkgexec_count();
+        char num[16];
+        int  v = n; int k = 0;
+        if (!v) num[k++] = '0';
+        char tmp[16]; int t = 0;
+        while (v){ tmp[t++] = (char)('0' + v % 10); v /= 10; }
+        while (t) num[k++] = tmp[--t];
+        num[k] = 0;
+        term.write("packages: "); term.write(num);
+        term.write(" (from sfs_files/packages.man)\n");
+        if (n > 0){
+            static unsigned char buf[8 * sizeof(long long)]; // >= 8 entries
+            n = pkgexec_list(buf, 8);
+            // PkgExecInfo layout: id[64] name[64] entry[32] u32 u32 u32
+            const int STRIDE = 64 + 64 + 32 + 12;
+            for (int i = 0; i < n; i++){
+                const char* id    = (const char*)(buf + i * STRIDE);
+                const char* name  = id + 64;
+                const char* entry = name + 64;
+                unsigned int caps = *(const unsigned int*)(entry + 32);
+                term.write("  ");
+                term.write(id);
+                term.write("  entry=");
+                term.write(entry);
+                term.write("  caps=0x");
+                static const char hx[] = "0123456789ABCDEF";
+                char out[9];
+                for (int b = 0; b < 8; b++)
+                    out[b] = hx[(caps >> ((7 - b) * 4)) & 0xF];
+                out[8] = 0;
+                term.write(out);
+                term.write("  ");
+                term.write(name);
+                term.write("\n");
+            }
+        }
+        term.write("usage: pkg list | pkg run <bundle-id>\n");
+        return;
+    }
+    if (args[0] == 'r' && args[1] == 'u' && args[2] == 'n' &&
+        (args[3] == ' ' || args[3] == 0)){
+        const char* id = args + 3;
+        while (*id == ' ') id++;
+        if (!id[0]){ term.write("pkg run: missing bundle id\n"); return; }
+        long rc = pkgexec_run(id); // pkgs run
+        if (rc == -2){ term.write("pkg run: no such package\n"); return; }
+        if (rc == -38){ term.write("pkg run: runtime not executable in P1a\n"); return; }
+        term.write("pkgs run: payload finished (rc=");
+        char r[24]; int v = (int)rc; int k = 0;
+        if (v < 0){ r[k++] = '-'; v = -v; }
+        char tmp[16]; int t = 0;
+        if (!v) tmp[t++] = '0';
+        while (v){ tmp[t++] = (char)('0' + v % 10); v /= 10; }
+        while (t) r[k++] = tmp[--t];
+        r[k] = 0;
+        term.write(r);
+        term.write(")\n");
+        return;
+    }
+    term.write("usage: pkg list | pkg run <bundle-id>\n");
+}
 
 static void cmd_perm(const char* args){
     if(args[0] == 'r'){ perm_reset(); term.write("All remembered permission grants cleared.\n"); return; }
@@ -7276,6 +7346,7 @@ static void run_command(const char* line){
     else if(!strcmp_(cmd,"sudo"))    cmd_sudo(args);
     else if(!strcmp_(cmd,"probe64")) cmd_probe64(args);
     else if(!strcmp_(cmd,"ringspace")) cmd_ringspace(args);
+    else if(!strcmp_(cmd,"pkgs"))    cmd_pkgs(args);
     else if(!strcmp_(cmd,"perm"))    cmd_perm(args);
     else { term.write("Unknown command: "); term.write(cmd);
            term.write("  (Type 'help' for available commands)\n"); }
@@ -16484,6 +16555,12 @@ extern "C" void kmain64(){
         pkgmgr_list(buf, sizeof(buf));
         serial_puts("[K64-PKG] Installed packages:\n");
         serial_puts(buf);
+    }
+
+    // ---- Package execution layer (pkgexec, all-packages refactor) ----
+    {
+        serial_puts("[K64-PKEXEC] Initializing package registry...\n");
+        pkgexec_init();
     }
 
     // ---- AMD-V (SVM) bring-up, in-kernel (Option C) -------------------

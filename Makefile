@@ -2067,6 +2067,17 @@ ifeq ($(K64_PLUGIN_CORE),1)
 KERNEL64_OBJS += $(BUILD)/plugin_core64.o $(BUILD)/plugin_bridge64.o $(BUILD)/malicious64.o
 endif
 
+# ---- Package execution layer (P1a of the all-packages refactor) ----
+#  pkgexec: SFS package registry (packages.man, generated from
+#  packages/*/manifest.json) + the 0x0100 package syscall segment
+#  handlers + the synchronous package lifecycle.  It CONSUMES the
+#  Stage 22 ring-3 assets (gate / Sys64Regs / spaces) and owns none of
+#  them.  See include/nexos/abi_v1.h and docs/PACKAGE_REFACTOR_PLAN.md.
+KERNEL64_OBJS += $(BUILD)/pkgexec64.o
+
+$(BUILD)/pkgexec64.o: src/pkg/pkgexec.cpp src/pkg/pkgexec.h include/nexos/abi_v1.h | $(BUILD)
+	$(CC64) $(CXX64FLAGS) -I src/pkg -I include -c src/pkg/pkgexec.cpp -o $@
+
 $(BUILD)/kernel64.elf: $(KERNEL64_OBJS) $(BUILD)/libfreetype.a $(BUILD)/libharfbuzz.a .attic64/linker64.ld | $(BUILD)
 	$(LD64) $(LDFLAGS64) -o $@ $(KERNEL64_OBJS) $(KERNEL64_LIBS)
 

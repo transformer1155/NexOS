@@ -41,8 +41,8 @@ CAPS = {
 RUNTIMES = {"managed", "native", "service"}
 RUNTIME_SUFFIX = {
     "managed": (".mex",),
-    "native": (".drv", ".elf"),
-    "service": (".mex", ".drv", ".elf"),
+    "native": (".drv", ".elf", ".bin"),
+    "service": (".mex", ".drv", ".elf", ".bin"),
 }
 
 errors = []
