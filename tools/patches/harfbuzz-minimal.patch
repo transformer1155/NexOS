@@ -1,0 +1,52 @@
+--- a/meson.build
++++ b/meson.build
+@@ -1,6 +1,12 @@
+ project('harfbuzz', 'c', 'cpp',
+   version: '8.5.0',
+   license: 'MIT',
+   default_options: [
++    'default_library=static',
++    'c_std=c11',
++    'cpp_std=c++11',
++    'werror=false',
++    'b_lto=false',
++    'b_pie=false',
+   ])
+
+ # Version for shared library
+@@ -100,6 +106,15 @@ cc = meson.get_compiler('c')
+ # Dependencies
+
++# NexOS minimal build: force disable optional dependencies
++icu_dep = dependency('icu-uc', required: false)
++icu_dep = dependency('', required: false)
++gobject_dep = dependency('gobject-2.0', required: false)
++cairo_dep = dependency('cairo', required: false)
++graphite2_dep = dependency('graphite2', required: false)
++chafa_dep = dependency('chafa', required: false)
++
+ freetype_dep = dependency('freetype2', required: get_option('freetype') != 'disabled')
+
+ # Core library sources
+@@ -180,6 +195,10 @@ hb_lib = library(
+     'src/hb-ot-font.cc',
+     'src/hb-ot-face.cc',
+     'src/hb-ot-layout.cc',
++    # NexOS: disable unused shapers
++    # 'src/hb-ot-shape.cc',
++    # 'src/hb-ot-shape-complex.cc',
++    # 'src/hb-ot-shape-fallback.cc',
+     'src/hb-ot-var.cc',
+     'src/hb-ot-map.cc',
+     'src/hb-ot-math.cc',
+@@ -210,6 +229,10 @@ hb_lib = library(
+     'src/hb-font.cc',
+     'src/hb-face.cc',
+     'src/hb-set.cc',
++    # NexOS: disable unused backends
++    # 'src/hb-icu.cc',
++    # 'src/hb-graphite2.cc',
++    # 'src/hb-directwrite.cc',
+     'src/hb-blob.cc',
+     'src/hb-unicode.cc',
+     'src/hb-common.cc',

@@ -1,0 +1,60 @@
+--- a/meson.build
++++ b/meson.build
+@@ -100,6 +100,12 @@ option('zlib', type: 'feature', value: 'auto', description: 'Enable zlib support
+ option('bzip2', type: 'feature', value: 'auto', description: 'Enable bzip2 support')
+ option('png', type: 'feature', value: 'auto', description: 'Enable libpng support')
+ option('harfbuzz', type: 'feature', value: 'auto', description: 'Enable harfbuzz support')
++option('brotli', type: 'feature', value: 'disabled', description: 'Enable brotli support')
++option('woff', type: 'feature', value: 'disabled', description: 'Enable WOFF support')
++option('svg', type: 'feature', value: 'disabled', description: 'Enable SVG support')
++
++# NexOS minimal build: disable everything we don't need
++option('tests', type: 'feature', value: 'disabled', description: 'Build tests')
++
+ # Build type options
+ option('debug', type: 'combo', choices: ['true', 'false', 'optimized'], value: 'false',
+        description: 'Build type')
+@@ -150,6 +156,10 @@ if get_option('zlib') != 'disabled'
+     zlib_dep = dependency('zlib', required: get_option('zlib') == 'enabled')
+ endif
+
++# Force disable optional deps for minimal build
++zlib_dep = dependency('', required: false)
++bzip2_dep = dependency('', required: false)
++png_dep = dependency('', required: false)
+
+ # freetype2 library
+ freetype_lib = library(
+@@ -300,6 +310,10 @@ freetype_lib = library(
+       'src/bdf/bdf.c',
+       'src/pcf/pcf.c',
+       'src/pfr/pfr.c',
++      # NexOS: disable unused font formats
++      # 'src/cff/cff.c',
++      # 'src/type1/type1.c',
++      # 'src/cid/type1cid.c',
+       'src/winfonts/winfnt.c',
+       'src/type42/type42.c',
+       'src/truetype/truetype.c',
+@@ -310,6 +324,10 @@ freetype_lib = library(
+       'src/sfnt/sfnt.c',
+       'src/psnames/psnames.c',
+       'src/pshinter/pshinter.c',
++      # NexOS: disable optional modules
++      # 'src/autofit/autofit.c',
++      # 'src/raster/raster.c',
++      # 'src/smooth/smooth.c',
+       'src/cache/ftcache.c',
+     ],
+     include_directories: include_dirs,
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -1,3 +1,9 @@
++option('brotli', type: 'feature', value: 'disabled', description: 'Enable brotli support')
++option('woff', type: 'feature', value: 'disabled', description: 'Enable WOFF support')
++option('svg', type: 'feature', value: 'disabled', description: 'Enable SVG support')
++option('tests', type: 'feature', value: 'disabled', description: 'Build tests')
++
+ option('zlib', type: 'feature', value: 'auto', description: 'Enable zlib support')
+ option('bzip2', type: 'feature', value: 'auto', description: 'Enable bzip2 support')
+ option('png', type: 'feature', value: 'auto', description: 'Enable libpng support')

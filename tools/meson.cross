@@ -1,0 +1,24 @@
+[binaries]
+c = 'gcc'
+cpp = 'g++'
+ar = 'ar'
+strip = 'strip'
+pkgconfig = 'pkg-config'
+
+[host_machine]
+system = 'linux'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
+
+[properties]
+# Freestanding kernel-style flags: same discipline as the Makefile's
+# CXX64FLAGS (no hosted libc, no red zone, no PIE, no unwind tables).
+# The -nostdlib link flag is NOT set here because these are static
+# libraries compiled with -c; the kernel link already supplies its own
+# CRT-free entry and the libs only need object code.
+c_args = ['-ffreestanding', '-O2', '-m64', '-mno-red-zone', '-fno-stack-protector', '-fno-asynchronous-unwind-tables', '-fno-pic', '-fno-pie', '-fno-strict-aliasing', '-w']
+cpp_args = ['-ffreestanding', '-O2', '-m64', '-mno-red-zone', '-fno-stack-protector', '-fno-asynchronous-unwind-tables', '-fno-pic', '-fno-pie', '-fno-strict-aliasing', '-fno-exceptions', '-fno-rtti', '-w']
+
+[built-in options]
+default_library = 'static'
