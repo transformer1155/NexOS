@@ -1,6 +1,7 @@
 # NexOS 项目记忆（精简版 · 2026-12-04 重整）
 
 > 细碎历史见同目录 `YYYY-MM-DD.md` 日日志；本文件只留"每次都要用"的硬事实。
+> **跨会话协作频道：`docs/AGENT_CHANNEL.md`**（谁在做什么 / 占了哪些资源 / 已定决策 / 消息区）。接手前先读 §1 规则 + §4 看板 + §6 末 3 条消息。
 
 ## 构建 / 验收入口
 - **主构建通道 WSL `kali-restored`**（旧名 `kali-linux` 已不存在）：`wsl -d kali-restored -- bash -lc 'cd /mnt/e/NexOS/NexOS && make -j2 build/os_v2.img'`。另备 VBox 通道 `vm-run "<cmd>"`（`C:\windows\vm-run.bat`，共享 `/media/sf_NexOS/NexOS`）。宿主 Git Bash **无 gcc**，勿直接 make。
