@@ -1,0 +1,30 @@
+{
+  "id": "nexos.base.shell",
+  "name": "NexOS Desktop Shell",
+  "version": "0.1.0",
+  "abi": 1,
+  "runtime": "managed",
+  "entry": "plugins/shell/app.mex",
+  "publisher": "NexOS",
+  "description": "Desktop shell: wallpaper, desktop icons, taskbar, start menu, window decorations, focus, notifications, login/lock screen. Replaces the gui_legacy.cpp desktop in package mode (D-06: managed runtime).",
+  "license": "MIT",
+  "provides": ["shell.desktop"],
+  "requires": [],
+  "capabilities": ["GUI_WINDOW", "FS_READ", "FS_LIST", "PKG_LIST", "PKG_LAUNCH", "EV_INPUT"],
+  "window": {
+    "max": 1,
+    "default": [1280, 720],
+    "layer": "desktop"
+  },
+  "desktop": {
+    "categories": ["System"],
+    "icon": "icon.png",
+    "no_display": true
+  },
+  "sandbox": {
+    "address_space": "process",
+    "heap_mb": 16,
+    "network": false,
+    "restart": "on_crash"
+  }
+}

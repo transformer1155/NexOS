@@ -1,0 +1,29 @@
+{
+  "id": "nexos.app.hello",
+  "name": "Hello Package",
+  "version": "0.1.0",
+  "abi": 1,
+  "runtime": "managed",
+  "entry": "plugins/hello/app.mex",
+  "publisher": "NexOS",
+  "description": "P1 bring-up test package: opens one window, draws text through the shared font engine, responds to key and close events. First package launched through the new display service.",
+  "license": "MIT",
+  "provides": ["app.hello"],
+  "requires": [{ "id": "nexos.base.shell", "range": ">=0.1" }],
+  "capabilities": ["GUI_WINDOW", "EV_INPUT"],
+  "window": {
+    "max": 2,
+    "default": [420, 280],
+    "layer": "normal"
+  },
+  "desktop": {
+    "categories": ["Utility", "Development"],
+    "icon": "icon.png"
+  },
+  "sandbox": {
+    "address_space": "process",
+    "heap_mb": 4,
+    "network": false,
+    "restart": "no"
+  }
+}

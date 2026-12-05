@@ -1,0 +1,29 @@
+{
+  "id": "nexos.base.settings",
+  "name": "NexOS Settings",
+  "version": "0.1.0",
+  "abi": 1,
+  "runtime": "managed",
+  "entry": "plugins/settings/app.mex",
+  "publisher": "NexOS",
+  "description": "Settings daemon and panel: theme, glass alpha, default font family, input method. Owns the settings store that gui_legacy.cpp currently keeps in globals.",
+  "license": "MIT",
+  "provides": ["settings.store", "settings.panel"],
+  "requires": [{ "id": "nexos.base.shell", "range": ">=0.1" }],
+  "capabilities": ["GUI_WINDOW", "FS_READ", "FS_WRITE", "EV_INPUT"],
+  "window": {
+    "max": 2,
+    "default": [560, 420],
+    "layer": "normal"
+  },
+  "desktop": {
+    "categories": ["System", "Settings"],
+    "icon": "icon.png"
+  },
+  "sandbox": {
+    "address_space": "process",
+    "heap_mb": 8,
+    "network": false,
+    "restart": "on_crash"
+  }
+}

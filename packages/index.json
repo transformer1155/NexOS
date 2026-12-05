@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "description": "Build-tree package registry. 'packages' lists directory paths under packages/ in build order; 'boot' flags the set that the kernel must have before the desktop can start. P0: this file is documentation + lint input only; the kernel does not read it yet (P1 wires /packages/index.json into the SFS image).",
+  "packages": [
+    { "path": "base/shell",       "boot": true, "comment": "desktop shell - managed (D-06)" },
+    { "path": "base/pkgservice",  "boot": true, "comment": "install/remove/verify daemon" },
+    { "path": "base/settings",    "boot": true, "comment": "appearance/theme daemon" },
+    { "path": "apps/hello",       "boot": false, "comment": "P1 bring-up test package" }
+  ]
+}

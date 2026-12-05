@@ -1,0 +1,27 @@
+{
+  "id": "nexos.base.pkgservice",
+  "name": "NexOS Package Service",
+  "version": "0.1.0",
+  "abi": 1,
+  "runtime": "service",
+  "entry": "plugins/pkgservice/main.mex",
+  "publisher": "NexOS",
+  "description": "Package daemon: Ed25519 verification, dependency resolution, install/remove with rollback, registry persistence to SFS, change notifications to the shell. Extracted from the kernel boot path in P4.",
+  "license": "MIT",
+  "provides": ["pkg.install", "pkg.remove", "pkg.verify", "pkg.events"],
+  "requires": [],
+  "capabilities": ["FS_READ", "FS_WRITE", "FS_LIST", "FS_MKDIR", "PKG_LIST", "PKG_INSTALL", "PKG_REMOVE"],
+  "window": {
+    "max": 0,
+    "default": [0, 0]
+  },
+  "desktop": {
+    "no_display": true
+  },
+  "sandbox": {
+    "address_space": "process",
+    "heap_mb": 8,
+    "network": false,
+    "restart": "on_crash"
+  }
+}

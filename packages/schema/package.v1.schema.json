@@ -1,0 +1,134 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://nexos.dev/schemas/package.v1.json",
+  "title": "NexOS package manifest v1",
+  "description": "Source manifest for one package directory under packages/. This is the build-tree form; at pack time it is merged into a .nexbundle manifest (schema evolves to v2 in P4 - bundle v1's 'no ipc' rule is superseded by decision D-07, see docs/PACKAGE_REFACTOR_PLAN.md section 2.3).",
+  "type": "object",
+  "required": [
+    "id",
+    "name",
+    "version",
+    "abi",
+    "runtime",
+    "entry",
+    "provides",
+    "requires",
+    "capabilities",
+    "sandbox"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^nexos\\.(base|app|drv)\\.[a-z0-9][a-z0-9_-]{1,47}$",
+      "description": "Globally unique bundle id. The last dot-separated label must equal the package directory name."
+    },
+    "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+      "description": "MAJOR.MINOR.PATCH, no pre-release tags in v1."
+    },
+    "abi": { "const": 1 },
+    "runtime": { "enum": ["managed", "native", "service"] },
+    "entry": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9/._-]*$",
+      "not": { "pattern": "\\.\\." },
+      "description": "Path inside the bundle. managed ends with .mex, native with .drv/.elf, service with either."
+    },
+    "publisher": { "type": "string", "maxLength": 64 },
+    "description": { "type": "string", "maxLength": 400 },
+    "license": { "type": "string", "maxLength": 32 },
+    "homepage": { "type": "string", "maxLength": 128 },
+    "provides": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{2,63}$" },
+      "uniqueItems": true
+    },
+    "requires": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "range"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string" },
+          "range": {
+            "type": "string",
+            "pattern": "^>=?[0-9]+\\.[0-9]+(\\.[0-9]+)?$"
+          }
+        }
+      }
+    },
+    "capabilities": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "GUI_WINDOW", "FS_READ", "FS_WRITE", "FS_LIST", "FS_MKDIR",
+          "FS_REMOVE", "NET_HTTP", "NET_TCP", "NET_UDP", "AUDIO_PLAY",
+          "IPC_SHM", "PKG_LIST", "PKG_LAUNCH", "PKG_INSTALL",
+          "PKG_REMOVE", "EV_INPUT"
+        ]
+      },
+      "description": "Mapped onto NEX_CAP_* bits from include/nexos/abi_v1.h at install time."
+    },
+    "window": {
+      "type": "object",
+      "required": ["max", "default"],
+      "additionalProperties": false,
+      "properties": {
+        "max": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "default": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1, "maximum": 4096 },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "layer": { "enum": ["desktop", "normal", "always_on_top"] }
+      }
+    },
+    "desktop": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "categories": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 24 },
+          "maxItems": 8
+        },
+        "icon": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+        "mime": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 64 },
+          "maxItems": 16
+        },
+        "no_display": { "type": "boolean" }
+      }
+    },
+    "sandbox": {
+      "type": "object",
+      "required": ["address_space", "heap_mb", "network"],
+      "additionalProperties": false,
+      "properties": {
+        "address_space": { "const": "process" },
+        "heap_mb": { "type": "integer", "minimum": 1, "maximum": 256 },
+        "network": { "type": "boolean" },
+        "restart": { "enum": ["no", "on_crash"] }
+      }
+    },
+    "network": {
+      "type": "object",
+      "required": ["allow_hosts"],
+      "additionalProperties": false,
+      "properties": {
+        "allow_hosts": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 128 },
+          "maxItems": 32
+        }
+      }
+    }
+  }
+}
