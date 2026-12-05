@@ -4,14 +4,18 @@
 Boots a THROWAWAY COPY of the image, then verifies the pkgexec layer:
 
     boot    : [K64-PKEXEC] registry: 4 package(s): ...
-    pkgs    : `pkgs list` shows nexos.app.hello (entry=hello_ring3)
-    run     : `pkgs run nexos.app.hello` executes the package payload in
-              ring 3 through the Stage 22 probe path:
-                  PKG_RING3_HELLO nexos.app.hello
-                  PKG_RING3_ABI_V1
-                  PKG_RING3_PID_OK
-                  [usys64] exit code 66 / rc=0x42
-              and the shell survives.
+    pkgs    : `pkgs list` shows nexos.app.hello (entry=hello_win) and how
+              many windows are live
+    run     : `pkgs run nexos.app.hello` executes the payload in ring 3
+              through the Stage 22 probe path -- the entry line proves it
+              ran at the user window base -- and the shell gets the
+              payload's REAL exit code (67 / 0x43), not a placeholder.
+    close   : `pkgs close nexos.app.hello` reclaims the window the payload
+              left behind, without re-running it.
+
+Scope note: the pixel-level assertions for the window live in
+test_winsrv.py.  This suite is the registry + executor lifecycle one --
+it must stay runnable even if the payload stops painting.
 
 Own slots only: monitor port 4457, serial log /tmp/pkgexec_ser.log,
 work image /tmp/pkgexec_run.img.  Never writes build/os_v2.img.
@@ -131,6 +135,11 @@ def main():
         wait_for("[probe64] returned", 30)
         time.sleep(1.0)
 
+        print("[*] pkgs close nexos.app.hello")
+        type_line(mon, "pkgs close nexos.app.hello")
+        wait_for("pkgs close:", 15)
+        time.sleep(1.0)
+
         mon.sendall(b"quit\n")
         time.sleep(1.0)
     finally:
@@ -169,18 +178,28 @@ def main():
     need("[K64-PKEXEC] registry: 4 package(s)" in data,
          "pkgexec registry was not parsed at boot")
     need("nexos.app.hello" in data, "hello package missing from the registry")
-    need("entry=hello_ring3" in data, "pkgs list did not show the entry blob")
+    need("entry=hello_win" in data, "pkgs list did not show the entry blob")
     need("caps=0x00008001" in data,
          "pkgs list did not show the capability bits (GUI_WINDOW|EV_INPUT = 0x8001)")
     need("[K64-PKEXEC] run nexos.app.hello" in data,
          "pkgs run never reached pkgexec_run")
-    need("PKG_RING3_HELLO nexos.app.hello" in data,
-         "package payload did not run in ring 3 (write #1)")
-    need("PKG_RING3_ABI_V1" in data, "package payload write #2 missing")
-    need("PKG_RING3_PID_OK" in data, "package payload getpid check failed")
-    need("[usys64] exit code 66" in data, "payload did not exit cleanly")
-    need(re.search(r"\[probe64\] returned rc=0x0*42\b", data) is not None,
-         "probe64 did not report exit code 0x42")
+    need(re.search(r"\[probe64\] exec entry=0x0*8000000000", data) is not None,
+         "payload did not run at the ring-3 user window base")
+    need("HELLO2_RING3_WIN nexos.app.hello" in data,
+         "package payload did not run in ring 3 (identity line missing)")
+    need("HELLO2_PAINTED" in data, "package payload never finished its work")
+    need("[usys64] exit code 67" in data, "payload did not exit cleanly")
+    need(re.search(r"\[probe64\] returned rc=0x0*43\b", data) is not None,
+         "probe64 did not report exit code 0x43")
+    # The executor must forward the payload's rc instead of the old
+    # placeholder -1: that is the difference between "it ran" and "it ran
+    # and said 67".
+    # Serial-side mirror of the rc (the shell's own line goes to the VGA
+    # term, which a monitor-driven run cannot read).
+    need(re.search(r"\[K64-PKEXEC\] run nexos\.app\.hello rc=67", data) is not None,
+         "pkgs run did not report the payload's real exit code")
+    need(re.search(r"\[K64-WINSRV\] close nexos\.app\.hello -> 1 window", data) is not None,
+         "pkgs close did not reclaim the window")
     need("*** USER-MODE FAULT" not in data, "a user fault escaped")
     need("\nHALT" not in data, "kernel hard-halted")
 

@@ -7662,6 +7662,8 @@ extern "C" void pkgexec_init(void);
 extern "C" long pkgexec_run(const char* id);
 extern "C" int  pkgexec_count(void);
 extern "C" int  pkgexec_list(void* out, int max);
+extern "C" int  winsrv_close_owned(const char* id);   // pkgs close
+extern "C" int  winsrv_window_count(void);
 extern "C" int  pkgexec_find(const char* id, void* out);
 // per-process address space selftest (user64.cpp): two spaces, one page
 extern "C" void cmd_ringspace(const char* args);
@@ -7705,7 +7707,18 @@ static void cmd_pkgs(const char* args){
                 term.write("\n");
             }
         }
-        term.write("usage: pkg list | pkg run <bundle-id>\n");
+        term.write("windows: ");
+        {
+            char b[12]; int k = 0, v = winsrv_window_count();
+            if (!v) b[k++] = '0';
+            char t[12]; int j = 0;
+            while (v){ t[j++] = (char)('0' + v % 10); v /= 10; }
+            while (j) b[k++] = t[--j];
+            b[k] = 0;
+            term.write(b);
+        }
+        term.write(" live\n");
+        term.write("usage: pkgs list | pkgs run <id> | pkgs close <id>\n");
         return;
     }
     if (args[0] == 'r' && args[1] == 'u' && args[2] == 'n' &&
@@ -7728,7 +7741,26 @@ static void cmd_pkgs(const char* args){
         term.write(")\n");
         return;
     }
-    term.write("usage: pkg list | pkg run <bundle-id>\n");
+    if (args[0]=='c' && args[1]=='l' && args[2]=='o' && args[3]=='s' &&
+        args[4]=='e' && (args[5]==' ' || args[5]==0)){
+        const char* id = args + 5;
+        while (*id == ' ') id++;
+        if (!id[0]){ term.write("pkg close: missing bundle id\n"); return; }
+        int n = winsrv_close_owned(id);
+        term.write("pkgs close: ");
+        char b[12]; int k = 0, v = n;
+        if (!v) b[k++] = '0';
+        char t[12]; int j = 0;
+        while (v){ t[j++] = (char)('0' + v % 10); v /= 10; }
+        while (j) b[k++] = t[--j];
+        b[k] = 0;
+        term.write(b);
+        term.write(" window(s) owned by ");
+        term.write(id);
+        term.write("\n");
+        return;
+    }
+    term.write("usage: pkgs list | pkgs run <id> | pkgs close <id>\n");
 }
 
 static void cmd_perm(const char* args){

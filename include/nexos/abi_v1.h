@@ -53,9 +53,11 @@ extern "C" {
 
 /* ---------------------------------------------------------------------
  *  Package extension range -- base 0x0100, agreed in channel M-017
- *  ("0x0100 起的段留给包体系").  STILL MARKED PROPOSAL: the numbers
- *  below land in sys64_dispatch by the Stage 22 owner, who then flips
- *  this block to ADOPTED.  Neither side may hardcode before that.
+ *  ("0x0100 起的段留给包体系").  ADOPTED: sys64_dispatch forwards the
+ *  whole 0x0100..0x01FF range to pkg_syscall() (user64.cpp), so these
+ *  numbers are live and both sides may hardcode them.  Adding a number
+ *  here still requires the handler in src/pkg/pkgexec.cpp in the same
+ *  commit, or the call returns -ENOSYS.
  *
  *  Semantics note (M-018): NEX_SYS_PROCESS_SPAWN returns a SPACE
  *  HANDLE (index into the kernel's space table), never a CR3 - the
@@ -73,8 +75,8 @@ extern "C" {
 #define NEX_SYS_WIN_DESTROY     0x0121  /* a0=win handle (1-based)       */
 #define NEX_SYS_WIN_SET_TITLE   0x0122  /* a0=win, a1=title              */
 #define NEX_SYS_SURFACE_BLIT    0x0123  /* a0=win, a1=packed xywh, a2=src*/
-#define NEX_SYS_SURFACE_ATTACH  0x0124  /* shm-based surface: ENOSYS now */
-#define NEX_SYS_SURFACE_COMMIT  0x0125  /* no-op on the blit path        */
+#define NEX_SYS_SURFACE_ATTACH  0x0124  /* a0=win, a1=buf(user), a2=(h<<16)|w */
+#define NEX_SYS_SURFACE_COMMIT  0x0125  /* a0=win, a1=packed xywh        */
 
 #define NEX_SYS_EV_POLL         0x0130  /* a0=ev,a1=max (non-blocking)   */
 

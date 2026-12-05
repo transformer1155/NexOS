@@ -7,6 +7,10 @@
 //                            the kernel window service (winsrv)
 //    SURFACE_BLIT (0x0123)-> a red gradient + white border rows painted
 //                            into the kernel-side surface, chunk by chunk
+//    SURFACE_ATTACH/COMMIT -> a two-row strip kept in the payload's own
+//    (0x0124/0x0125)        memory is attached once and flushed over the
+//                            gradient: the buffer stays user-side, the
+//                            kernel copies a rect out of it per COMMIT
 //    EV_POLL (0x0130)     -> non-blocking drain (returns 0, proves the
 //                            segment is reachable and the queue empty)
 //    WIN_DESTROY (0x0121) -> skipped on purpose: the window is LEFT OPEN
@@ -32,6 +36,8 @@ typedef unsigned long u64;
 #define NEX_SYS_EXIT      1
 #define NEX_SYS_WIN_CREATE  0x120
 #define NEX_SYS_SURFACE_BLIT 0x123
+#define NEX_SYS_SURFACE_ATTACH 0x124
+#define NEX_SYS_SURFACE_COMMIT 0x125
 #define NEX_SYS_EV_POLL     0x130
 
 struct NexEv {                  /* 32 bytes, fixed layout (abi_v1.h) */
@@ -54,6 +60,11 @@ static void put(const char* s){
 
 /* One row of 420 pixels, INITIALIZED so it lands in .data (not .bss). */
 static unsigned int row[420] = {1};
+
+/* Two-row backing store for the ATTACH/COMMIT path.  Deliberately small:
+ * the point is that the kernel copies out of USER memory, not that the
+ * buffer is a full frame (the blob cap is 64 KiB). */
+static unsigned int strip[2 * 420] = {1};
 
 static void blit_row(i64 win, int y){
     for (int x = 0; x < 420; x++){
@@ -88,6 +99,24 @@ long hello_main(void){
 
     for (int y = 0; y < 280; y++) blit_row(win, y);
     put("HELLO2_PAINTED\n");
+
+    /* ---- attached-surface path: attach once, commit a rect ---- */
+    for (int x = 0; x < 420; x++){
+        unsigned int g = (x == 0 || x == 419) ? 0xFF : (unsigned)((x * 255) / 419);
+        strip[x]           = (0x00u << 16) | (g << 8) | 0x40u;   /* top row    */
+        strip[420 + x]     = (0x40u << 16) | (g << 8) | 0x00u;   /* bottom row */
+    }
+    i64 ar = sys3(NEX_SYS_SURFACE_ATTACH, win, (i64)strip,
+                  (i64)(420u | (2u << 16)));
+    if (ar != 0){
+        put("HELLO2_ATTACH_FAIL\n");
+    } else {
+        /* dest rect: x=0 y=20 w=420 h=2 -> source is strip[0..839] */
+        u64 cr = (u64)0 | ((u64)20 << 12) | ((u64)420 << 24) | ((u64)2 << 36);
+        i64 cr_rc = sys3(NEX_SYS_SURFACE_COMMIT, win, (i64)cr, 0);
+        if (cr_rc != 0) put("HELLO2_COMMIT_FAIL\n");
+        else            put("HELLO2_ATTACH_COMMIT_OK\n");
+    }
 
     struct NexEv ev = {1, 0, 0, 0, 0, 0, 0, 0};
     i64 n = sys3(NEX_SYS_EV_POLL, (i64)&ev, 1, 0);

@@ -796,7 +796,7 @@ $(SFS_DIR)/badptr: tools/badptr.S | $(SFS_DIR)
 	$(AS) $(ASFLAGS_ELF) tools/badptr.S -o $(BUILD)/badptr.o
 	$(LD) -m elf_i386 -static -Ttext=$(USERDEMO_TEXT) -o $(BUILD)/badptr.elf $(BUILD)/badptr.o
 	$(OBJCOPY) -O binary $(BUILD)/badptr.elf $@
-$(SFS_IMG): $(SFS_WILD) $(STUB_STAGED) $(FONTVEC_STAGED) $(DRVTEST_V1_STAGED) $(DRVTEST_V2_STAGED) $(DRVIRQ_STAGED) $(DOS_COM_STAGED) tools/sfs_gen.py tools/tex_pack.py $(SKILL_BCS) $(SFS_DIR)/userdemo $(BADPTR_BLOBS:%=$(SFS_DIR)/%) $(BADPTR64_BLOBS:%=$(SFS_DIR)/%) $(SFS_DIR)/hello.nex $(SFS_DIR)/apps.man $(STANDALONE_MEX) $(SFS_EXTRA_MEX) | $(BUILD)
+$(SFS_IMG): $(SFS_WILD) $(STUB_STAGED) $(FONTVEC_STAGED) $(DRVTEST_V1_STAGED) $(DRVTEST_V2_STAGED) $(DRVIRQ_STAGED) $(DOS_COM_STAGED) tools/sfs_gen.py tools/tex_pack.py $(SKILL_BCS) $(SFS_DIR)/userdemo $(BADPTR_BLOBS:%=$(SFS_DIR)/%) $(BADPTR64_BLOBS:%=$(SFS_DIR)/%) $(SFS_DIR)/hello.nex $(SFS_DIR)/apps.man $(SFS_DIR)/hello_win $(SFS_DIR)/hello_ring3 $(STANDALONE_MEX) $(SFS_EXTRA_MEX) | $(BUILD)
 	$(PYTHON) tools/tex_pack.py
 	$(PYTHON) tools/sfs_gen.py $(SFS_DIR) $@
 
@@ -939,6 +939,29 @@ $(SFS_DIR)/badptr64%: tools/badptr64%.S | $(SFS_DIR)
 	$(AS) $(AS64FLAGS) tools/$(@F).S -o $(BUILD)/$(@F).o
 	$(LD) -m elf_x86_64 -static -Ttext=0x8000000000 -o $(BUILD)/$(@F).elf $(BUILD)/$(@F).o
 	$(OBJCOPY64) -O binary $(BUILD)/$(@F).elf $@
+# Package payloads (P1): the ring-3 programs a package manifest points at.
+#   hello_win    - C payload (crt0.S + hello2.c) that opens a window
+#   hello_ring3  - hand-written asm payload that only proves the gate
+# Both link at the user window base like the blobs above; the build was a
+# hand-run script until now (tools/pkg/build_hello*.sh keep the same steps
+# for out-of-tree experiments).
+PKG_CFLAGS64 := -x c -m64 -ffreestanding -fno-pic -fno-pie \
+                -fno-stack-protector -fno-asynchronous-unwind-tables \
+                -fno-builtin -mcmodel=large -O2 -Wall -Wextra
+$(SFS_DIR)/hello_win: packages/apps/hello/payload/crt0.S packages/apps/hello/payload/hello2.c | $(SFS_DIR)
+	$(AS) $(AS64FLAGS) $< -o $(BUILD)/hello2_crt0.o
+	$(CC) $(PKG_CFLAGS64) -c packages/apps/hello/payload/hello2.c -o $(BUILD)/hello2.o
+	$(LD) -m elf_x86_64 -static -nostdlib -Ttext=0x8000000000 \
+	   -o $(BUILD)/hello_win.elf $(BUILD)/hello2_crt0.o $(BUILD)/hello2.o
+	$(OBJCOPY64) -O binary $(BUILD)/hello_win.elf $@
+	@first=$$(od -An -tx1 -N1 $@ | tr -d ' '); \
+	 test "$$first" = "e8" || { echo "ERROR: hello_win entry not at offset 0"; exit 1; }
+
+$(SFS_DIR)/hello_ring3: packages/apps/hello/ring3/hello.S | $(SFS_DIR)
+	$(AS) $(AS64FLAGS) $< -o $(BUILD)/hello_ring3.o
+	$(LD) -m elf_x86_64 -static -Ttext=0x8000000000 -o $(BUILD)/hello_ring3.elf $(BUILD)/hello_ring3.o
+	$(OBJCOPY64) -O binary $(BUILD)/hello_ring3.elf $@
+
 $(SFS_DIR)/ring64ok: tools/ring64ok.S | $(SFS_DIR)
 	$(AS) $(AS64FLAGS) tools/ring64ok.S -o $(BUILD)/ring64ok.o
 	$(LD) -m elf_x86_64 -static -Ttext=0x8000000000 -o $(BUILD)/ring64ok.elf $(BUILD)/ring64ok.o

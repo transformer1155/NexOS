@@ -89,6 +89,12 @@ void winsrv_mouse(int x, int y, int down);
 int  winsrv_key(char ch);
 int  winsrv_focused(void);
 
+/* Close every window a package owns; returns how many went away.
+ * `pkgs close <id>` is the shell side of this -- with no scheduler it is
+ * the only way to reclaim a window without re-running the package. */
+int  winsrv_close_owned(const char* id);
+int  winsrv_window_count(void);
+
 #ifdef __cplusplus
 }
 #endif

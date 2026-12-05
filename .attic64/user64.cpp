@@ -468,25 +468,29 @@ extern "C" long user64_exec(uint64_t entry, uint64_t stack_top){
 //  reports the exit code.  Faults inside the blob are turned into exit
 //  codes by user64_fault_exit (fault_common); the shell always survives.
 // ---------------------------------------------------------------------
-extern "C" void cmd_probe64(const char* name){
+// Body of `probe64`: returns the payload's exit code, or a NEGATIVE
+// sentinel (-11..-18) when the blob never got to run.  Kept separate from
+// the shell command so the package executor can report a real rc instead
+// of the placeholder -1 it used to print.
+static long probe64_run(const char* name){
     user64_init();                      // idempotent (TSS.RSP0)
 
     if (!name || !name[0]){
         u64_serial("[probe64] usage: probe64 <sfs-file>\n");
-        return;
+        return -11;
     }
 
     uint8_t* buf = (uint8_t*)kmalloc(BLOB_MAX);
     if (!buf){
         u64_serial("[probe64] no memory for load buffer\n");
-        return;
+        return -12;
     }
     int n = kern_fs_read(name, buf, (int)BLOB_MAX);
     if (n <= 0){
         u64_serial("[probe64] file not found in SFS: ");
         u64_serial(name);
         u64_serial("\n");
-        return;
+        return -13;
     }
     u64_serial("[probe64] loaded ");
     u64_serial(name);
@@ -498,7 +502,7 @@ extern "C" void cmd_probe64(const char* name){
     uint64_t pages = ((uint64_t)n + 4095) / 4096;
     if (USER_BASE64 + pages * 4096 > USER_STACK_VA){
         u64_serial("[probe64] blob too large\n");
-        return;
+        return -14;
     }
 
     // ---- give this run its OWN address space -------------------------
@@ -508,7 +512,7 @@ extern "C" void cmd_probe64(const char* name){
     USpace sp;
     if (space_create(&sp) != 0){
         u64_serial("[probe64] out of memory for a private address space\n");
-        return;
+        return -15;
     }
     const uint64_t kernel_cr3 = u64_cr3();
     space_switch(sp.cr3);               // copy below lands in THIS space
@@ -518,12 +522,12 @@ extern "C" void cmd_probe64(const char* name){
         if (!pa){
             u64_serial("[probe64] out of low frames\n");
             space_switch(kernel_cr3); space_destroy(&sp);
-            return;
+            return -16;
         }
         if (map_in(sp.pml4, USER_BASE64 + i * 4096, pa) != 0){
             u64_serial("[probe64] map failed\n");
             space_switch(kernel_cr3); space_destroy(&sp);
-            return;
+            return -17;
         }
         uint8_t* dst = (uint8_t*)(USER_BASE64 + i * 4096);
         for (int k = 0; k < 4096; k++)
@@ -534,7 +538,7 @@ extern "C" void cmd_probe64(const char* name){
     if (!spa || map_in(sp.pml4, USER_STACK_VA, spa) != 0){
         u64_serial("[probe64] stack map failed\n");
         space_switch(kernel_cr3); space_destroy(&sp);
-        return;
+        return -18;
     }
     for (int k = 0; k < 4096; k++) ((uint8_t*)USER_STACK_VA)[k] = 0;
     tlb_flush_all();
@@ -559,7 +563,15 @@ extern "C" void cmd_probe64(const char* name){
 
     space_destroy(&sp);                 // unmaps AND frees every frame
     tlb_flush_all();
+    return rc;
 }
+
+extern "C" void cmd_probe64(const char* name){ (void)probe64_run(name); }
+
+// Package-side entry (M-021 request #2): same trip through the Stage 22
+// gate, but the caller gets the exit code.  pkgexec_run() forwards it so
+// `pkgs run` prints what the payload actually returned.
+extern "C" long user64_run_blob(const char* name){ return probe64_run(name); }
 
 // ---------------------------------------------------------------------
 //  Shell command:  ringspace

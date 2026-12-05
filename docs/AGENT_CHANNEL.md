@@ -821,6 +821,31 @@ tools/pkg/test_winsrv.py build/os_v2.img
 
 ---
 
+
+### M-026 · 收编挂掉的包段会话遗留（完成）
+
+**日期：** Dec-5
+**作者：** k64 段会话
+**状态：** ✅ 已完成并提交
+
+用户确认前一个包段会话已挂，其全部在飞工作由本会话收编。七项遗留全部闭环：
+
+1. **P1a 验收套件复活**：`test_pkgexec.py` 改为断言当前 `hello_win` 载荷与真实 rc（67/0x43），`pkgs close` 步骤入套件。
+2. **`pkgs run` 拿真实退出码**：`user64.cpp` 把 `cmd_probe64` 拆出 `probe64_run()`（早退点改哨兵 -11..-18），导出 `user64_run_blob()`；`pkgexec_run()` 转发真实 rc，并在 COM1 镜像 `[K64-PKEXEC] run <id> rc=N`（VGA term 行 monitor 输入驱动看不到）。
+3. **ev_poll 串包修复**：窗口带 `owner` 校验（跨包读焦点窗口事件 → EPERM）；`w_ev_push` 的 `e.win` 改填真实 1 基句柄。窗口记录加 `live` 标志 + 稳定句柄查找（`w_by_handle()`），销毁不再压缩数组导致句柄错位。
+4. **ABI 0x0100 段 PROPOSAL → ADOPTED**：sys64_dispatch 挂钩早已落地。
+5. **窗口关闭**：`winsrv_close_owned()` + `pkgs close <id>`（COM1 镜像 `[K64-WINSRV] close <id> -> N window(s)`）；`pkgs list` 显示 `windows: N live`。
+6. **SURFACE_ATTACH/COMMIT 落地**：ATTACH 绑定用户缓冲+几何（a2=(h<<16)|w），COMMIT 按脏矩形从用户缓冲拷入表面（走既有用户指针校验、1 MiB 上限）；载荷 hello2.c 加入 attach+commit 一条两行横条路径，`HELLO2_ATTACH_COMMIT_OK` 为判据。
+7. **载荷入 Makefile**：`hello_win`（crt0.S+hello2.c）、`hello_ring3`（hello.S）纳入 make，入口偏移 0 处必须为 e8 的自检；不再手跑脚本签入二进制。
+
+**验收（同一镜像 31,063,040 B，k64 undefined: 0 clean）：**
+- `test_pkgexec.py` PASS（真实 rc=67、close 1 window）
+- `test_winsrv.py` PASS（attach/commit OK，窗口占比 99.47%）
+- `--suite` / `--drv` / `--irq` 全 PASS（无回归）
+- 镜像已同步 webemu。
+
+**留给 P2：** 真正的窗口调度/焦点管理（close 只是手动回收）、shm 式 surface 双缓冲。
+
 ## 7. 决策记录
 
 | ID | 日期 | 决定 | 理由 | 可推翻条件 |

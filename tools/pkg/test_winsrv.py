@@ -8,8 +8,8 @@ belong to the desktop while the GUI is up.
     1. wait for "[sh] serial command console ready" and the desktop
     2. send "pkgs run nexos.app.hello" over the serial socket
        -> the ring-3 payload opens a window through the 0x0100 syscall
-          segment (win_create + 280 surface blits + ev_poll), leaves it
-          OPEN and exits
+          segment (win_create + 280 surface blits + attach/commit + ev_poll),
+          leaves it OPEN and exits
     3. the desktop's render loop composites the package window ABOVE the
        legacy layers (winsrv hook) - the loop never stopped
     4. monitor screendump -> assert the red gradient window is on screen
@@ -227,6 +227,10 @@ def main():
     need("HELLO2_WIN_CREATED" in data, "win_create syscall path broken")
     need("HELLO2_BLIT_FAIL" not in data, "surface blit failed in the payload")
     need("HELLO2_PAINTED" in data, "payload never finished painting")
+    need("HELLO2_ATTACH_COMMIT_OK" in data,
+         "SURFACE_ATTACH/COMMIT path failed in the payload")
+    need("HELLO2_ATTACH_FAIL" not in data, "SURFACE_ATTACH was refused")
+    need("HELLO2_COMMIT_FAIL" not in data, "SURFACE_COMMIT was refused")
     need("HELLO2_EV_POLL_OK" in data, "ev_poll syscall path broken")
     need("HELLO2_DONE" in data, "payload never finished")
     need(re.search(r"\[probe64\] returned rc=0x0*43\b", data) is not None,

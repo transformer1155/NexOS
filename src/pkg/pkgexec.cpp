@@ -24,7 +24,7 @@
 extern "C" void serial_puts(const char* s);
 extern "C" void serial_puts_dec(int v);
 extern "C" int  kern_fs_read(const char* name, unsigned char* buf, int bufsize);
-extern "C" void cmd_probe64(const char* name);   // Stage 22 probe path
+extern "C" long user64_run_blob(const char* name);  // Stage 22 probe path, with rc
 extern "C" void* bigbuf_alloc(uint32_t size);    // PMM-backed large buffers
 extern "C" void  bigbuf_free(void* ptr);
 
@@ -123,6 +123,7 @@ const uint64_t USER_LIMIT64 = 0x8000200000ull;
 namespace {
 
 struct WinsrvWin {
+    int       handle;             // STABLE 1-based id; never reused
     uint32_t* px;                 // surface (backbuffer pixel format)
     int       w, h, pitch;
     int       x, y;               // position on screen (cascade placement)
@@ -132,6 +133,13 @@ struct WinsrvWin {
                                   // unconditional, see winsrv_composite)
     char      title[WINSRV_TITLE_MAX];
     char      owner[PKGEXEC_ID_MAX];
+    // User-resident backing store (SURFACE_ATTACH).  NULL until the
+    // package attaches one; COMMIT copies a rect out of it.  Deliberately
+    // NOT a shared-memory object: the buffer stays in the caller's own
+    // address space and every copy revalidates the pointer range, so a
+    // package cannot hand the kernel a buffer it does not own.
+    uint32_t* att;
+    int       att_w, att_h;
     // event ring (filled by the desktop's input hooks, drained by
     // the package's NEX_SYS_EV_POLL)
     NexEv     evq[WINSRV_EVQ];
@@ -141,12 +149,30 @@ struct WinsrvWin {
 WinsrvWin g_win[WINSRV_MAX_WINDOWS];
 int       g_win_n   = 0;        // windows are compacted; index = z-order
 int       g_focus   = -1;       // index into g_win, or -1
+int       g_next_handle = 1;    // handles are ids, not slots
+
+// Handles must survive compaction.  w_destroy() shifts the record array
+// down, so a handle that was "index + 1" silently starts naming a
+// DIFFERENT window the moment any window below it closes -- a package
+// would then paint into someone else's surface.  Look the record up by
+// its id instead.
+WinsrvWin* w_by_handle(int h){
+    if (h <= 0) return 0;
+    for (int i = 0; i < g_win_n; i++)
+        if (g_win[i].handle == h) return &g_win[i];
+    return 0;
+}
 
 void w_ev_push(WinsrvWin& w, uint32_t type, int a, int b, int c){
     int next = (w.ev_tail + 1) % WINSRV_EVQ;
     if (next == w.ev_head) return;            // queue full: drop oldest-less
     NexEv& e = w.evq[w.ev_tail];
-    e.type = type; e.win = 0; e.a = a; e.b = b; e.c = c;
+    // e.win carries the handle, not 0: a package may own more than one
+    // window, and an event it cannot attribute is an event it must guess
+    // about.
+    e.type = type;
+    e.win  = w.handle;
+    e.a = a; e.b = b; e.c = c;
     e.seq++; e.pad = 0; e.ts_ms = 0;
     w.ev_tail = next;
 }
@@ -154,6 +180,8 @@ void w_ev_push(WinsrvWin& w, uint32_t type, int a, int b, int c){
 void w_destroy(int idx){
     if (idx < 0 || idx >= g_win_n) return;
     if (g_win[idx].px) bigbuf_free(g_win[idx].px);
+    g_win[idx].px  = 0;
+    g_win[idx].att = 0;              // borrowed user memory: never freed here
     for (int i = idx; i + 1 < g_win_n; i++) g_win[i] = g_win[i + 1];
     g_win_n--;
     if (g_focus == idx) g_focus = g_win_n ? g_win_n - 1 : -1;
@@ -193,15 +221,80 @@ int w_blit(WinsrvWin& w, uint64_t src_user, uint64_t packed){
     return 0;
 }
 
+// Copy a rect out of the ATTACHed backing store.  Unlike w_blit the source
+// is a buffer the kernel already validated at attach time, and the rect
+// only selects where it lands -- so a package can keep its own frame
+// buffer and flush dirty regions without handing over a pointer per call.
+int w_commit(WinsrvWin& w, uint64_t packed){
+    int x  = (int)(packed & 0xFFF);
+    int y  = (int)((packed >> 12) & 0xFFF);
+    int bw = (int)((packed >> 24) & 0xFFF);
+    int bh = (int)((packed >> 36) & 0xFFF);
+    if (bw <= 0 || bh <= 0) return -(int64_t)NEX_EINVAL;
+    if (!w.att) return -(int64_t)NEX_EINVAL;          // nothing attached
+    if (x < 0 || y < 0 || x + bw > w.w || y + bh > w.h)
+        return -(int64_t)NEX_EINVAL;
+    if (bw > w.att_w || bh > w.att_h) return -(int64_t)NEX_EINVAL;
+    for (int r = 0; r < bh; r++)
+        for (int c = 0; c < bw; c++)
+            w.px[(uint64_t)(y + r) * w.pitch + (x + c)] =
+                w.att[(uint64_t)r * w.att_w + c];
+    w.dirty = 1;
+    return 0;
+}
+
 // Validate the handle, then blit.  Split so the syscall layer stays thin.
 int w_blit_at(int handle, uint64_t packed, uint64_t src_user){
-    int idx = handle - 1;
-    if (idx < 0 || idx >= g_win_n) return -(int64_t)NEX_ESTALE;
-    if (!px_eq(g_win[idx].owner, g_current->id)) return -(int64_t)NEX_EPERM;
-    return w_blit(g_win[idx], src_user, packed);
+    WinsrvWin* wp = w_by_handle((int)handle);
+    if (!wp) return -(int64_t)NEX_ESTALE;
+    if (!px_eq(wp->owner, g_current->id)) return -(int64_t)NEX_EPERM;
+    return w_blit(*wp, src_user, packed);
+}
+
+// Attach a user-resident backing store.  The range is checked once, here;
+// COMMIT re-checks geometry but not the pointer, so the buffer must stay
+// mapped for the window's lifetime (a package that exits leaves its
+// window behind with a dangling att pointer -- see the note on P2).
+int w_attach(int handle, uint64_t user_buf, uint64_t packed_wh){
+    WinsrvWin* wp = w_by_handle((int)handle);
+    if (!wp) return -(int64_t)NEX_ESTALE;
+    if (!px_eq(wp->owner, g_current->id)) return -(int64_t)NEX_EPERM;
+    if (!(g_current->caps & NEX_CAP_GUI_WINDOW)) return -(int64_t)NEX_EPERM;
+    int bw = (int)(packed_wh & 0xFFFF);
+    int bh = (int)((packed_wh >> 16) & 0xFFFF);
+    if (bw <= 0 || bh <= 0 || bw > 4096 || bh > 4096)
+        return -(int64_t)NEX_EINVAL;
+    uint64_t len = (uint64_t)bw * (uint64_t)bh * 4u;
+    if (len > (1u << 20)) return -(int64_t)NEX_ERANGE;
+    if (user_buf < USER_BASE64 || user_buf + len > USER_LIMIT64){
+        px_puts("[K64-WINSRV] attach: bad user pointer refused\n");
+        return -(int64_t)NEX_EFAULT;
+    }
+    wp->att = (uint32_t*)(uintptr_t)user_buf;
+    wp->att_w = bw; wp->att_h = bh;
+    return 0;
 }
 
 } // anonymous namespace
+
+// Close every window a package owns and report how many went away.  Used by
+// `pkgs close <id>`; the package-side path is WIN_DESTROY.  Without this the
+// only way to get rid of a window was to run the same package again, because
+// there is no scheduler to reap it.
+extern "C" int winsrv_close_owned(const char* id){
+    if (!id || !id[0]) return 0;
+    int n = 0;
+    for (int i = g_win_n - 1; i >= 0; i--)
+        if (px_eq(g_win[i].owner, id)){ w_destroy(i); n++; }
+    px_puts("[K64-WINSRV] close ");
+    px_puts(id);
+    px_puts(" -> ");
+    px_putdec((unsigned long)n);
+    px_puts(" window(s)\n");
+    return n;
+}
+
+extern "C" int winsrv_window_count(void){ return g_win_n; }
 
 extern "C" int winsrv_composite(uint32_t* backbuffer, int fbw, int fbh,
                                 WinsrvRect* out){
@@ -400,14 +493,24 @@ extern "C" long pkgexec_run(const char* id){
     px_puts("\n");
 
     // Interim: reuse the Stage 22 probe path verbatim (gate, mapping,
-    // unwind).  A clean user64_run_blob() export with an exit code is
-    // requested in channel M-020; until then rc stays unavailable and
-    // the payload's own serial markers are the assertion surface.
+    // unwind).  user64_run_blob() hands back the payload's exit code, so
+    // `pkgs run` reports what the program actually returned instead of a
+    // placeholder -- the payload's serial markers stay the pixel-level
+    // assertion surface, but rc is now a number a test can compare.
     w_close_owned(p->id);                 // fresh window session per run
     g_current = p;
-    cmd_probe64(p->entry);
+    long rc = user64_run_blob(p->entry);
     g_current = nullptr;
-    return -1;                                // rc unknown (interim)
+    // The shell prints its own "payload finished (rc=..)" line, but that goes
+    // to the VGA term; a test driving the shell over the monitor never sees
+    // it.  Mirror the one number that matters onto COM1 so `pkgs run` is
+    // assertable from either input channel.
+    px_puts("[K64-PKEXEC] run ");
+    px_puts(p->id);
+    px_puts(" rc=");
+    px_putdec((unsigned long)rc);
+    px_puts("\n");
+    return rc;
 }
 
 // ---------------------------------------------------------------------
@@ -477,7 +580,9 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         // cascade placement
         int slot = g_win_n++;
         WinsrvWin& nw = g_win[slot];
+        nw.handle = g_next_handle++;
         nw.px = px; nw.w = w; nw.h = h; nw.pitch = w;
+        nw.att = 0; nw.att_w = 0; nw.att_h = 0;
         nw.x = 80 + (slot % 5) * 24;
         nw.y = 60 + (slot % 5) * 24;
         nw.visible = 1; nw.dirty = 1;
@@ -491,18 +596,17 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         px_putdec((unsigned long)w); px_puts("x"); px_putdec((unsigned long)h);
         px_puts(" at "); px_putdec((unsigned long)nw.x); px_puts(",");
         px_putdec((unsigned long)nw.y);
-        px_puts(" -> handle "); px_putdec((unsigned long)(slot + 1));
+        px_puts(" -> handle "); px_putdec((unsigned long)nw.handle);
         px_puts("\n");
-        return slot + 1;                      // 1-based handle
+        return nw.handle;                     // stable 1-based id
     }
 
     case NEX_SYS_WIN_DESTROY: {               // 0x0121
-        int handle = (int)a0;
-        int idx = handle - 1;
-        if (idx < 0 || idx >= g_win_n) return -(int64_t)NEX_ESTALE;
-        if (!px_eq(g_win[idx].owner, g_current->id))
+        WinsrvWin* wp = w_by_handle((int)a0);
+        if (!wp) return -(int64_t)NEX_ESTALE;
+        if (!px_eq(wp->owner, g_current->id))
             return -(int64_t)NEX_EPERM;       // not your window
-        w_destroy(idx);
+        w_destroy((int)(wp - g_win));
         return 0;
     }
 
@@ -510,12 +614,32 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         // a0 = win handle, a1 = packed (x|y<<12|w<<24|h<<36), a2 = src pixels
         return w_blit_at((int)a0, a1, (uint64_t)a2);
 
+    case NEX_SYS_SURFACE_ATTACH:              // 0x0124
+        // a0 = win, a1 = user pixel buffer, a2 = packed (w | h<<16).
+        // The buffer stays in the caller's space; COMMIT copies out of it.
+        return w_attach((int)a0, a1, a2);
+
+    case NEX_SYS_SURFACE_COMMIT:              // 0x0125
+        // a0 = win, a1 = packed dest rect (x|y<<12|w<<24|h<<36).
+        // Source is the attached buffer's top-left, w x h of the rect.
+        {
+            WinsrvWin* wp = w_by_handle((int)a0);
+            if (!wp) return -(int64_t)NEX_ESTALE;
+            if (!px_eq(wp->owner, g_current->id)) return -(int64_t)NEX_EPERM;
+            return w_commit(*wp, a1);
+        }
+
     case NEX_SYS_EV_POLL: {                   // 0x0130
         // a0 = user array of NexEv, a1 = max.  Non-blocking drain; events
         // are injected by the desktop's input hooks (device polling moves
         // into this handler once the kernel exposes a poll hook).
         if (!(g_current->caps & NEX_CAP_EV_INPUT)) return -(int64_t)NEX_EPERM;
         if (g_focus < 0 || g_focus >= g_win_n) return 0;
+        // The focus ring is global but the event queue is per window: if the
+        // focused window belongs to ANOTHER package, this caller must get
+        // nothing.  Without this check any package could drain a peer's
+        // mouse and keyboard stream just by polling while it held focus.
+        if (!px_eq(g_win[g_focus].owner, g_current->id)) return 0;
         WinsrvWin& w = g_win[g_focus];
         int max = (int)a1;
         if (max <= 0) return 0;
@@ -538,12 +662,6 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         if (!(g_current->caps & NEX_CAP_GUI_WINDOW))
             return -(int64_t)NEX_EPERM;
         return 0;                             // cosmetic only; lands with P2
-
-    case NEX_SYS_SURFACE_ATTACH: case NEX_SYS_SURFACE_COMMIT:
-        // ATTACH is the shm-based surface of the final design; it needs the
-        // user64 space-mapping export (channel M-021/M-023).  COMMIT is a
-        // no-op for the blit path.  Both stay ENOSYS for now.
-        return -(int64_t)NEX_ENOSYS;
 
     default:
         return -(int64_t)NEX_ENOSYS;
