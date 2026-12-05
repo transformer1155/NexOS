@@ -73,6 +73,15 @@ def wait_for(substr, timeout=40.0):
     return False
 
 
+def wait_for_re(pattern, timeout=40.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if re.search(pattern, log_data()):
+            return True
+        time.sleep(0.3)
+    return False
+
+
 def main():
     if not os.path.exists(IMG):
         print(f"ERROR: image {IMG} not found (copy build/os_v2.img first)")
@@ -107,7 +116,7 @@ def main():
             return 1
 
         # registry must be parsed during boot (no typing needed)
-        have_reg = wait_for("[K64-PKEXEC] registry: 4 package(s)", 20)
+        have_reg = wait_for_re(r"\[K64-PKEXEC\] registry: \d+ package\(s\)", 20)
         print(f"[*] registry line seen: {have_reg}")
 
         logged = False
@@ -175,7 +184,7 @@ def main():
             ok = False
 
     need("[K64-LOGIN] OK user=root" in data, "shell login never happened")
-    need("[K64-PKEXEC] registry: 4 package(s)" in data,
+    need(re.search(r"\[K64-PKEXEC\] registry: \d+ package\(s\)", data) is not None,
          "pkgexec registry was not parsed at boot")
     need("nexos.app.hello" in data, "hello package missing from the registry")
     need("entry=hello_win" in data, "pkgs list did not show the entry blob")

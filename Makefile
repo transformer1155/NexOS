@@ -796,7 +796,7 @@ $(SFS_DIR)/badptr: tools/badptr.S | $(SFS_DIR)
 	$(AS) $(ASFLAGS_ELF) tools/badptr.S -o $(BUILD)/badptr.o
 	$(LD) -m elf_i386 -static -Ttext=$(USERDEMO_TEXT) -o $(BUILD)/badptr.elf $(BUILD)/badptr.o
 	$(OBJCOPY) -O binary $(BUILD)/badptr.elf $@
-$(SFS_IMG): $(SFS_WILD) $(STUB_STAGED) $(FONTVEC_STAGED) $(DRVTEST_V1_STAGED) $(DRVTEST_V2_STAGED) $(DRVIRQ_STAGED) $(DOS_COM_STAGED) tools/sfs_gen.py tools/tex_pack.py $(SKILL_BCS) $(SFS_DIR)/userdemo $(BADPTR_BLOBS:%=$(SFS_DIR)/%) $(BADPTR64_BLOBS:%=$(SFS_DIR)/%) $(SFS_DIR)/hello.nex $(SFS_DIR)/apps.man $(SFS_DIR)/hello_win $(SFS_DIR)/hello_ring3 $(STANDALONE_MEX) $(SFS_EXTRA_MEX) | $(BUILD)
+$(SFS_IMG): $(SFS_WILD) $(STUB_STAGED) $(FONTVEC_STAGED) $(DRVTEST_V1_STAGED) $(DRVTEST_V2_STAGED) $(DRVIRQ_STAGED) $(DOS_COM_STAGED) tools/sfs_gen.py tools/tex_pack.py $(SKILL_BCS) $(SFS_DIR)/userdemo $(BADPTR_BLOBS:%=$(SFS_DIR)/%) $(BADPTR64_BLOBS:%=$(SFS_DIR)/%) $(SFS_DIR)/hello.nex $(SFS_DIR)/apps.man $(SFS_DIR)/hello_win $(SFS_DIR)/hello_ring3 $(SFS_DIR)/monitor $(SFS_DIR)/about $(STANDALONE_MEX) $(SFS_EXTRA_MEX) | $(BUILD)
 	$(PYTHON) tools/tex_pack.py
 	$(PYTHON) tools/sfs_gen.py $(SFS_DIR) $@
 
@@ -961,6 +961,26 @@ $(SFS_DIR)/hello_ring3: packages/apps/hello/ring3/hello.S | $(SFS_DIR)
 	$(AS) $(AS64FLAGS) $< -o $(BUILD)/hello_ring3.o
 	$(LD) -m elf_x86_64 -static -Ttext=0x8000000000 -o $(BUILD)/hello_ring3.elf $(BUILD)/hello_ring3.o
 	$(OBJCOPY64) -O binary $(BUILD)/hello_ring3.elf $@
+
+# Native app rewrites (P2): the managed .mex apps, redone as ring-3
+# package payloads on the P2 window server.  Same shape as hello_win:
+# per-package crt0 + one C payload + nexgfx.h (packages/payload_common).
+MON_CFLAGS64 := -x c -m64 -ffreestanding -fno-pic -fno-pie \
+                -fno-stack-protector -fno-asynchronous-unwind-tables \
+                -fno-builtin -mcmodel=large -O2 -Wall -Wextra \
+                -I packages/payload_common
+define PKG_PAYLOAD_RULE
+$(SFS_DIR)/$(1): packages/apps/$(2)/payload/crt0.S packages/apps/$(2)/payload/$(3).c packages/payload_common/nexgfx.h | $(SFS_DIR)
+	$$(AS) $$(AS64FLAGS) $$< -o $$(BUILD)/$(3)_crt0.o
+	$$(CC) $$(MON_CFLAGS64) -c packages/apps/$(2)/payload/$(3).c -o $$(BUILD)/$(3).o
+	$$(LD) -m elf_x86_64 -static -nostdlib -Ttext=0x8000000000 \
+	   -o $$(BUILD)/$(1).elf $$(BUILD)/$(3)_crt0.o $$(BUILD)/$(3).o
+	$$(OBJCOPY64) -O binary $$(BUILD)/$(1).elf $$@
+	@first=$$$$(od -An -tx1 -N1 $$@ | tr -d ' '); \
+	 test "$$$$first" = "e8" || { echo "ERROR: $(1) entry not at offset 0"; exit 1; }
+endef
+$(eval $(call PKG_PAYLOAD_RULE,monitor,monitor,monitor))
+$(eval $(call PKG_PAYLOAD_RULE,about,about,about))
 
 $(SFS_DIR)/ring64ok: tools/ring64ok.S | $(SFS_DIR)
 	$(AS) $(AS64FLAGS) tools/ring64ok.S -o $(BUILD)/ring64ok.o
@@ -2171,8 +2191,8 @@ endif
 #  them.  See include/nexos/abi_v1.h and docs/PACKAGE_REFACTOR_PLAN.md.
 KERNEL64_OBJS += $(BUILD)/pkgexec64.o
 
-$(BUILD)/pkgexec64.o: src/pkg/pkgexec.cpp src/pkg/pkgexec.h include/nexos/abi_v1.h | $(BUILD)
-	$(CC64) $(CXX64FLAGS) -I src/pkg -I include -c src/pkg/pkgexec.cpp -o $@
+$(BUILD)/pkgexec64.o: src/pkg/pkgexec.cpp src/pkg/pkgexec.h include/nexos/abi_v1.h ttf_render.h | $(BUILD)
+	$(CC64) $(CXX64FLAGS) -I src/pkg -I include -I . -c src/pkg/pkgexec.cpp -o $@
 
 $(BUILD)/kernel64.elf: $(KERNEL64_OBJS) $(BUILD)/libfreetype.a $(BUILD)/libharfbuzz.a .attic64/linker64.ld | $(BUILD)
 	$(LD64) $(LDFLAGS64) -o $@ $(KERNEL64_OBJS) $(KERNEL64_LIBS)

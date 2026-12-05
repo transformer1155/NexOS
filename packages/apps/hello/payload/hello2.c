@@ -111,8 +111,9 @@ long hello_main(void){
     if (ar != 0){
         put("HELLO2_ATTACH_FAIL\n");
     } else {
-        /* dest rect: x=0 y=20 w=420 h=2 -> source is strip[0..839] */
-        u64 cr = (u64)0 | ((u64)20 << 12) | ((u64)420 << 24) | ((u64)2 << 36);
+        /* COMMIT names the same rect in source and dest: paste the
+         * strip over the gradient's top rows (y=0..1). */
+        u64 cr = (u64)0 | ((u64)0 << 12) | ((u64)420 << 24) | ((u64)2 << 36);
         i64 cr_rc = sys3(NEX_SYS_SURFACE_COMMIT, win, (i64)cr, 0);
         if (cr_rc != 0) put("HELLO2_COMMIT_FAIL\n");
         else            put("HELLO2_ATTACH_COMMIT_OK\n");

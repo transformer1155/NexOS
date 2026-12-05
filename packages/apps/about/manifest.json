@@ -1,0 +1,46 @@
+{
+  "id": "nexos.app.about",
+  "name": "About",
+  "version": "0.2.0",
+  "abi": 1,
+  "runtime": "native",
+  "entry": "ring3/about.bin",
+  "publisher": "NexOS",
+  "description": "Native rewrite of the managed About.mex: renders the ABI/syscall summary and the live package registry via NEX_SYS_PKG_LIST.",
+  "license": "MIT",
+  "provides": [
+    "app.about"
+  ],
+  "requires": [
+    {
+      "id": "nexos.base.shell",
+      "range": ">=0.1"
+    }
+  ],
+  "capabilities": [
+    "GUI_WINDOW",
+    "EV_INPUT",
+    "PKG_LIST"
+  ],
+  "window": {
+    "max": 1,
+    "default": [
+      420,
+      280
+    ],
+    "layer": "normal"
+  },
+  "desktop": {
+    "categories": [
+      "Utility",
+      "System"
+    ],
+    "icon": "icon.png"
+  },
+  "sandbox": {
+    "address_space": "process",
+    "heap_mb": 4,
+    "network": false,
+    "restart": "no"
+  }
+}

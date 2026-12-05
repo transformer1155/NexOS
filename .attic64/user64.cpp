@@ -517,21 +517,35 @@ static long probe64_run(const char* name){
     const uint64_t kernel_cr3 = u64_cr3();
     space_switch(sp.cr3);               // copy below lands in THIS space
 
-    for (uint64_t i = 0; i < pages; i++){
-        uint64_t pa = alloc_low_frame();
-        if (!pa){
+    // Map the WHOLE user window below the stack: blob pages first, then
+    // zeroed pages for the payload's .bss / heap.  The old loop mapped
+    // only the blob itself, so any payload with a static buffer larger
+    // than the blob's tail-page rounding (#e.g. a 470 KiB frame array)
+    // page-faulted the moment it touched it -- .bss is not part of the
+    // blob file, it is empty space the program expects to exist.  The
+    // window is 2 MiB total; 512 pages minus the stack page, zero-filled,
+    // is cheap per run and gives every payload the same contract: code
+    // (<= BLOB_MAX) at the base, writable memory above it, stack on top.
+    {
+        const uint64_t win_pages = (USER_STACK_VA - USER_BASE64) / 4096;
+        uint64_t mapped = 0;
+        for (uint64_t i = 0; i < win_pages; i++){
+            uint64_t pa = alloc_low_frame();
+            if (!pa) break;                 //失控保护: partial heap is
+            if (map_in(sp.pml4, USER_BASE64 + i * 4096, pa) != 0) break;
+            uint8_t* dst = (uint8_t*)(USER_BASE64 + i * 4096);
+            for (int k = 0; k < 4096; k++)
+                dst[k] = ((uint64_t)(i * 4096 + k) < (uint64_t)n) ? buf[i * 4096 + k] : 0;
+            mapped++;
+        }
+        if (mapped < pages){                // could not even fit the blob
             u64_serial("[probe64] out of low frames\n");
             space_switch(kernel_cr3); space_destroy(&sp);
             return -16;
         }
-        if (map_in(sp.pml4, USER_BASE64 + i * 4096, pa) != 0){
-            u64_serial("[probe64] map failed\n");
-            space_switch(kernel_cr3); space_destroy(&sp);
-            return -17;
-        }
-        uint8_t* dst = (uint8_t*)(USER_BASE64 + i * 4096);
-        for (int k = 0; k < 4096; k++)
-            dst[k] = ((uint64_t)(i * 4096 + k) < (uint64_t)n) ? buf[i * 4096 + k] : 0;
+        u64_serial("[probe64] window pages mapped=");
+        u64_dec(mapped);
+        u64_serial("\n");
     }
     // One stack page at the top of the window.
     uint64_t spa = alloc_low_frame();

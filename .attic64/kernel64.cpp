@@ -3885,6 +3885,18 @@ extern "C" void bigbuf_free(void* ptr){
     }
 }
 
+// P2: what the package layer can honestly report about memory.  Pages and
+// spans currently held, not a heap watermark -- claiming "free memory"
+// here would mean parsing the PMM free list, which nothing upstream needs
+// yet.  Called from pkg_syscall(NEX_SYS_STAT).
+extern "C" void bigbuf_stats(uint32_t* spans, uint32_t* pages){
+    uint32_t n = 0, pg = 0;
+    for (int i = 0; i < BIGBUF_MAX; i++)
+        if (g_bigbuf[i].ptr){ n++; pg += g_bigbuf[i].pages; }
+    if (spans) *spans = n;
+    if (pages) *pages = pg;
+}
+
 // =====================================================================
 //  Virtual Memory Manager (VMM)
 // =====================================================================

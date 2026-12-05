@@ -20,6 +20,7 @@
 // =====================================================================
 #include "pkgexec.h"
 #include "nexos/abi_v1.h"
+#include "ttf_render.h"   // open-source engine (stb_truetype) for title-bar text
 
 extern "C" void serial_puts(const char* s);
 extern "C" void serial_puts_dec(int v);
@@ -27,6 +28,7 @@ extern "C" int  kern_fs_read(const char* name, unsigned char* buf, int bufsize);
 extern "C" long user64_run_blob(const char* name);  // Stage 22 probe path, with rc
 extern "C" void* bigbuf_alloc(uint32_t size);    // PMM-backed large buffers
 extern "C" void  bigbuf_free(void* ptr);
+extern "C" void  bigbuf_stats(uint32_t* spans, uint32_t* pages);
 
 // ---------------------------------------------------------------------
 //  Local helpers (no libc in the kernel)
@@ -110,16 +112,132 @@ const uint64_t USER_LIMIT64 = 0x8000200000ull;
 } // anonymous namespace
 
 // =====================================================================
-//  winsrv -- package window service (P1b)
+//  winsrv -- package window service (P2: real compositor)
 // ---------------------------------------------------------------------
-//  Content-only windows: the title text is stored for the shell package
-//  (P2 owns decorations).  Surfaces are kernel-side 0x00RRGGBB buffers
-//  (same pixel format as the legacy backbuffer, so composite is a plain
-//  row copy).  Until a scheduler exists a window outlives its package:
-//  each pkgexec_run() closes the windows of a previous run of the same
-//  package, so a re-run is a fresh session, and `pkgs close` will land
-//  with the scheduler.
+//  P1b composited bare content rectangles.  P2 makes each window a FRAME
+//  the kernel draws: a 1px border, a 20px title bar with the title text
+//  and a close button, and a focus highlight.  The frame is drawn by the
+//  compositor, not by the package, so every window looks like a window
+//  regardless of what its payload paints -- and the close button works
+//  for windows whose payload has already exited.
+//
+//  Screen geometry (content rect (x,y,w,h) is the package's surface):
+//      frame_x0 = x-1,  frame_y0 = y-21, frame_x1 = x+w+1, frame_y1 = y+h+1
+//  The close button is a 14x14 red square in the title bar, 3px in from
+//  the frame's right edge.  Array index == z-order (last = topmost);
+//  clicking a window raises it to the top.
 // =====================================================================
+namespace {
+
+const int WINSRV_TB = 20;   // title bar height
+const int WINSRV_BW = 1;    // border thickness
+
+// Frame colors.  Focused vs unfocused must differ in a way a pixel test
+// can see, not just a human.
+const uint32_t COL_TITLE_FOCUS = 0x1E5FA8;
+const uint32_t COL_TITLE_BLUR  = 0x34343E;
+const uint32_t COL_BORDER_FOCUS= 0x4C9BE8;
+const uint32_t COL_BORDER_BLUR = 0x1A1A20;
+const uint32_t COL_CLOSE_BG    = 0xB03028;
+const uint32_t COL_CLOSE_X     = 0xF4F4F4;
+const uint32_t COL_TITLE_TEXT  = 0xEEEEEE;
+const uint32_t COL_TITLE_DIM   = 0x9A9AA4;
+
+// --- tiny 5x7 font (kernel-side title bar text) ----------------------
+// Column-encoded (5 columns x 7 rows, bit 0 = top).  Lowercase maps to
+// uppercase: titles are labels, not prose.  Glyphs not in the table
+// render as a box, which is a visible bug rather than a silent blank.
+struct Glyph5x7 { char ch; uint8_t col[5]; };
+const Glyph5x7 G_FONT[] = {
+    {' ',{0x00,0x00,0x00,0x00,0x00}},
+    {'0',{0x3E,0x51,0x49,0x45,0x3E}}, {'1',{0x00,0x42,0x7F,0x40,0x00}},
+    {'2',{0x42,0x61,0x51,0x49,0x46}}, {'3',{0x21,0x41,0x45,0x4B,0x31}},
+    {'4',{0x18,0x14,0x12,0x7F,0x10}}, {'5',{0x27,0x45,0x45,0x45,0x39}},
+    {'6',{0x3C,0x4A,0x49,0x49,0x30}}, {'7',{0x22,0x41,0x49,0x49,0x36}},
+    {'8',{0x3E,0x41,0x49,0x49,0x3E}}, {'9',{0x3E,0x49,0x49,0x4A,0x32}},
+    {'A',{0x7E,0x11,0x11,0x11,0x7E}}, {'B',{0x7F,0x49,0x49,0x49,0x36}},
+    {'C',{0x3E,0x41,0x41,0x41,0x22}}, {'D',{0x7F,0x41,0x41,0x22,0x1C}},
+    {'E',{0x7F,0x49,0x49,0x49,0x41}}, {'F',{0x7F,0x09,0x09,0x09,0x01}},
+    {'G',{0x3E,0x41,0x49,0x49,0x3A}}, {'H',{0x7F,0x08,0x08,0x08,0x7F}},
+    {'I',{0x00,0x41,0x7F,0x41,0x00}}, {'J',{0x20,0x40,0x41,0x3F,0x01}},
+    {'K',{0x7F,0x08,0x14,0x22,0x41}}, {'L',{0x7F,0x40,0x40,0x40,0x40}},
+    {'M',{0x7F,0x02,0x04,0x02,0x7F}}, {'N',{0x7F,0x04,0x08,0x10,0x7F}},
+    {'O',{0x3E,0x41,0x41,0x41,0x3E}}, {'P',{0x7F,0x09,0x09,0x09,0x06}},
+    {'Q',{0x3E,0x41,0x51,0x21,0x5E}}, {'R',{0x7F,0x09,0x19,0x29,0x46}},
+    {'S',{0x46,0x49,0x49,0x49,0x31}}, {'T',{0x01,0x01,0x7F,0x01,0x01}},
+    {'U',{0x3F,0x40,0x40,0x40,0x3F}}, {'V',{0x1F,0x20,0x40,0x20,0x1F}},
+    {'W',{0x3F,0x40,0x38,0x40,0x3F}}, {'X',{0x63,0x14,0x08,0x14,0x63}},
+    {'Y',{0x07,0x08,0x70,0x08,0x07}}, {'Z',{0x61,0x51,0x49,0x45,0x43}},
+    {'-',{0x08,0x08,0x08,0x08,0x08}}, {'.',{0x00,0x60,0x60,0x00,0x00}},
+    {'/',{0x20,0x10,0x08,0x04,0x02}}, {':',{0x00,0x36,0x36,0x00,0x00}},
+    {'(',{0x08,0x04,0x02,0x04,0x08}}, {')',{0x08,0x02,0x04,0x08,0x02}},
+};
+const int G_FONT_N = (int)(sizeof(G_FONT) / sizeof(G_FONT[0]));
+
+const uint8_t* g_lookup(char c){
+    char u = (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
+    for (int i = 0; i < G_FONT_N; i++)
+        if (G_FONT[i].ch == u) return G_FONT[i].col;
+    return 0;
+}
+
+// NULL-glyph fallback = space (index 0).  The first version fell back to
+// '?', which is not in the table either -- a second NULL, dereferenced.
+inline const uint8_t* g_fallback(void){ return G_FONT[0].col; }
+
+// Clipped pixel put for the frame painter (screen space).
+inline void fr_px(uint32_t* bb, int fbw, int fbh, int x, int y, uint32_t c){
+    if (x < 0 || y < 0 || x >= fbw || y >= fbh) return;
+    bb[(uint64_t)y * fbw + x] = c;
+}
+
+// Draw one 5x7 glyph scaled 2x (10x14 on screen -- readable in the 20px
+// title bar), clipped to the framebuffer.
+void fr_glyph(uint32_t* bb, int fbw, int fbh, int x, int y, char c, uint32_t col){
+    const uint8_t* g = g_lookup(c);
+    if (!g) g = g_fallback();
+    for (int cx = 0; cx < 5; cx++){
+        uint8_t bits = g[cx];
+        for (int cy = 0; cy < 7; cy++){
+            if (bits & (1u << cy)){
+                for (int sy = 0; sy < 2; sy++)
+                    for (int sx = 0; sx < 2; sx++)
+                        fr_px(bb, fbw, fbh, x + cx*2 + sx, y + cy*2 + sy, col);
+            }
+        }
+    }
+}
+
+void fr_text(uint32_t* bb, int fbw, int fbh, int x, int y,
+             const char* s, uint32_t col){
+    if (!s || !s[0]) return;
+    // Primary: the open-source TTF engine (ttf_render.c, stb_truetype --
+    // the same engine the legacy desktop draws its UTF-8 UI with).  The
+    // bitmap 5x7 below stays as the fallback for boots where the TTF
+    // init failed (no font file in SFS), so the title bar is never blank.
+    if (ttf_render_ready()){
+        TtfSurface srf;
+        srf.pixels = bb;
+        srf.w = fbw;
+        srf.h = fbh;
+        ttf_render_set_surface(&srf);
+        // 14px YaHei strokes blend at ~0.65 coverage on this rasterizer,
+        // which leaves the title washed out over the blue bar.  A dark
+        // drop shadow plus two color passes bring the core near full
+        // opacity (1-(1-a)^2) and keep the glyphs legible at this size.
+        render_text_ttf(s, x + 1, y + 4, 14, 0x101418);
+        render_text_ttf(s, x, y + 3, 14, col);
+        render_text_ttf(s, x, y + 3, 14, col);
+        return;
+    }
+    for (int i = 0; s[i] && i < 48; i++){
+        fr_glyph(bb, fbw, fbh, x, y, s[i], col);
+        x += 12;                            // 2x scale + 2px tracking
+    }
+}
+
+} // anonymous namespace
+
 namespace {
 
 struct WinsrvWin {
@@ -234,11 +352,16 @@ int w_commit(WinsrvWin& w, uint64_t packed){
     if (!w.att) return -(int64_t)NEX_EINVAL;          // nothing attached
     if (x < 0 || y < 0 || x + bw > w.w || y + bh > w.h)
         return -(int64_t)NEX_EINVAL;
-    if (bw > w.att_w || bh > w.att_h) return -(int64_t)NEX_EINVAL;
+    // The attached buffer is a WINDOW-SIZED frame: the committed rect
+    // names the SAME region in both source and destination.  The first
+    // version always read from the buffer's top rows, so a band-by-band
+    // flush repeated row 0 seven times (visible in the About window's
+    // screenshot) instead of flushing each band.
+    if (y + bh > w.att_h || x + bw > w.att_w) return -(int64_t)NEX_EINVAL;
     for (int r = 0; r < bh; r++)
         for (int c = 0; c < bw; c++)
             w.px[(uint64_t)(y + r) * w.pitch + (x + c)] =
-                w.att[(uint64_t)r * w.att_w + c];
+                w.att[(uint64_t)(y + r) * w.att_w + (x + c)];
     w.dirty = 1;
     return 0;
 }
@@ -277,6 +400,32 @@ int w_attach(int handle, uint64_t user_buf, uint64_t packed_wh){
 
 } // anonymous namespace
 
+// Frame rect (screen space) of a window: content plus border and title bar.
+inline int fr_x0(const WinsrvWin& w){ return w.x - WINSRV_BW; }
+inline int fr_y0(const WinsrvWin& w){ return w.y - WINSRV_TB - WINSRV_BW; }
+inline int fr_x1(const WinsrvWin& w){ return w.x + w.w + WINSRV_BW; }
+inline int fr_y1(const WinsrvWin& w){ return w.y + w.h + WINSRV_BW; }
+
+// Close button: 14x14, flush against the frame's top-right corner.
+inline int cb_x0(const WinsrvWin& w){ return fr_x1(w) - 16; }
+inline int cb_y0(const WinsrvWin& w){ return fr_y0(w) + 3; }
+
+inline int in_rect(int x, int y, int x0, int y0, int x1, int y1){
+    return x >= x0 && x < x1 && y >= y0 && y < y1;
+}
+
+// Raise a window to the top of the z-order.  Index IS z-order, so raising
+// is a record move, not a repaint: the record shifts down one past the
+// windows it jumps over, and every index in between moves up one.
+void w_raise(int idx){
+    if (idx < 0 || idx >= g_win_n) return;
+    if (idx == g_win_n - 1) return;         // already topmost
+    WinsrvWin tmp = g_win[idx];
+    for (int i = idx; i + 1 < g_win_n; i++) g_win[i] = g_win[i + 1];
+    g_win[g_win_n - 1] = tmp;
+    // the record's index changed; the caller must re-derive it
+}
+
 // Close every window a package owns and report how many went away.  Used by
 // `pkgs close <id>`; the package-side path is WIN_DESTROY.  Without this the
 // only way to get rid of a window was to run the same package again, because
@@ -311,24 +460,45 @@ extern "C" int winsrv_composite(uint32_t* backbuffer, int fbw, int fbh,
         // 420x280 surface is cheap next to the full-screen repaint that
         // just wiped it.
         if (!w.visible || !w.px) continue;
-        // clip against the framebuffer
+        int focused = (i == g_focus);
+        // ---- frame: border + title bar (drawn by the kernel, P2) -------
+        int fx0 = fr_x0(w), fy0 = fr_y0(w);
+        int fx1 = fr_x1(w), fy1 = fr_y1(w);
+        uint32_t tb  = focused ? COL_TITLE_FOCUS : COL_TITLE_BLUR;
+        uint32_t bor = focused ? COL_BORDER_FOCUS : COL_BORDER_BLUR;
+        for (int y = fy0; y < fy1; y++)
+            for (int x = fx0; x < fx1; x++)
+                fr_px(backbuffer, fbw, fbh, x, y,
+                      (y < w.y) ? tb : bor);
+        // title text (2x 5x7), vertical center in the 20px bar
+        fr_text(backbuffer, fbw, fbh, fx0 + 6, fy0 + 3, w.title,
+                focused ? COL_TITLE_TEXT : COL_TITLE_DIM);
+        // close button: red square with a white X
+        for (int y = 0; y < 14; y++)
+            for (int x = 0; x < 14; x++)
+                fr_px(backbuffer, fbw, fbh, cb_x0(w) + x, cb_y0(w) + y,
+                      COL_CLOSE_BG);
+        for (int k = 0; k < 10; k++){
+            fr_px(backbuffer, fbw, fbh, cb_x0(w) + 2 + k, cb_y0(w) + 2 + k, COL_CLOSE_X);
+            fr_px(backbuffer, fbw, fbh, cb_x0(w) + 2 + k, cb_y0(w) + 11 - k, COL_CLOSE_X);
+        }
+        // ---- content clip ----------------------------------------------
         int x0 = w.x < 0 ? 0 : w.x;
         int y0 = w.y < 0 ? 0 : w.y;
         int x1 = w.x + w.w > fbw ? fbw : w.x + w.w;
         int y1 = w.y + w.h > fbh ? fbh : w.y + w.h;
         if (x1 <= x0 || y1 <= y0) continue;
-        // row copy: surface -> backbuffer (same 0x00RRGGBB format)
         for (int r = y0; r < y1; r++){
             uint32_t* d = backbuffer + (uint64_t)r * fbw + x0;
             const uint32_t* s = w.px + (uint64_t)(r - w.y) * w.pitch + (x0 - w.x);
             for (int c = 0; c < x1 - x0; c++) d[c] = s[c];
         }
-        if (!painted){ ux0 = x0; uy0 = y0; ux1 = x1; uy1 = y1; }
+        if (!painted){ ux0 = fx0; uy0 = fy0; ux1 = fx1; uy1 = fy1; }
         else {
-            if (x0 < ux0) ux0 = x0;
-            if (y0 < uy0) uy0 = y0;
-            if (x1 > ux1) ux1 = x1;
-            if (y1 > uy1) uy1 = y1;
+            if (fx0 < ux0) ux0 = fx0;
+            if (fy0 < uy0) uy0 = fy0;
+            if (fx1 > ux1) ux1 = fx1;
+            if (fy1 > uy1) uy1 = fy1;
         }
         painted++;
     }
@@ -339,11 +509,14 @@ extern "C" int winsrv_composite(uint32_t* backbuffer, int fbw, int fbh,
     return painted;
 }
 
+// Frame hit-test: the title bar and border belong to the window too -- a
+// click on a title bar used to fall through to the desktop underneath and
+// drag legacy windows around behind a package window's chrome.
 extern "C" int winsrv_hit(int x, int y){
     for (int i = g_win_n - 1; i >= 0; i--){    // topmost first (newest)
         WinsrvWin& w = g_win[i];
         if (!w.visible) continue;
-        if (x >= w.x && x < w.x + w.w && y >= w.y && y < w.y + w.h) return i;
+        if (in_rect(x, y, fr_x0(w), fr_y0(w), fr_x1(w), fr_y1(w))) return i;
     }
     return -1;
 }
@@ -352,10 +525,31 @@ extern "C" void winsrv_mouse(int x, int y, int down){
     int idx = winsrv_hit(x, y);
     if (idx < 0) return;
     WinsrvWin& w = g_win[idx];
-    g_focus = idx;
-    // screen coords -> window-local
-    w_ev_push(w, down ? NEX_EV_MOUSE_DOWN : NEX_EV_MOUSE_UP,
-              x - w.x, y - w.y, 0);
+    if (down){
+        // close button: highest priority inside the frame; works even
+        // after the payload exited (a window outlives its package)
+        if (in_rect(x, y, cb_x0(w), cb_y0(w), cb_x0(w) + 14, cb_y0(w) + 14)){
+            px_puts("[K64-WINSRV] close-button: win ");
+            px_putdec((unsigned long)w.handle);
+            px_puts(" (");
+            px_puts(w.title);
+            px_puts(")\n");
+            w_destroy(idx);
+            return;
+        }
+        w_raise(idx);
+        idx = g_win_n - 1;                    // record moved to the top
+        g_focus = idx;
+        // title bar (non-button): focus + raise only, no event
+        if (y < g_win[idx].y) return;
+        WinsrvWin& w2 = g_win[idx];
+        w_ev_push(w2, NEX_EV_MOUSE_DOWN, x - w2.x, y - w2.y, 0);
+    } else {
+        if (g_focus < 0 || g_focus >= g_win_n) return;
+        WinsrvWin& w2 = g_win[g_focus];
+        if (!in_rect(x, y, w2.x, w2.y, w2.x + w2.w, w2.y + w2.h)) return;
+        w_ev_push(w2, NEX_EV_MOUSE_UP, x - w2.x, y - w2.y, 0);
+    }
 }
 
 extern "C" int winsrv_key(char ch){
@@ -585,6 +779,11 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         nw.att = 0; nw.att_w = 0; nw.att_h = 0;
         nw.x = 80 + (slot % 5) * 24;
         nw.y = 60 + (slot % 5) * 24;
+        // the frame extends WINSRV_TB+1 px above the content rect; a
+        // title bar clipped off the top of the screen is an unreachable
+        // close button
+        if (nw.y < WINSRV_TB + 2) nw.y = WINSRV_TB + 2;
+        if (nw.x < WINSRV_BW) nw.x = WINSRV_BW;
         nw.visible = 1; nw.dirty = 1;
         nw.ev_head = nw.ev_tail = 0;
         px_copy(nw.title, (const char*)(uintptr_t)tlo, sizeof(nw.title));
@@ -658,10 +857,79 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         return k;
     }
 
-    case NEX_SYS_WIN_SET_TITLE:               // 0x0122
+    case NEX_SYS_WIN_SET_TITLE: {             // 0x0122
+        // a0 = user ptr to the new title, a1 = handle (or 0 = focused own
+        // window).  P2 draws the title bar in the kernel, so this is now
+        // a real operation, not the cosmetic no-op it was in P1b.
         if (!(g_current->caps & NEX_CAP_GUI_WINDOW))
             return -(int64_t)NEX_EPERM;
-        return 0;                             // cosmetic only; lands with P2
+        int handle = (int)a1;
+        WinsrvWin* wp = handle > 0 ? w_by_handle(handle)
+                                   : (g_focus >= 0 ? &g_win[g_focus] : 0);
+        if (!wp) return -(int64_t)NEX_ESTALE;
+        if (!px_eq(wp->owner, g_current->id)) return -(int64_t)NEX_EPERM;
+        uint64_t tlo = a0;
+        if (tlo < USER_BASE64 || tlo + WINSRV_TITLE_MAX > USER_LIMIT64)
+            return -(int64_t)NEX_EFAULT;
+        px_copy(wp->title, (const char*)(uintptr_t)tlo, sizeof(wp->title));
+        return 0;
+    }
+
+    case NEX_SYS_WIN_FOCUS: {                 // 0x0126
+        // a0 = handle.  Strictly own-window: focusing a peer's window
+        // would not leak events (ev_poll is owner-checked), but it WOULD
+        // let a package bury another package's window under its own --
+        // focus and z-order are one mechanism here, so both stay
+        // owner-only.  The user clicking is the cross-package path.
+        int handle = (int)a0;
+        WinsrvWin* wp = w_by_handle(handle);
+        if (!wp) return -(int64_t)NEX_ESTALE;
+        if (!px_eq(wp->owner, g_current->id)) return -(int64_t)NEX_EPERM;
+        int idx = (int)(wp - g_win);
+        w_raise(idx);
+        g_focus = g_win_n - 1;
+        px_puts("[K64-WINSRV] focus win ");
+        px_putdec((unsigned long)handle);
+        px_puts("\n");
+        return 0;
+    }
+
+    case NEX_SYS_WIN_MOVE: {                  // 0x0127
+        // a0 = handle, a1 = (y<<16)|x.  Own window only, clamped so the
+        // frame stays reachable.
+        int handle = (int)a0;
+        WinsrvWin* wp = w_by_handle(handle);
+        if (!wp) return -(int64_t)NEX_ESTALE;
+        if (!px_eq(wp->owner, g_current->id)) return -(int64_t)NEX_EPERM;
+        int nx = (int)(a1 & 0xFFFF);
+        int ny = (int)((a1 >> 16) & 0xFFFF);
+        if (nx < WINSRV_BW) nx = WINSRV_BW;
+        if (ny < WINSRV_TB + 2) ny = WINSRV_TB + 2;
+        wp->x = nx; wp->y = ny;
+        px_puts("[K64-WINSRV] move win ");
+        px_putdec((unsigned long)handle);
+        px_puts(" to ");
+        px_putdec((unsigned long)nx);
+        px_puts(",");
+        px_putdec((unsigned long)ny);
+        px_puts("\n");
+        return 0;
+    }
+
+    case NEX_SYS_STAT: {                      // 0x0180
+        // a0 = user ptr to NexSysStat.  What THIS layer genuinely knows:
+        // window and package counts, bigbuf spans/pages.  Deliberately
+        // no fake "uptime" or "free memory" -- those need a timer and a
+        // PMM free-list walk that nothing upstream consumes yet.
+        if (a0 < USER_BASE64 || a0 + sizeof(NexSysStat) > USER_LIMIT64)
+            return -(int64_t)NEX_EFAULT;
+        NexSysStat* o = (NexSysStat*)(uintptr_t)a0;
+        o->windows_live = g_win_n;
+        o->focus_handle = (g_focus >= 0) ? g_win[g_focus].handle : 0;
+        o->packages     = g_reg_n;
+        bigbuf_stats(&o->buf_spans, &o->buf_pages);
+        return 0;
+    }
 
     default:
         return -(int64_t)NEX_ENOSYS;

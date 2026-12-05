@@ -73,10 +73,12 @@ extern "C" {
 
 #define NEX_SYS_WIN_CREATE      0x0120  /* a0=title(user), a1=(h<<16)|w  */
 #define NEX_SYS_WIN_DESTROY     0x0121  /* a0=win handle (1-based)       */
-#define NEX_SYS_WIN_SET_TITLE   0x0122  /* a0=win, a1=title              */
+#define NEX_SYS_WIN_SET_TITLE   0x0122  /* a0=title(user), a1=win (0=focused) */
 #define NEX_SYS_SURFACE_BLIT    0x0123  /* a0=win, a1=packed xywh, a2=src*/
 #define NEX_SYS_SURFACE_ATTACH  0x0124  /* a0=win, a1=buf(user), a2=(h<<16)|w */
-#define NEX_SYS_SURFACE_COMMIT  0x0125  /* a0=win, a1=packed xywh        */
+#define NEX_SYS_SURFACE_COMMIT  0x0125  /* a0=win, a1=packed xywh (same-rect flush) */
+#define NEX_SYS_WIN_FOCUS       0x0126  /* a0=win (own windows only)     */
+#define NEX_SYS_WIN_MOVE        0x0127  /* a0=win, a1=(y<<16)|x          */
 
 #define NEX_SYS_EV_POLL         0x0130  /* a0=ev,a1=max (non-blocking)   */
 
@@ -100,6 +102,8 @@ extern "C" {
 #define NEX_SYS_PKG_LIST        0x0170  /* a0=out, a1=max -> count      */
 #define NEX_SYS_PKG_LAUNCH      0x0171  /* a0=bundle_id -> space handle */
 #define NEX_SYS_PKG_INSTALL     0x0172  /* a0=path, a1=fs_type          */
+
+#define NEX_SYS_STAT            0x0180  /* a0=NexSysStat* (out)         */
 #define NEX_SYS_PKG_REMOVE      0x0173  /* a0=bundle_id                 */
 #define NEX_SYS_PKG_EVENTS      0x0174  /* a0=out, a1=max -> count      */
 
@@ -185,6 +189,18 @@ typedef struct NexPkgInfo {
     uint32_t flags;         /* NEX_PKG_F_*                                */
     uint32_t pad;
 } NexPkgInfo;               /* 176 bytes */
+
+/* NEX_SYS_STAT (0x0180) output: only what the package layer genuinely
+ * measures.  Every field is a live counter, not a placeholder -- a future
+ * uptime/free-memory field gets added when a timer / PMM walk exists. */
+typedef struct NexSysStat {
+    uint32_t windows_live;  /* windows composited right now              */
+    uint32_t focus_handle;  /* focused window's handle, 0 = none         */
+    uint32_t packages;      /* registered packages                       */
+    uint32_t buf_spans;     /* live bigbuf allocations                   */
+    uint32_t buf_pages;     /* pages held by those allocations           */
+    uint32_t pad;
+} NexSysStat;               /* 24 bytes */
 
 #define NEX_RUNTIME_MANAGED 1  /* .mex on MiniCLR                         */
 #define NEX_RUNTIME_NATIVE  2  /* ELF64 REL driver/plugin                 */

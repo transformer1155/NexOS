@@ -846,6 +846,29 @@ tools/pkg/test_winsrv.py build/os_v2.img
 
 **留给 P2：** 真正的窗口调度/焦点管理（close 只是手动回收）、shm 式 surface 双缓冲。
 
+### M-027 · P2 窗口合成器 + 原生应用重写（完成）
+
+**日期：** Dec-5
+**作者：** k64 段会话
+**状态：** ✅ 已完成并提交
+
+**winsrv 升级为真合成器：**
+- 内核侧绘制窗口框：1px 边框 + 20px 标题栏 + 14x14 红色关闭按钮；焦点窗口亮蓝(0x1E5FA8)/亮边框，非焦点暗灰——像素可测。
+- 标题文字走 **开源 TTF 引擎**（ttf_render.c / stb_truetype，`ttf_render_ready()` 守卫 + 5x7 位图回退）；14px + 深色投影 + 双重绘制补足细字重覆盖率。
+- 命中测试升级为**整框**（点标题栏不再穿透到桌面）；关闭按钮优先级最高，payload 退出后仍可关窗。
+- 点击聚焦 + 提升 z-order（`w_raise`，索引即层序）；`winsrv_mouse` 重写（down/up 按焦点路由，UP 只发给焦点窗内容区）。
+- 新 syscall：`WIN_FOCUS 0x0126`（仅自己的窗）、`WIN_MOVE 0x0127`（clamp 保证标题栏可达）、`WIN_SET_TITLE 0x0122` 落地、`NEX_SYS_STAT 0x0180`（windows/packages/bigbuf 实测值，无假 uptime）。
+
+**载荷运行时的系统性修复：** probe64 原来只映射 blob 自身——任何带大 `.bss` 的载荷一碰就 #PF。现在映射**整个 2MiB 用户窗口**（blob 页 + 清零堆页 + 栈）。`SURFACE_COMMIT` 改同坐标刷新（旧行为源恒取缓冲顶部，About 窗第一行重复 7 次——截图抓的）。
+
+**原生应用重写（前两个）：** `nexos.app.monitor`（NEX_SYS_STAT → 活动条形图）、`nexos.app.about`（ABI 摘要 + PKG_LIST 注册表），`packages/payload_common/nexgfx.h` 共享 5x7 字形/syscall 镜像；均入 Makefile（模板规则），packages.man 由 manifest 树再生成（6 包）。
+
+**测试基建修复：** `test_winsrv.py` 的 reader_loop 把 recv 超时（socket.timeout 属于 OSError）当终止——第一条 >1s 静默就杀掉读线程，多包测试全断；改 continue。装饰像素断言三查全过。`test_pkgexec.py` 的 "4 package(s)" 硬编码改正则。
+
+**验收：** winsrv（含装饰+新包）、pkgexec、--suite、--drv、--irq 全 PASS；`make check-k64` clean；镜像同步 webemu。截图证认：三窗层叠、焦点高亮、TTF 标题、About 列出 6 包。
+
+**留给 P3：** 标题栏拖拽移动、真正调度器（并发包驻留）、Monitor 动态刷新（需定时器 wakeup）、其余托管应用继续原生重写。
+
 ## 7. 决策记录
 
 | ID | 日期 | 决定 | 理由 | 可推翻条件 |

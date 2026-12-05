@@ -50,12 +50,20 @@ def wait_sock(port, timeout=40.0):
 
 
 def reader_loop(sock):
-    """Append everything the guest writes to COM1 into the log file."""
+    """Append everything the guest writes to COM1 into the log file.
+
+    ser has a 1.0s timeout: a quiet period on COM1 raises socket.timeout,
+    which IS an OSError subclass.  Breaking out there used to kill the
+    reader on the first >1s quiet gap -- harmless for the original
+    single-command run, fatal for a multi-package run whose later echoes
+    and output would never reach the log."""
     global _log_buf
     with open(LOG, "wb") as f:
         while True:
             try:
                 chunk = sock.recv(4096)
+            except socket.timeout:
+                continue                    # quiet period: keep reading
             except OSError:
                 break
             if not chunk:
@@ -129,6 +137,57 @@ def dark_or_red_fraction():
     return hit / max(total, 1)
 
 
+def region_stats(x0, y0, x1, y1):
+    """(blue-ish share, red-ish share, light share) inside a PPM region.
+    Fuzzy classes, not exact colors: the CRT post-process alters pixels
+    before the flip, so exact RGB equality would be flaky."""
+    with open(PPM, "rb") as f:
+        data = f.read()
+    pos = 0
+
+    def token():
+        nonlocal pos
+        while pos < len(data) and data[pos:pos + 1].isspace():
+            pos += 1
+        st = pos
+        while pos < len(data) and not data[pos:pos + 1].isspace():
+            pos += 1
+        return data[st:pos]
+
+    assert token() == b"P6"
+    w, h, _ = int(token()), int(token()), int(token())
+    pos += 1
+    pix = data[pos:]
+    blue = red = light = total = 0
+    for y in range(max(0, y0), min(y1, h)):
+        base = y * w * 3
+        for x in range(max(0, x0), min(x1, w)):
+            o = base + x * 3
+            r, g, b = pix[o], pix[o + 1], pix[o + 2]
+            total += 1
+            if b > r + 20 and b > g + 20:
+                blue += 1
+            if r > 0x50 and g < 0x40 and b < 0x40:
+                red += 1
+            if r > 0xA0 and g > 0xA0 and b > 0xA0:
+                light += 1
+    return (blue / max(total, 1), red / max(total, 1), light / max(total, 1))
+
+
+def decor_checks():
+    """The about window is created last, so it is topmost; its frame is
+    content(128,108,420x280) -> title bar y=87..107, close btn x=533..547.
+    Returns list of (ok, label)."""
+    res = []
+    b, r, l = region_stats(160, 89, 500, 106)   # title bar strip
+    res.append((b > 0.5, f"title bar blue share {b:.2%}"))
+    b2, r2, l2 = region_stats(534, 91, 546, 103)  # close button
+    res.append((r2 > 0.5, f"close button red share {r2:.2%}"))
+    b3, r3, l3 = region_stats(133, 90, 200, 104)  # title text "ABOUT"
+    res.append((l3 > 0.02, f"title text light share {l3:.2%}"))
+    return res
+
+
 def main():
     if not os.path.exists(IMG):
         print(f"ERROR: image {IMG} not found (copy build/os_v2.img first)")
@@ -193,12 +252,14 @@ def main():
              "kernel serial command console never announced itself")
         need(wait_for("[GUI] Entered GUI mode", 240), "desktop never came up")
 
-        # run the package over the serial console
-        print("[*] pkgs run nexos.app.hello (over COM1)")
-        send_cmd(ser, "pkgs run nexos.app.hello")
-        need(wait_for("[probe64] returned", 120),
-             "payload never returned (pkgs run did not complete)")
-        time.sleep(1.0)
+        # run the packages over the serial console
+        for pkg in ("nexos.app.hello", "nexos.app.monitor",
+                    "nexos.app.about"):
+            print(f"[*] pkgs run {pkg} (over COM1)")
+            send_cmd(ser, f"pkgs run {pkg}")
+            need(wait_for("[probe64] returned", 120),
+                 f"{pkg}: payload never returned (pkgs run did not complete)")
+            time.sleep(1.0)
 
         # give the compositor a few frames with the window open
         time.sleep(4.0)
@@ -238,10 +299,31 @@ def main():
     need("*** USER-MODE FAULT" not in data, "a user fault escaped")
     need("\nHALT" not in data, "kernel hard-halted")
 
+    # ---- P2: window server (decorations, focus, native app rewrites) ----
+    need("[K64-WINSRV] win_create Monitor 420x280" in data,
+         "monitor payload did not create its window")
+    need("MONITOR_RING3_WIN nexos.app.monitor" in data, "monitor identity missing")
+    need("MONITOR_STAT_OK" in data, "NEX_SYS_STAT failed in the monitor payload")
+    need("MONITOR_STAT_FAIL" not in data, "NEX_SYS_STAT was refused")
+    need("MONITOR_PAINTED" in data, "monitor payload never finished painting")
+    need("MONITOR_EV_POLL_OK" in data, "monitor ev_poll failed")
+    need(re.search(r"\[K64-PKEXEC\] run nexos\.app\.monitor rc=68", data) is not None,
+         "monitor payload did not exit 0x44 (rc not forwarded?)")
+    need("ABOUT_RING3_WIN nexos.app.about" in data, "about identity missing")
+    need("ABOUT_PKG_OK" in data,
+         "NEX_SYS_PKG_LIST failed in the about payload (PKG_LIST cap?)")
+    need("ABOUT_PAINTED" in data, "about payload never finished painting")
+    need(re.search(r"\[K64-PKEXEC\] run nexos\.app\.about rc=69", data) is not None,
+         "about payload did not exit 0x45")
+    need("*** USER-MODE FAULT" not in data, "a user fault escaped (P2 payloads)")
+
     frac = dark_or_red_fraction()
     print(f"\n[*] window-rect dark/red pixel share: {frac:.2%}")
     need(frac > 0.55,
          "package window not visible on the desktop screenshot")
+    for good, label in decor_checks():
+        need(good, "decor: " + label)
+        print(f"[*] decor {label}: {'ok' if good else 'FAIL'}")
     if os.path.exists(PPM):
         subprocess.run(["python3", "build/ppm2png.py", PPM, PNG],
                        check=False)
