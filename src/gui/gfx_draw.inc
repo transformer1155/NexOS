@@ -170,7 +170,16 @@ inline int Graphics::draw_char(int x, int y, char ch, Color fg, Color bg) {
             }
             if (g) {
                 int gx = x + xo;
-                int gy = y;   // top-align inside the 16px cell to match ASCII (afont/fla16 draw at y)
+                // Baseline-align the vector glyphs.  `y` is the top of the
+                // line cell; put the baseline at 13/16 of the em box and let
+                // each glyph's own bitmap_top (yo = -top) place the ink.
+                // Previously every glyph was drawn at gy = y, so lowercase
+                // letters (x-height < cap height) sat flush with the top of
+                // the capitals instead of resting on the baseline.  CJK
+                // (draw_cjk) stays top-aligned: its em box fills the 16px
+                // cell and baseline-aligning it would clip the glyph tops.
+                int base = (g_font_px * 13) / 16;
+                int gy = y + base + yo;
                 if (bg != (Color)-1) fill_rect(gx, gy, w, h, bg);
                 // 1x grayscale antialiasing: one coverage byte per pixel, so
                 // glyph edges stay sharp (no over-smoothing).  When rounding is

@@ -310,7 +310,7 @@ plugin_core kernel selftest: 21 passed, 0 failed
 ```
 `glyphs=125` / `hits=1,107,800` 表示 GUI 每帧文字测量/绘制确实经 `vec_advance`/`vec_glyph` 进入 FreeType 缓存；旧路径下这个数字恒为 0。截图 `build/qemu_screen_font.png` 与旧图 `build/qemu_screen_font_before.png` 字距/字形已不同（同字体家族 `Microsoft YaHei UI`，引擎换成 FreeType）。
 
-后续修正：`text_width()` 与 `draw_char()` 统一用 `vec_advance`；`vec_advance` 对 ASCII 增加按 (cp,px) 的记忆表，避免每帧每字符线性扫缓存（实测命中 45 万→110 万但帧率从 10–11 掉到 8，记忆化后回到 9）。
+后续修正：`text_width()` 与 `draw_char()` 统一用 `vec_advance`；`vec_advance` 对 ASCII 增加按 (cp,px) 的记忆表，避免每帧每字符线性扫缓存（实测命中 45 万→110 万但帧率从 10–11 掉到 8，记忆化后回到 10–12）。另外 ASCII 矢量字形改为**基线对齐**：`gy = y + base + yo`，`base = 13/16 * px`；此前 `gy = y` 忽略 `bitmap_top`，小写字母与大写顶部齐平（x-height 被顶上去了）。CJK 仍保持顶部对齐，因为 16px 行盒里基线下移会裁掉汉字字顶。
 
 ---
 
