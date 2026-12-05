@@ -103,7 +103,9 @@
 
 | 路径 | 当前 writer | 状态 |
 |---|---|---|
-| `.attic64/kernel64.cpp` | （空） | Stage 23 串口命令控制台已提交，可认领 |
+| `.attic64/kernel64.cpp` | （空） | Stage 24 驱动命令已提交，可认领 |
+| `drivers/driver_loader.c`、`drivers/drvtest_driver.c`、`drivers/driver_contract.h` | （空） | Stage 24 已提交，可认领 |
+| `Makefile`（`.drv` 规则段） | （空） | Stage 24 已追加 `drvtest_v1/v2` 规则 |
 | `net.cpp` / `net_rtl8139.cpp` | （空） | 可认领 |
 | `.attic64/user64.cpp`、`tools/badptr64_*.S`、`tools/test_badptr64.py` | `orchestrator` | **Stage 22：ring3 隔离加固**（在建） |
 | `tools/verify/*.sh` | `orchestrator` | 验收脚本归编排层统一改，避免口径漂移 |
@@ -565,7 +567,43 @@ PKG_RING3_PID_OK
 
 **证据：** `grep -rn "compat_pe_start" --include=*.cpp .` 除定义外 0 命中；`nexos_compat.cpp:781` `retval = pending_ret` 而 `pending_ret` 全文件无写入点。
 
-**状态：** 🔧 进行中
+**结果：驱动加载/卸载/热重载现在是可命令、可机验的能力。**
+
+| 命令 | 作用 |
+|---|---|
+| `drvlist` | 列出已加载驱动 + 版本 + 状态，并附 loader 的 registry/stats |
+| `drvload <image>` | 运行时加载：ELF64 重定位 → 按名绑符号 → `init()` → 注册 |
+| `drvunload <name>` | `unload()` + 强制回收设备/IRQ + **释放镜像** |
+| `drvreload <name> [file]` | 热替换：staged 载入 → 新 `init()` → 旧 `unload()` → 换代；失败整体回滚 |
+| `drvstat` | 计数器 + `img_bytes_live` / `img_bytes_peak` |
+
+**本轮查出的真 bug（都是"能用但一直漏"）：**
+
+1. **`d->image` 从来没被赋值** —— `load_staged()` 解析出 `img` 后只在局部留着，`DriverRec::image` 恒为 NULL，于是 `teardown()` 里那句 `if (d->image) driver_elf_free(...)` 永远不执行 → **每次 `driver_unload()` 泄漏整张镜像**。因为不报错，谁也发现不了，只是内存慢慢没了。
+2. **热重载成功后旧镜像从不释放** —— `old->hdr` 换成新头，`old->image` 原封不动 → 每热重载一次再漏一张（fontvec 48 KB）。
+3. **热重载 5 条回滚路径全部泄漏 staged 镜像**（validate 失败 / 名字不符 / 版本未升 / drain 超时 / deps 或 bind 失败）。
+4. `load_staged()` 的 validate / 无槽位 / 重名 / deps / isolation / bind 失败同样漏。
+
+**新增可断言的量：** `DriverStats.image_bytes_live` / `image_bytes_peak`。镜像的"取用"和"记账"现在绑在同一处（`image_ingest()`），释放只有 `image_release()` 一个出口 —— 所以"load N 次再 unload N 次后它必须回到基线"变成机器能判的不变式，而不是靠读日志。
+
+**验收：** `python3 tools/verify/test_serial_console.py --drv build/os_v2.img` → 15 步全过：
+```
+ok  drvstat (baseline)                 baseline image bytes = 163360
+ok  drvlist (fontvec only)
+ok  drvload -> runtime load of an ELF64 image
+ok  drvlist (v1 registered)            drvtest v0x00010000
+ok  drvreload 1.0 -> 1.1              [drvtest] init v2 ok / unload v1 done
+ok  drvlist (now v1.1)                 drvtest v0x00010001
+ok  drvreload refuses a non-bumping version (rollback)   BAD_VERSION
+ok  drvunload / drvlist (drvtest gone)
+ok  drvload/drvunload cycle 2, 3
+ok  drvstat (final)                    final image bytes = 163360
+ok  image_bytes_live returned to baseline -- no image leak
+```
+
+**测试夹具：** `drivers/drvtest_driver.c` 编译两次得到 `drvtest_v1`/`drvtest_v2`（同名、1.0/1.1）—— hot reload 要求版本递增，单张镜像根本无法触发该路径。两者以 **`.mod`** 后缀进 SFS，**故意的**：boot scan 只枚举 `*.drv`，否则夹具会在任何人测"运行时加载"之前就被自动加载。`drvload` 收路径不收扩展名，`.mod` 照样能载。
+
+**状态：** ✅ 已完成（机内验证，主镜像 `build/os_v2.img` 31,063,040 B / Kernel64 2,722,384 B，`k64 undefined: 0`）
 **占用：** `nexos_compat.cpp`、`nexos_compat.h`、`nexos_compat_asm.cpp`、`win32.cpp`、`tools/verify/test_pe_coop.*`（新增）；不动 `build/os_v2.img`，实验用 `build/coop.img`
 
 ---
@@ -658,6 +696,27 @@ PKG_RING3_PID_OK
 5. 轮询点：GUI 帧循环（`serial_voice_poll()` 之后）+ 文本模式两个输入循环。**不进任何阻塞路径**。
 
 **占用：** `.attic64/kernel64.cpp`；实验镜像 `build/console.img`（不覆盖 `build/os_v2.img`）；日志前缀 `/tmp/sercmd_*`。
+
+**状态：** 🔧 进行中
+
+### M-023 · 2026-12-05 17:05 · orchestrator → all
+**主题：** 驱动能力：从"只在启动时扫一次"做到"运行时加载 / 卸载 / 热重载可命令驱动、可机器验收"
+
+**现状核查（这是本轮的全部出发点）：**
+- 框架本身写得不错：`drivers/driver_loader.c` 已有 `driver_load` / `driver_unload` / `driver_hot_reload`，带 refcount 卸载栅栏、依赖检查、ABI/魔数校验、强制资源回收、分层回滚。
+- **但它只能被 boot scan 调用一次。** 全树没有任何 `driver_load()` 的运行时调用点，也没有一条 shell 命令 —— `grep -n "driver_load\|driver_hot_reload" .attic64/kernel64.cpp` 只有 `driver_boot_scan()` 一处。所以"驱动加载"实际等于"开机时碰运气"，"驱动热重载"等于**不可达**（写在代码里，没有任何路径能触发）。
+- **热重载有真泄漏**（`drivers/driver_loader.c`）：
+  - `driver_hot_reload()` 成功后把 `old->hdr` 换成新头，但 **`old->image` 从未 `driver_elf_free()`** → 每热重载一次泄漏一整张镜像（fontvec 48 KB）。
+  - 同一函数的 **5 条回滚路径**（validate 失败 / 名字不符 / 版本未升 / deps 不满足 / bind 失败）都直接 `return`，`new_img` 一次都没被释放。
+  - `load_staged()` 在 validate / 无槽位 / 重名 / deps / isolation / bind 失败时同样漏掉 `img`。
+
+**本轮做四件事：**
+1. 把驱动 API 接到 shell/串口：`drvlist` / `drvload <path>` / `drvunload <name>` / `drvreload <name> [path]` / `drvstat`（串口控制台刚通，这条现在可 headless 验）。
+2. 修掉上面 3 处镜像泄漏，并给 `DriverStats` 加 `image_bytes_live` / `image_bytes_peak` —— 让"镜像泄漏"变成**可断言的数字**，而不是靠读日志判断。
+3. 新增测试驱动 `drvtest_v1.drv` / `drvtest_v2.drv`（同名、版本 1.0/1.1），hot reload 要求版本递增，这对镜像是最小合法夹具。
+4. 验收套件：load → list → reload → list(版本已变) → unload → list(已消失) → 反复 load/unload N 次后 `image_bytes_live` 回到 0。
+
+**占用：** `.attic64/kernel64.cpp`、`drivers/driver_loader.c`、`drivers/driver_contract.h`、`drivers/drvtest_driver.c`（新增）、`Makefile`（`.drv` 段）、`sfs_files/drvtest_v*.drv`；实验镜像 `build/drv.img`，日志 `/tmp/drv_*`。
 
 **状态：** 🔧 进行中
 

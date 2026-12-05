@@ -470,6 +470,44 @@ static DriverRec* alloc_rec(void)
     return 0;
 }
 
+/* ---- image accounting ---------------------------------------------------
+ * One place that owns the "live image bytes" counter, so no path can add
+ * without a matching subtract.  An image is accounted for from the moment it
+ * is successfully parsed until driver_elf_free() releases it.               */
+static void image_bytes_add(uint32_t bytes)
+{
+    g_stats.image_bytes_live += bytes;
+    if (g_stats.image_bytes_live > g_stats.image_bytes_peak)
+        g_stats.image_bytes_peak = g_stats.image_bytes_live;
+}
+
+static void image_bytes_sub(uint32_t bytes)
+{
+    if (g_stats.image_bytes_live >= bytes) g_stats.image_bytes_live -= bytes;
+    else g_stats.image_bytes_live = 0;      /* accounting bug: clamp, never wrap */
+}
+
+/* Release a loaded image and take it out of the live-bytes accounting.
+ * Every exit path that owns an ElfDriverImage must go through here. */
+static void image_release(ElfDriverImage* img, uint32_t bytes)
+{
+    if (!img) return;
+    driver_elf_free(img);
+    image_bytes_sub(bytes);
+}
+
+/* Parse + take ownership + account, in one step.  Callers must release the
+ * image with image_release() on EVERY failure path and on teardown; because
+ * the add happens here, a failure that only subtracts can no longer drive
+ * image_bytes_live below the truth. */
+static DriverStatus image_ingest(const char* path, void** base,
+                                 uint32_t* size, ElfDriverImage** img)
+{
+    DriverStatus st = image_read(path, base, size, img);
+    if (st == DRIVER_OK && img && *img) image_bytes_add(*size);
+    return st;
+}
+
 /* ---- header validation --------------------------------------------------
  * Every check happens before any member other than magic is read, so a
  * malformed image can never steer execution.                                */
@@ -704,7 +742,8 @@ static DriverStatus teardown(DriverRec* d)
 
     /* Release the loaded ELF image last: the driver's code lives in it, so
      * nothing may run from here on. */
-    if (d->image) { driver_elf_free(d->image); d->image = 0; }
+    image_release(d->image, d->image_size);
+    d->image = 0;
 
     d->refcount = 0;
     d->unload_pending = 0;
@@ -729,8 +768,10 @@ static DriverStatus load_staged(const char* path, DriverRec** out)
 
     void* base = 0; uint32_t size = 0;
     ElfDriverImage* img = 0;
-    DriverStatus st = image_read(path, &base, &size, &img);
-    /* NOTE: img is retained on success; on any failure below it must be freed. */
+    DriverStatus st = image_ingest(path, &base, &size, &img);
+    /* img (when non-NULL) owns the mapped image and its buffer.  EVERY exit
+     * below must release it -- the failure paths used to just `return`,
+     * which leaked a whole image per rejected load. */
     if (st != DRIVER_OK) {
         serial_puts("[DRIVER] cannot read image: ");
         serial_puts(path);
@@ -740,31 +781,37 @@ static DriverStatus load_staged(const char* path, DriverRec** out)
 
     DriverHeader* h = (DriverHeader*)base;
     st = validate_header(h, size);
-    if (st != DRIVER_OK) return st;
+    if (st != DRIVER_OK) { image_release(img, size); return st; }
 
     DriverRec* d = alloc_rec();
-    if (!d) return DRIVER_ERR_NO_SPACE;
+    if (!d) { image_release(img, size); return DRIVER_ERR_NO_SPACE; }
 
     if (find_rec(h->name)) {
         serial_puts("[DRIVER] duplicate name: ");
         serial_puts(h->name);
         serial_puts("\n");
+        image_release(img, size);
         return DRIVER_ERR_DUPLICATE;
     }
 
     st = check_deps(h);
-    if (st != DRIVER_OK) return st;
+    if (st != DRIVER_OK) { image_release(img, size); return st; }
 
     st = setup_isolation(d, h);
-    if (st != DRIVER_OK) return st;
+    if (st != DRIVER_OK) { image_release(img, size); return st; }
 
     st = bind_symbols(h);
-    if (st != DRIVER_OK) return st;
+    if (st != DRIVER_OK) { image_release(img, size); return st; }
 
     d->hdr        = h;
     str_copy(d->name, h->name, DRV_MAX_NAME);
     str_copy(d->path, path, DRV_MAX_PATH);
     d->image_size = size;
+    /* THE RECORD MUST OWN THE IMAGE.  This assignment used to be missing:
+     * teardown() only ever consulted d->image, so driver_unload() freed
+     * nothing and every unload leaked the whole image (and a hot reload
+     * leaked two).  Nothing failed loudly -- it just ate kernel memory. */
+    d->image      = img;        /* accounting already done by image_ingest */
     d->refcount   = 1;              /* the caller's reference */
     d->unload_pending = 0;
     d->state      = DRV_STATE_LOADED;
@@ -784,7 +831,8 @@ static DriverStatus load_staged(const char* path, DriverRec** out)
         puts_dec((uint32_t)(-rc));
         serial_puts("\n");
         reclaim_resources(d);       /* partial init may have allocated */
-        if (d->image) { driver_elf_free(d->image); d->image = 0; }
+        image_release(d->image, d->image_size);
+        d->image = 0;
         d->hdr = 0;
         d->state = DRV_STATE_FAULTED;
         d->last_error = DRIVER_ERR_INIT_FAILED;
@@ -870,7 +918,7 @@ int driver_hot_reload(const char* name, const char* new_path)
     /* Stage the replacement while the old one is still serving users. */
     void* base = 0; uint32_t size = 0;
     ElfDriverImage* new_img = 0;
-    DriverStatus st = image_read(new_path, &base, &size, &new_img);
+    DriverStatus st = image_ingest(new_path, &base, &size, &new_img);
     if (st != DRIVER_OK) {
         g_stats.rollbacks++;
         lock_release(&g_lock);
@@ -880,6 +928,7 @@ int driver_hot_reload(const char* name, const char* new_path)
     st = validate_header(nh, size);
     if (st != DRIVER_OK) {
         g_stats.rollbacks++;
+        image_release(new_img, size);       /* staged image must never leak */
         lock_release(&g_lock);
         return (int)st;
     }
@@ -888,12 +937,14 @@ int driver_hot_reload(const char* name, const char* new_path)
          * and "reload" would silently change what the name means. */
         serial_puts("[DRIVER] hot reload name mismatch\n");
         g_stats.rollbacks++;
+        image_release(new_img, size);
         lock_release(&g_lock);
         return DRIVER_ERR_INVALID_ARG;
     }
     if (nh->version <= old->hdr->version) {
         serial_puts("[DRIVER] reload requires a version bump\n");
         g_stats.rollbacks++;
+        image_release(new_img, size);
         lock_release(&g_lock);
         return DRIVER_ERR_BAD_VERSION;
     }
@@ -915,6 +966,7 @@ int driver_hot_reload(const char* name, const char* new_path)
         serial_puts("[DRIVER] WARN: drain timed out, deferring reload\n");
         old->unload_pending = 0;
         g_stats.rollbacks++;
+        image_release(new_img, size);
         lock_release(&g_lock);
         return DRIVER_ERR_BUSY;
     }
@@ -925,6 +977,7 @@ int driver_hot_reload(const char* name, const char* new_path)
     if (st != DRIVER_OK) {
         old->unload_pending = 0;
         g_stats.rollbacks++;
+        image_release(new_img, size);
         lock_release(&g_lock);
         return (int)st;
     }
@@ -932,6 +985,7 @@ int driver_hot_reload(const char* name, const char* new_path)
     if (st != DRIVER_OK) {
         old->unload_pending = 0;
         g_stats.rollbacks++;
+        image_release(new_img, size);
         lock_release(&g_lock);
         return (int)st;
     }
@@ -950,14 +1004,20 @@ int driver_hot_reload(const char* name, const char* new_path)
     if (rc < 0) {
         serial_puts("[DRIVER] new init failed, rolling back\n");
         reclaim_resources(old);
-        if (new_img) { driver_elf_free(new_img); new_img = 0; }
+        image_release(new_img, size);
+        new_img = 0;
         old->unload_pending = 0;
         g_stats.rollbacks++;
         lock_release(&g_lock);
         return DRIVER_ERR_ROLLBACK_FAILED;
     }
 
-    /* New image is live. Now retire the old one's resources and rebind. */
+    /* New image is live. Now retire the old one's resources and rebind.
+     * The OLD image must stay mapped until its own unload() has returned --
+     * that call executes code living inside it. */
+    ElfDriverImage* old_img  = old->image;
+    uint32_t        old_size = old->image_size;
+
     old->unload_pending = 0;
     old->state = DRV_STATE_UNLOADING;
     {
@@ -968,8 +1028,11 @@ int driver_hot_reload(const char* name, const char* new_path)
     }
     reclaim_resources(old);
 
+    image_release(old_img, old_size);   /* was leaked on every reload before */
+
     old->hdr        = nh;
-    old->image_size = size;
+    old->image      = new_img;
+    old->image_size = size;     /* accounting carried over from image_ingest */
     str_copy(old->path, new_path, DRV_MAX_PATH);
     old->state      = DRV_STATE_INITED;
     old->refcount   = 0;
@@ -1143,6 +1206,12 @@ void driver_dump(void)
     puts_dec(g_stats.rollbacks);
     serial_puts(" leaks=");
     puts_dec(g_stats.leaks_detected);
+    /* The image-bytes invariant: load then unload must return this to its
+     * baseline.  A non-zero value with no drivers registered is a leak. */
+    serial_puts(" img_bytes_live=");
+    puts_dec(g_stats.image_bytes_live);
+    serial_puts(" img_bytes_peak=");
+    puts_dec(g_stats.image_bytes_peak);
     serial_puts("\n");
 }
 

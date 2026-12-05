@@ -17,7 +17,14 @@ Everything between them belongs to that command.
 
 Modes
     test_serial_console.py [image] "cmd1" "cmd2" ...   # just run them, show output
-    test_serial_console.py --suite [image]             # run the acceptance suite
+    test_serial_console.py --suite [image]             # core acceptance suite
+    test_serial_console.py --drv   [image]             # driver load / hot-reload suite
+
+The --drv suite is the one that would catch a driver-image leak: it loads,
+hot-reloads, rolls back, unloads, then compares the loader's
+image_bytes_live counter against the boot-time baseline.  That counter did
+not exist before this suite, and without it a reload leaked a whole image
+silently.
 
 Exit: 0 all pass, 1 otherwise.
 """
@@ -46,11 +53,108 @@ SUITE = [
 ]
 
 
+def _live_bytes(seg):
+    m = re.search(r"img_bytes_live=(\d+)", seg)
+    return int(m.group(1)) if m else None
+
+
+def run_driver_suite(exec_cmd):
+    """Driver lifecycle, end to end, in a running kernel.
+
+    Each step asserts the thing that step is responsible for, and the last one
+    asserts the invariant the whole exercise exists for: after load / reload /
+    rollback / unload, the loader owns exactly as much image memory as it did
+    before.  A leak in any path shows up as a number, not as a mystery
+    out-of-memory hours later.
+    """
+    rc = 0
+
+    def step(cmd, must, must_not=(), label=None):
+        nonlocal rc
+        seg, ok = exec_cmd(cmd)
+        if not ok:
+            print("FAIL: no [sh] done for %r" % cmd)
+            print(seg[-1200:])
+            rc = 1
+            return None
+        for pat in must:
+            if not re.search(pat, seg, re.M):
+                print("FAIL: %r missing /%s/" % (cmd, pat))
+                print(seg[-1500:])
+                rc = 1
+                return None
+        for pat in must_not:
+            if re.search(pat, seg, re.M):
+                print("FAIL: %r must not contain /%s/" % (cmd, pat))
+                print(seg[-1500:])
+                rc = 1
+                return None
+        print("ok  %s" % (label or cmd))
+        return seg
+
+    base_seg = step("drvstat", [r"img_bytes_live=\d+"], label="drvstat (baseline)")
+    if base_seg is None:
+        return 1
+    baseline = _live_bytes(base_seg)
+    print("    baseline image bytes = %d" % baseline)
+
+    step("drvlist", [r"fontvec"], [r"drvtest"], label="drvlist (fontvec only)")
+
+    step("drvload drvtest_v1.mod",
+         [r"\[drvtest\] init v1 ok", r"\[drv\] load .* -> OK"],
+         label="drvload -> runtime load of an ELF64 image")
+
+    step("drvlist", [r"drvtest v0x00010000"], label="drvlist (v1 registered)")
+
+    step("drvreload drvtest drvtest_v2.mod",
+         [r"\[drvtest\] init v2 ok", r"\[drvtest\] unload v1 done",
+          r"hot reload complete"],
+         label="drvreload 1.0 -> 1.1")
+
+    step("drvlist", [r"drvtest v0x00010001", r"fontvec"],
+         [r"drvtest v0x00010000"], label="drvlist (now v1.1)")
+
+    # A reload without a version bump must be REFUSED, and the staged image
+    # must be released.  Before the accounting fix this path leaked silently.
+    step("drvreload drvtest drvtest_v2.mod", [r"BAD_VERSION"],
+         label="drvreload refuses a non-bumping version (rollback)")
+
+    step("drvunload drvtest", [r"\[drvtest\] unload v2 done", r"unload complete"],
+         label="drvunload")
+
+    step("drvlist", [r"fontvec"], [r"drvtest"], label="drvlist (drvtest gone)")
+
+    # Two more full cycles, then compare against the baseline.
+    for i in range(2):
+        if step("drvload drvtest_v1.mod", [r"loaded: drvtest"], label="drvload cycle %d" % (i + 2)) is None:
+            return 1
+        if step("drvunload drvtest", [r"unload complete"], label="drvunload cycle %d" % (i + 2)) is None:
+            return 1
+
+    end_seg = step("drvstat", [r"img_bytes_live=\d+", r"rollbacks=[1-9]"],
+                   label="drvstat (final)")
+    if end_seg is None:
+        return 1
+    end = _live_bytes(end_seg)
+    print("    final image bytes    = %d" % end)
+    if end != baseline:
+        print("FAIL: image bytes grew by %d (baseline %d, final %d) -- a path leaks"
+              % (end - baseline, baseline, end))
+        rc = 1
+    else:
+        print("ok  image_bytes_live returned to baseline -- no image leak")
+    return rc
+
+
 def main():
     args = sys.argv[1:]
     suite = False
+    drv = False
     if args and args[0] == "--suite":
         suite = True
+        args = args[1:]
+    elif args and args[0] == "--drv":
+        drv = True
         args = args[1:]
     img = args[0] if args else "build/console.img"
     cmds = [c for c, _ in SUITE] if suite else args[1:]
@@ -122,17 +226,28 @@ def main():
         return cleanup(1)
     print("ok: console ready")
 
-    rc = 0
-    for cmd in cmds:
+    def exec_cmd(cmd, timeout=180):
+        """Run one line; return (output, ok).  ok is False if the end marker
+        never arrived (the console is wedged or the command hung)."""
         conn.sendall((cmd + "\n").encode())
         start = len(buf)
-        end = time.time() + 180
+        end = time.time() + timeout
         while time.time() < end:
             pump(0.5)
             if "[sh] done" in bytes(buf[start:]).decode("latin-1", "replace"):
                 break
         seg = bytes(buf[start:]).decode("latin-1", "replace")
-        if "[sh] done" not in seg:
+        return seg, ("[sh] done" in seg)
+
+    rc = 0
+    if drv:
+        rc = run_driver_suite(exec_cmd)
+        print("RESULT:", "PASS" if rc == 0 else "FAIL")
+        return cleanup(rc)
+
+    for cmd in cmds:
+        seg, ok = exec_cmd(cmd)
+        if not ok:
             print("FAIL: no [sh] done for %r" % cmd)
             print(seg[-1500:])
             rc = 1

@@ -31,6 +31,13 @@
 - **TLB 刷新必须写 `mov %0, %%cr3`（AT&T 源,目标）**。写成 `mov %%cr3,%0` 只是读 CR3，TLB 从不刷新，症状是"页表内容经内核读回完全正确，但 CPU 执行的是上一个程序的代码"（dTLB 因写入新建条目所以对，iTLB 留着旧翻译）。`map_in` 里另有逐页 `invlpg`。
 - **验收**：`python3 tools/test_badptr64.py build/os_v2.img` → 期望 `=== BADPTR64 TEST PASS ===`。含 6 个 payload（NULL/LOW/HIGH/KERNEL/UNMAPPED/ring64ok）+ `ringspace` 两空间隔离自测。判据：4 个 `cr2` 互不相同（`0x0/0x1000/0xFFFFFFFFC0000000/0x100000`）、`B_mapped=0`、`RING3_OK_64`/`PID_OK_64`/`exit code 7`。
 
+## 驱动框架（Stage 24：运行时加载 / 热重载）
+- 入口：`drvlist` / `drvload <img>` / `drvunload <name>` / `drvreload <name> [img]` / `drvstat`（`.attic64/kernel64.cpp`）。此前**唯一调用点是 boot scan**，热重载是不可达死代码。
+- **历史坑（已修）**：`DriverRec::image` 从未被赋值 → `teardown()` 的 `if (d->image) free` 永不执行 → 每次 unload 漏整张镜像；热重载成功后旧镜像也不释放；回滚路径漏 staged 镜像。
+- **不变式**：`DriverStats.image_bytes_live`。取用+记账都在 `image_ingest()`，释放只有 `image_release()`。**load→unload 必须回到基线**，这是 `--drv` 套件最后的断言。
+- **夹具**：`drvtest_v1/v2.mod`（同名 1.0/1.1）。**必须是 `.mod`**：boot scan 只枚举 `*.drv`，用 `.drv` 会被开机自动加载，运行时加载就测不到。hot reload 还要求版本递增。
+- **验收**：`python3 tools/verify/test_serial_console.py --drv build/os_v2.img`（15 步，含 rollback）。
+
 ## Win32 兼容层 D0（协作式 PE）关键事实
 - **调用链**：`win64_run()` 加载完 → `compat_pe_start(entry_rva, base)` → 首片 `compat_pe_resume(1)`（跑到第一个让出点）→ 最多 8 片补齐 → 仍在 RUNNING 就交给 `compat_pump()`（`mforms.cpp:3090` 每帧 `compat_pump(4)`）。
 - **让出点只有 4 类**：`Sleep` / `GetMessageA,W` / `PeekMessageA` / `ExitProcess`，函数体第一行 `PE_TICK()`（`#define PE_TICK() compat_pe_tick()`，非 64 位编译为空）。没有让出点的 PE 就是同步跑完，这是语义边界不是 bug。

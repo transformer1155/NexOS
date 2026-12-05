@@ -193,6 +193,16 @@ typedef struct DriverStats {
     uint32_t leaks_detected;
     uint32_t rejected_magic;
     uint32_t rejected_symbols;
+
+    /* Bytes of .drv image memory currently owned by live drivers.
+     * Every successful ingest adds its image size, every teardown (and every
+     * freed replacement image) subtracts it.  This exists because image
+     * leaks are invisible otherwise: a hot reload that forgets to free the
+     * old image keeps working, and only fails hours later when kmalloc runs
+     * dry.  With this counter the invariant "load(N) then unload(N) leaves
+     * image_bytes_live == baseline" is machine-checkable. */
+    uint32_t image_bytes_live;
+    uint32_t image_bytes_peak;
 } DriverStats;
 void driver_stats(DriverStats* out);
 

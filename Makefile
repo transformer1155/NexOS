@@ -410,6 +410,54 @@ $(STUB_STAGED): $(STUB_DRV)
 stub-drv: $(STUB_STAGED)
 
 # ---------------------------------------------------------------------
+#  drvtest_v1.drv / drvtest_v2.drv -- the hot-reload test fixture
+# ---------------------------------------------------------------------
+#  driver_hot_reload() requires the replacement to have the SAME name and a
+#  HIGHER version (a reload must not silently redefine a name, and reloading
+#  an identical build hides bugs).  One image therefore cannot exercise the
+#  path at all, so this driver is built TWICE from one source:
+#
+#      drvtest_v1.drv   ELF64, name "drvtest", version 0x00010000
+#      drvtest_v2.drv   ELF64, name "drvtest", version 0x00010001
+#
+#  Both are staged on SFS so a live kernel can be told
+#  `drvload drvtest_v1.drv` then `drvreload drvtest drvtest_v2.drv`.
+DRVTEST_V1        := $(BUILD)/drvtest_v1.drv
+DRVTEST_V2        := $(BUILD)/drvtest_v2.drv
+# Staged with a .mod suffix ON PURPOSE: the boot scan enumerates *.drv and
+# would load the fixture before anyone could test runtime loading.  drvload
+# takes a path, not an extension, so .mod is loadable on demand and invisible
+# to the automatic scan.
+DRVTEST_V1_STAGED := $(SFS_DIR)/drvtest_v1.mod
+DRVTEST_V2_STAGED := $(SFS_DIR)/drvtest_v2.mod
+
+$(BUILD)/drvtest_v1.o: drivers/drvtest_driver.c drivers/driver_contract.h | $(BUILD)
+	$(CC64) -x c $(DRV64_CFLAGS) -DDRVTEST_VERSION=0x00010000u -DDRVTEST_TAG='"v1"' \
+		-Idrivers -c $< -o $@
+
+$(BUILD)/drvtest_v2.o: drivers/drvtest_driver.c drivers/driver_contract.h | $(BUILD)
+	$(CC64) -x c $(DRV64_CFLAGS) -DDRVTEST_VERSION=0x00010001u -DDRVTEST_TAG='"v2"' \
+		-Idrivers -c $< -o $@
+
+$(DRVTEST_V1): $(BUILD)/drvtest_v1.o | $(BUILD)
+	$(LD64) -m elf_x86_64 -r -o $@ $<
+	@echo "    drvtest_v1.drv -> $@ (ELF64 ET_REL, v1.0)"
+
+$(DRVTEST_V2): $(BUILD)/drvtest_v2.o | $(BUILD)
+	$(LD64) -m elf_x86_64 -r -o $@ $<
+	@echo "    drvtest_v2.drv -> $@ (ELF64 ET_REL, v1.1)"
+
+$(DRVTEST_V1_STAGED): $(DRVTEST_V1)
+	cp $(DRVTEST_V1) $@
+	@echo "    staged $(DRVTEST_V1_STAGED)"
+
+$(DRVTEST_V2_STAGED): $(DRVTEST_V2)
+	cp $(DRVTEST_V2) $@
+	@echo "    staged $(DRVTEST_V2_STAGED)"
+
+drvtest-drv: $(DRVTEST_V1_STAGED) $(DRVTEST_V2_STAGED)
+
+# ---------------------------------------------------------------------
 #  Hot-loadable driver framework, 64-bit build  (task-8)
 # ---------------------------------------------------------------------
 #  driver_loader.c + driver_elf.c used to be linked ONLY into the 32-bit
@@ -723,7 +771,7 @@ $(SFS_DIR)/badptr: tools/badptr.S | $(SFS_DIR)
 	$(AS) $(ASFLAGS_ELF) tools/badptr.S -o $(BUILD)/badptr.o
 	$(LD) -m elf_i386 -static -Ttext=$(USERDEMO_TEXT) -o $(BUILD)/badptr.elf $(BUILD)/badptr.o
 	$(OBJCOPY) -O binary $(BUILD)/badptr.elf $@
-$(SFS_IMG): $(SFS_WILD) $(STUB_STAGED) $(FONTVEC_STAGED) $(DOS_COM_STAGED) tools/sfs_gen.py tools/tex_pack.py $(SKILL_BCS) $(SFS_DIR)/userdemo $(BADPTR_BLOBS:%=$(SFS_DIR)/%) $(BADPTR64_BLOBS:%=$(SFS_DIR)/%) $(SFS_DIR)/hello.nex $(SFS_DIR)/apps.man $(STANDALONE_MEX) $(SFS_EXTRA_MEX) | $(BUILD)
+$(SFS_IMG): $(SFS_WILD) $(STUB_STAGED) $(FONTVEC_STAGED) $(DRVTEST_V1_STAGED) $(DRVTEST_V2_STAGED) $(DOS_COM_STAGED) tools/sfs_gen.py tools/tex_pack.py $(SKILL_BCS) $(SFS_DIR)/userdemo $(BADPTR_BLOBS:%=$(SFS_DIR)/%) $(BADPTR64_BLOBS:%=$(SFS_DIR)/%) $(SFS_DIR)/hello.nex $(SFS_DIR)/apps.man $(STANDALONE_MEX) $(SFS_EXTRA_MEX) | $(BUILD)
 	$(PYTHON) tools/tex_pack.py
 	$(PYTHON) tools/sfs_gen.py $(SFS_DIR) $@
 

@@ -4053,6 +4053,13 @@ static void cmd_help(){
     term.write("  sudo <cmd>  Run a command as root\n");
     term.write("  perm [reset] Inspect / clear remembered grants\n");
 
+    term.write("\nDrivers (hot-loadable .drv images):\n");
+    term.write("  drvlist     List loaded drivers + registry stats\n");
+    term.write("  drvload <f> Load, relocate and init a driver image at run time\n");
+    term.write("  drvunload <n> Unload a driver (unload() + forced reclamation)\n");
+    term.write("  drvreload <n> [file] Hot-replace with a higher version,\n");
+    term.write("              rolling back if the new init() fails\n");
+    term.write("  drvstat     Loader counters incl. live driver image bytes\n");
     term.write("\nGUI:\n");
     term.write("  gui         Enter graphical desktop (VBE framebuffer)\n");
     term.write("  ESC         Exit GUI mode and return to text\n");
@@ -6173,7 +6180,8 @@ static const char* g_cmd_table[] = {
     // These dispatch fine but were missing here, so Tab-completion would
     // never offer them -- during the serial-console work that made them look
     // like non-commands.
-    "winapp", "probe64", "ringspace", "pkgs"
+    "winapp", "probe64", "ringspace", "pkgs",
+    "drvlist", "drvload", "drvunload", "drvreload", "drvstat"
 };
 static const int g_cmd_count = sizeof(g_cmd_table)/sizeof(g_cmd_table[0]);
 
@@ -6997,6 +7005,129 @@ static void cmd_sudo(const char* args){
     g_sudo_active = saved;
     if(!saved){ term.write("[sudo] returned to "); term.write(g_users[g_login_idx].name); term.put_char('\n'); }
 }
+// =====================================================================
+//  Driver commands: runtime load / unload / hot reload of a .drv image
+// ---------------------------------------------------------------------
+//  drivers/driver_loader.c has always exported driver_load(),
+//  driver_unload() and driver_hot_reload(), but the ONLY caller in the whole
+//  tree was driver_boot_scan() -- once at boot.  So a driver could be
+//  installed exactly once per boot, and hot reload was unreachable code.
+//  These commands are the missing control surface.
+//
+//  Every result line is written to BOTH the VGA terminal and the serial
+//  console, because the loader itself only ever prints to serial and the
+//  console user would otherwise see nothing at all.
+// =====================================================================
+// Output goes to the terminal ONLY.  When the command came in over the
+// serial console, the console's SSH sink mirrors term.write() to COM1 for
+// free -- writing to both would duplicate every character on the wire.
+static void drv_out(const char* s){ term.write(s); }
+static void drv_out_dec(int v){ term.write_dec(v); }
+
+static void drv_hex(uint32_t v){
+    static const char* hx = "0123456789ABCDEF";
+    char b[11]; b[0]='0'; b[1]='x';
+    for (int i = 0; i < 8; i++) b[2+i] = hx[(v >> (28 - i*4)) & 0xF];
+    b[10] = 0;
+    drv_out(b);
+}
+
+static void drv_result(const char* op, const char* what, int rc){
+    term.set_color(make_color(rc == 0 ? GREEN : RED, BLACK));
+    term.write("[drv] "); term.write(op); term.put_char(' ');
+    if (what && what[0]) { term.write(what); term.put_char(' '); }
+    term.write("-> "); term.write(driver_status_str((DriverStatus)rc));
+    if (rc != 0){ term.put_char('('); term.write_dec(rc < 0 ? -rc : rc); term.put_char(')'); }
+    term.put_char('\n');
+    term.set_color(make_color(LIGHT_GREY, BLACK));
+}
+
+// `drvlist` -- what is loaded right now, plus the loader's own report.
+static void cmd_drvlist(const char* args){
+    (void)args;
+    int n = driver_count();
+    drv_out("[drv] list: "); drv_out_dec(n); drv_out(" live\n");
+    for (int i = 0; i < DRV_MAX_DRIVERS; i++){
+        const char* nm = driver_name_at(i);
+        if (!nm) continue;
+        const DriverHeader* h = driver_find(nm);
+        drv_out("  ");  drv_out(nm);
+        drv_out(" v");  drv_hex(h ? h->version : 0);
+        drv_out(" ");   drv_out(driver_status_str(driver_get_status(nm)));
+        drv_out("\n");
+    }
+    driver_dump();                 // registry detail + counters (serial)
+}
+
+// `drvload <image.drv>` -- relocate, bind symbols, run init(), register.
+static void cmd_drvload(const char* args){
+    while (args && *args == ' ') args++;
+    if (!args || !*args){
+        drv_out("[drv] usage: drvload <image.drv>\n");
+        return;
+    }
+    drv_result("load", args, driver_load(args));
+}
+
+// `drvunload <name>` -- unload() + forced reclamation + image release.
+static void cmd_drvunload(const char* args){
+    while (args && *args == ' ') args++;
+    if (!args || !*args){
+        drv_out("[drv] usage: drvunload <driver-name>\n");
+        return;
+    }
+    drv_result("unload", args, driver_unload(args));
+}
+
+// `drvreload <name> [new-image.drv]` -- stage, init, swap, retire the old.
+// The path defaults to "<name>.drv", which is how boot scan names images.
+static void cmd_drvreload(const char* args){
+    while (args && *args == ' ') args++;
+    if (!args || !*args){
+        drv_out("[drv] usage: drvreload <driver-name> [new-image.drv]\n");
+        return;
+    }
+    char name[DRV_MAX_NAME];
+    int nl = 0;
+    while (args[nl] && args[nl] != ' ' && nl < DRV_MAX_NAME - 1){
+        name[nl] = args[nl]; nl++;
+    }
+    name[nl] = 0;
+    while (args[nl] == ' ') nl++;
+
+    char path[DRV_MAX_PATH];
+    int pl = 0;
+    if (args[nl]){
+        const char* p = args + nl;
+        while (p[pl] && pl < DRV_MAX_PATH - 1){ path[pl] = p[pl]; pl++; }
+        path[pl] = 0;
+    } else {
+        for (int i = 0; i < nl && pl < DRV_MAX_PATH - 5; i++) path[pl++] = name[i];
+        path[pl++] = '.'; path[pl++] = 'd'; path[pl++] = 'r'; path[pl++] = 'v';
+        path[pl] = 0;
+    }
+
+    drv_result("reload", name, driver_hot_reload(name, path));
+}
+
+// `drvstat` -- counters, including the image-byte accounting that makes an
+// image leak visible instead of silent.
+static void cmd_drvstat(const char* args){
+    (void)args;
+    DriverStats s;
+    driver_stats(&s);
+    drv_out("[drv] loads=");      drv_out_dec((int)s.loads);
+    drv_out(" unloads=");         drv_out_dec((int)s.unloads);
+    drv_out(" reloads=");         drv_out_dec((int)s.hot_reloads);
+    drv_out(" rollbacks=");       drv_out_dec((int)s.rollbacks);
+    drv_out("\n[drv] leaks=");    drv_out_dec((int)s.leaks_detected);
+    drv_out(" rejects(magic)=");  drv_out_dec((int)s.rejected_magic);
+    drv_out(" rejects(sym)=");    drv_out_dec((int)s.rejected_symbols);
+    drv_out("\n[drv] img_bytes_live="); drv_out_dec((int)s.image_bytes_live);
+    drv_out(" img_bytes_peak=");  drv_out_dec((int)s.image_bytes_peak);
+    drv_out("\n");
+}
+
 // ring-3 probe command (user64.cpp): runs a flat 64-bit blob in ring 3
 extern "C" void cmd_probe64(const char* args);
 extern "C" void pkgexec_init(void);
@@ -7492,6 +7623,11 @@ static void run_command(const char* line){
     else if(!strcmp_(cmd,"sudo"))    cmd_sudo(args);
     else if(!strcmp_(cmd,"probe64")) cmd_probe64(args);
     else if(!strcmp_(cmd,"ringspace")) cmd_ringspace(args);
+    else if(!strcmp_(cmd,"drvlist"))   cmd_drvlist(args);
+    else if(!strcmp_(cmd,"drvload"))   cmd_drvload(args);
+    else if(!strcmp_(cmd,"drvunload")) cmd_drvunload(args);
+    else if(!strcmp_(cmd,"drvreload")) cmd_drvreload(args);
+    else if(!strcmp_(cmd,"drvstat"))   cmd_drvstat(args);
     else if(!strcmp_(cmd,"pkgs"))    cmd_pkgs(args);
     else if(!strcmp_(cmd,"perm"))    cmd_perm(args);
     else { term.write("Unknown command: "); term.write(cmd);
