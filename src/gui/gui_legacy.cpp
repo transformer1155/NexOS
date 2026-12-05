@@ -1797,6 +1797,23 @@ int  winsrv_key(char ch);
 int  winsrv_focused(void);
 }
 
+// ---- Ring-3 desktop shell (P2c) --------------------------------------
+//  g_shell_desktop: set by the kernel (cmd_gui) BEFORE gui_enter().  When
+//  1, the desktop background is the native shell package's root surface
+//  (ticked below), mforms_boot() is skipped (no managed C# shell), and
+//  mouse/keyboard events route exclusively through the winsrv path --
+//  a click must never launch an invisible legacy app behind the shell.
+//  Falls back cleanly: if the shell blob is missing, pkg_shell_tick
+//  latches the failure and the legacy desktop keeps painting underneath.
+extern "C" {
+int  g_shell_desktop = 0;             // P2c: ring-3 shell owns the desktop
+void pkg_shell_tick(void);            // one shell tick per frame
+}
+// Framebuffer size for the package ABI (NexSysStat.screen_w/h).  Defined
+// AFTER g_wm below (the getters read its Graphics descriptor).
+extern "C" int gui_screen_w(void);
+extern "C" int gui_screen_h(void);
+
 // =====================================================================
 //  Compositor Surface: each App paints into its own off-screen memory region.
 //  The compositor (render_all) then blits only changed regions to the LFB.
@@ -6468,6 +6485,11 @@ struct Win11Desktop {
             // optimisation the click/hover state would otherwise stay
             // frozen until some unrelated window-set change forced a frame.
             if (mforms_demo_only()) repaint_desk = true;
+            // P2c: the ring-3 shell owns the whole desktop surface -- the
+            // legacy/managed desktop layer (and its "shell.mex failed to
+            // load" error banner, which fires precisely because the managed
+            // shell is intentionally gone) must never paint again.
+            if (g_shell_desktop) repaint_desk = false;
             if (repaint_desk) {
                 mforms_set_mouse(mouse_x, mouse_y);
                 mforms_set_running(running_mask());
@@ -7038,6 +7060,10 @@ struct Win11Desktop {
         //  Content-only surfaces painted by ring-3 packages; the union rect
         //  is added to the damage list so the existing flip walks it.
         {
+            // P2c: one tick of the ring-3 desktop shell before compositing,
+            // so the root surface committed by THIS frame is composited
+            // from THIS frame's pixels.
+            if (g_shell_desktop) pkg_shell_tick();
             WinsrvRect wr;
             if (winsrv_composite(gfx.backbuffer, (int)gfx.width,
                                  (int)gfx.height, &wr)) {
@@ -7678,6 +7704,17 @@ struct Win11Desktop {
         mouse_hover_pending = false;   // the click path repaints everything
         start_menu_open = false; // close by default, reopen if clicked
 
+        // ---- P2c: ring-3 shell owns the desktop surface ----
+        //  Every click goes through the winsrv path ONLY.  A miss lands in
+        //  the shell's root queue (winsrv_mouse handles the fall-through);
+        //  the legacy icon/taskbar hit-tests below must never fire, or a
+        //  click would launch an invisible legacy app behind the shell.
+        if (g_shell_desktop) {
+            winsrv_mouse(mouse_x, mouse_y, 1);   // left button down
+            render_all();
+            return;
+        }
+
         // ---- Package windows (winsrv) sit ABOVE every legacy layer ----
         //  A click inside a package window belongs to that package and must
         //  not reach the desktop / taskbar / legacy windows underneath.
@@ -8105,6 +8142,13 @@ struct Win11Desktop {
     }
 
     void handle_mouse_up() {
+        // ---- P2c: ring-3 shell owns the desktop surface (see
+        //  handle_mouse_down).  The release routes through winsrv only.
+        if (g_shell_desktop) {
+            winsrv_mouse(mouse_x, mouse_y, 0);   // left button up
+            render_all();
+            return;
+        }
         // ---- Package windows (winsrv): release inside a package window
         //  belongs to the package, not to the legacy window underneath.
         if (winsrv_hit(mouse_x, mouse_y) >= 0) {
@@ -9354,6 +9398,13 @@ struct Win11Desktop {
         //  keyboard; its events go to the package's queue, the desktop does
         //  not see them.  (Special keys reach packages in P2 with the
         //  shell package; P1b routes printable characters only.)
+        //  P2c: in shell mode winsrv_key also consumes keys when NO window
+        //  has focus -- they land in the shell's root queue (launcher
+        //  hotkeys).  Legacy desktop shortcuts are inert behind the shell.
+        if (g_shell_desktop && winsrv_key(ch)) {
+            render_all();
+            return true;
+        }
         if (winsrv_focused() >= 0 && winsrv_key(ch)) {
             render_all();
             return true;
@@ -9756,6 +9807,17 @@ struct Win11Desktop {
 //  C interface for kernel integration
 // =====================================================================
 static Win11Desktop g_wm;
+
+// P2c: framebuffer size for NexSysStat (see the forward decl above).
+extern "C" int gui_screen_w(void){ return g_wm.gfx.initialized ? (int)g_wm.gfx.width  : 0; }
+extern "C" int gui_screen_h(void){ return g_wm.gfx.initialized ? (int)g_wm.gfx.height : 0; }
+// P2c: the shell's SURFACE_ROOT commits bands straight into the retained
+// backbuffer (kernel memory, reachable from the shell's CR3 via the shared
+// PML4[0]) -- no second 3.7 MiB kernel copy, which would exhaust the
+// <32 MiB low-frame pool the user-space page tables allocate from.
+extern "C" uint32_t* gui_backbuffer(void){
+    return g_wm.gfx.initialized ? g_wm.gfx.backbuffer : 0;
+}
 
 // ---- CPU load accounting (external linkage) -------------------------
 // gui_cpu_account(idle) is called once per GUI loop iteration from
@@ -11193,6 +11255,13 @@ void gui_enter(void) {
     // screen over BEFORE this, so whatever it costs is a period with a frozen
     // picture.  Measure it before deciding how much machinery to spend on it.
     {
+        if (g_shell_desktop) {
+            // P2c: the native ring-3 shell package replaces the managed
+            // C# desktop entirely -- no CLR slot, no Demo.mex.  The shell
+            // blob boots lazily on the first composited frame (see
+            // render_all -> pkg_shell_tick).
+            serial_puts("[BOOT] shell mode: managed desktop skipped\n");
+        } else {
         uint64_t mt0 = boot_rdtsc();
         mforms_boot();      // bring the managed (C#) shell online before drawing
         uint64_t mt1 = boot_rdtsc();
@@ -11203,6 +11272,7 @@ void gui_enter(void) {
             serial_u64(((mt1 - mt0) * 1000ULL) / g_tim_tsc_per_ms);
         }
         serial_puts("\n");
+        }
     }
     tim_mark("post-mforms report");   // [BOOT] above is the whole mforms_boot
     // Enter the GUI and paint the desktop unconditionally.  The old

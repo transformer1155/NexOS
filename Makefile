@@ -796,7 +796,7 @@ $(SFS_DIR)/badptr: tools/badptr.S | $(SFS_DIR)
 	$(AS) $(ASFLAGS_ELF) tools/badptr.S -o $(BUILD)/badptr.o
 	$(LD) -m elf_i386 -static -Ttext=$(USERDEMO_TEXT) -o $(BUILD)/badptr.elf $(BUILD)/badptr.o
 	$(OBJCOPY) -O binary $(BUILD)/badptr.elf $@
-$(SFS_IMG): $(SFS_WILD) $(STUB_STAGED) $(FONTVEC_STAGED) $(DRVTEST_V1_STAGED) $(DRVTEST_V2_STAGED) $(DRVIRQ_STAGED) $(DOS_COM_STAGED) tools/sfs_gen.py tools/tex_pack.py $(SKILL_BCS) $(SFS_DIR)/userdemo $(BADPTR_BLOBS:%=$(SFS_DIR)/%) $(BADPTR64_BLOBS:%=$(SFS_DIR)/%) $(SFS_DIR)/hello.nex $(SFS_DIR)/apps.man $(SFS_DIR)/hello_win $(SFS_DIR)/hello_ring3 $(SFS_DIR)/monitor $(SFS_DIR)/about $(STANDALONE_MEX) $(SFS_EXTRA_MEX) | $(BUILD)
+$(SFS_IMG): $(SFS_WILD) $(STUB_STAGED) $(FONTVEC_STAGED) $(DRVTEST_V1_STAGED) $(DRVTEST_V2_STAGED) $(DRVIRQ_STAGED) $(DOS_COM_STAGED) tools/sfs_gen.py tools/tex_pack.py $(SKILL_BCS) $(SFS_DIR)/userdemo $(BADPTR_BLOBS:%=$(SFS_DIR)/%) $(BADPTR64_BLOBS:%=$(SFS_DIR)/%) $(SFS_DIR)/hello.nex $(SFS_DIR)/apps.man $(SFS_DIR)/hello_win $(SFS_DIR)/hello_ring3 $(SFS_DIR)/monitor $(SFS_DIR)/about $(SFS_DIR)/desktop $(SFS_EXTRA_MEX) | $(BUILD)
 	$(PYTHON) tools/tex_pack.py
 	$(PYTHON) tools/sfs_gen.py $(SFS_DIR) $@
 
@@ -981,6 +981,7 @@ $(SFS_DIR)/$(1): packages/apps/$(2)/payload/crt0.S packages/apps/$(2)/payload/$(
 endef
 $(eval $(call PKG_PAYLOAD_RULE,monitor,monitor,monitor))
 $(eval $(call PKG_PAYLOAD_RULE,about,about,about))
+$(eval $(call PKG_PAYLOAD_RULE,desktop,desktop,desktop))
 
 $(SFS_DIR)/ring64ok: tools/ring64ok.S | $(SFS_DIR)
 	$(AS) $(AS64FLAGS) tools/ring64ok.S -o $(BUILD)/ring64ok.o

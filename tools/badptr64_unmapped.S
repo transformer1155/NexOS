@@ -1,13 +1,15 @@
 ; =====================================================================
-;  badptr64_unmapped.S - syscall pointer that is INSIDE the user window
-;  but NOT MAPPED (64-bit ring-3 kernel).
+;  badptr64_unmapped.S - syscall pointer WITHOUT a backing page (64-bit
+;  ring-3 kernel).
 ;
-;  Why this exists: the first cut of sys64_dispatch validated pointers with
-;  a plain range compare (USER_BASE64 <= p < USER_LIMIT64).  The window is
-;  2 MiB but probe64 only maps the blob's own pages plus one stack page,
-;  so a range check accepts addresses that have no page behind them.  The
-;  kernel then dereferences the pointer itself and takes a SUPERVISOR #PF
-;  -- which is not the ring-3 unwind path -- and the machine parks.
+;  History: this blob originally targeted an in-window-but-unmapped VA,
+;  exercising the page-table walk (user_range_mapped).  Since the P2
+;  probe64 rework the WHOLE 2 MiB user window is mapped (blob + zeroed
+;  .bss/heap + stack -- monitor's 470 KiB .bss needs it), so an in-window
+;  unmapped address no longer exists.  The contract is now: anything past
+;  USER_LIMIT64 (0x8000200000) is range-refused with -EFAULT by the same
+;  syscall gate, and the kernel never dereferences it.  The walk stays as
+;  defence in depth.
 ;
 ;  Expected behaviour after the fix:
 ;    BAD64_ABOUT_UNMAPPED           deref attempt reached
@@ -24,7 +26,7 @@ global _start
 %define SYS_EXIT  1
 %define SYS_WRITE 4
 
-%define UNMAPPED  0x8000100000      ; middle of the 2 MiB window, no page
+%define UNMAPPED  0x8000201000      ; one page PAST the user window
 
 _start:
     mov rax, SYS_WRITE

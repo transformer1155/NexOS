@@ -68,6 +68,7 @@ const CapName g_caps[] = {
     { "PKG_INSTALL",  NEX_CAP_PKG_INSTALL },
     { "PKG_REMOVE",   NEX_CAP_PKG_REMOVE },
     { "EV_INPUT",     NEX_CAP_EV_INPUT },
+    { "SHELL",        NEX_CAP_SHELL },
 };
 
 uint32_t caps_from_names(const char* csv){
@@ -281,6 +282,38 @@ WinsrvWin* w_by_handle(int h){
     return 0;
 }
 
+// ---------------------------------------------------------------------
+//  Root surface (P2c): the desktop background IS a ring-3 package
+// ---------------------------------------------------------------------
+//  The shell package commits its full-screen surface once per frame via
+//  SURFACE_ROOT; the kernel keeps a PRIVATE kernel-memory copy (the user
+//  buffer lives in the shell's own address space and is unreachable from
+//  the compositor's CR3), composites it first, and routes every input
+//  event that falls through all windows to its queue.  The root surface
+//  has no frame, no title bar, no close button and always sits at the
+//  bottom of the z-order -- it is the wallpaper, not a window.
+struct RootWin {
+    int       live;                // a surface has been committed
+    int       w, h;                // screen dims the shell committed with
+    int       dx0, dy0, dx1, dy1;  // damage rect accumulated this frame
+    NexEv     evq[WINSRV_EVQ];
+    int       ev_head, ev_tail;
+};
+static RootWin g_root;
+// Deferred ring-3 launch request (NEX_SYS_PKG_RUN, executed by
+// pkg_shell_tick after the shell tick has unwound -- see the syscall).
+static char g_pkg_req[PKGEXEC_ID_MAX];
+
+static void root_ev_push(uint32_t type, int a, int b, int c){
+    int next = (g_root.ev_tail + 1) % WINSRV_EVQ;
+    if (next == g_root.ev_head) return;       // full: drop
+    NexEv& e = g_root.evq[g_root.ev_tail];
+    e.type = type; e.win = 0;                 // 0 = root surface
+    e.a = a; e.b = b; e.c = c;
+    e.seq++; e.pad = 0; e.ts_ms = 0;
+    g_root.ev_tail = next;
+}
+
 void w_ev_push(WinsrvWin& w, uint32_t type, int a, int b, int c){
     int next = (w.ev_tail + 1) % WINSRV_EVQ;
     if (next == w.ev_head) return;            // queue full: drop oldest-less
@@ -449,6 +482,29 @@ extern "C" int winsrv_composite(uint32_t* backbuffer, int fbw, int fbh,
                                 WinsrvRect* out){
     int painted = 0;
     int ux0 = 0, uy0 = 0, ux1 = 0, uy1 = 0;
+    // ---- root surface (P2c): the ring-3 desktop background -----------
+    //  The shell's SURFACE_ROOT commits already landed in the retained
+    //  backbuffer (see the syscall); here we only report its damage rect
+    //  so the flip covers everything the shell repainted this frame.
+    if (g_root.live){
+        int fx0 = g_root.dx0, fy0 = g_root.dy0;
+        int fx1 = g_root.dx1, fy1 = g_root.dy1;
+        if (fx1 > fbw) fx1 = fbw;
+        if (fy1 > fbh) fy1 = fbh;
+        if (fx1 > fx0 && fy1 > fy0){
+            if (!painted){ ux0 = fx0; uy0 = fy0; ux1 = fx1; uy1 = fy1; }
+            else {
+                if (fx0 < ux0) ux0 = fx0;
+                if (fy0 < uy0) uy0 = fy0;
+                if (fx1 > ux1) ux1 = fx1;
+                if (fy1 > uy1) uy1 = fy1;
+            }
+            painted++;
+        }
+        // consumed: the next frame starts with an empty damage rect
+        g_root.dx0 = g_root.dy0 = 0;
+        g_root.dx1 = g_root.dy1 = 0;
+    }
     for (int i = 0; i < g_win_n; i++){
         WinsrvWin& w = g_win[i];
         // Composite every frame, not only when the package blitted: the
@@ -523,7 +579,17 @@ extern "C" int winsrv_hit(int x, int y){
 
 extern "C" void winsrv_mouse(int x, int y, int down){
     int idx = winsrv_hit(x, y);
-    if (idx < 0) return;
+    if (idx < 0){
+        // Missed every window frame: the event belongs to the desktop.
+        // With the ring-3 shell (P2c) that is the root surface's queue;
+        // without one there is nothing to do (the legacy layers see the
+        // raw event through their own path).
+        if (g_root.live){
+            root_ev_push(down ? NEX_EV_MOUSE_DOWN : NEX_EV_MOUSE_UP,
+                         x, y, 0);
+        }
+        return;
+    }
     WinsrvWin& w = g_win[idx];
     if (down){
         // close button: highest priority inside the frame; works even
@@ -553,7 +619,15 @@ extern "C" void winsrv_mouse(int x, int y, int down){
 }
 
 extern "C" int winsrv_key(char ch){
-    if (g_focus < 0 || g_focus >= g_win_n) return 0;
+    if (g_focus < 0 || g_focus >= g_win_n){
+        // No focused window: with the ring-3 shell the keyboard goes to
+        // the desktop (hotkeys like the package launcher digits).
+        if (g_root.live){
+            root_ev_push(NEX_EV_KEY_DOWN, (unsigned char)ch, 0, 0);
+            return 1;
+        }
+        return 0;
+    }
     w_ev_push(g_win[g_focus], NEX_EV_KEY_DOWN, (unsigned char)ch, 0, 0);
     return 1;
 }
@@ -707,6 +781,12 @@ extern "C" long pkgexec_run(const char* id){
     return rc;
 }
 
+// Framebuffer access for NexSysStat and the root surface (GUI layer owns
+// the real numbers and the backbuffer).
+extern "C" int gui_screen_w(void);
+extern "C" int gui_screen_h(void);
+extern "C" uint32_t* gui_backbuffer(void);
+
 // ---------------------------------------------------------------------
 //  0x0100 package syscall segment (called from sys64_dispatch)
 // ---------------------------------------------------------------------
@@ -833,6 +913,25 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         // are injected by the desktop's input hooks (device polling moves
         // into this handler once the kernel exposes a poll hook).
         if (!(g_current->caps & NEX_CAP_EV_INPUT)) return -(int64_t)NEX_EPERM;
+        // P2c: the SHELL package polls the ROOT surface queue.  It owns
+        // no regular windows, so every poll it makes is a root poll --
+        // no sentinel argument needed.  Owner checks are trivial: only
+        // one package may hold NEX_CAP_SHELL and the queue is global.
+        if (g_current->caps & NEX_CAP_SHELL){
+            int max2 = (int)a1;
+            if (max2 <= 0) return 0;
+            if (max2 > 8) max2 = 8;
+            uint64_t span2 = (uint64_t)max2 * sizeof(NexEv);
+            if (a0 < USER_BASE64 || a0 + span2 > USER_LIMIT64)
+                return -(int64_t)NEX_EFAULT;
+            NexEv* out2 = (NexEv*)(uintptr_t)a0;
+            int k2 = 0;
+            while (k2 < max2 && g_root.ev_head != g_root.ev_tail){
+                out2[k2++] = g_root.evq[g_root.ev_head];
+                g_root.ev_head = (g_root.ev_head + 1) % WINSRV_EVQ;
+            }
+            return k2;
+        }
         if (g_focus < 0 || g_focus >= g_win_n) return 0;
         // The focus ring is global but the event queue is per window: if the
         // focused window belongs to ANOTHER package, this caller must get
@@ -916,6 +1015,77 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         return 0;
     }
 
+    case NEX_SYS_SURFACE_ROOT: {              // 0x0128, SHELL only
+        // a0 = user buffer holding a w*h pixel rect, a1 = packed
+        //     x | y<<12 | w<<24 | h<<36   (same packing as SURFACE_BLIT)
+        // The shell never holds a full-screen buffer (3.7 MiB > the 2 MiB
+        // user window), so it commits BANDS.  Bands go STRAIGHT into the
+        // retained backbuffer: the legacy desktop layer no longer paints
+        // (repaint_desk = false in shell mode), so the backbuffer keeps
+        // the shell's background between frames, and a second 3.7 MiB
+        // kernel copy would drain the <32 MiB low-frame pool that
+        // user-space page tables are allocated from.
+        if (!(g_current->caps & NEX_CAP_SHELL)) return -(int64_t)NEX_EPERM;
+        int x  = (int)(a1 & 0xFFF);
+        int y  = (int)((a1 >> 12) & 0xFFF);
+        int bw = (int)((a1 >> 24) & 0xFFF);
+        int bh = (int)((a1 >> 36) & 0xFFF);
+        if (bw <= 0 || bh <= 0) return -(int64_t)NEX_EINVAL;
+        int sw = gui_screen_w(), sh = gui_screen_h();
+        uint32_t* bb = gui_backbuffer();
+        if (sw <= 0 || sh <= 0 || !bb) return -(int64_t)NEX_EAGAIN;
+        // clip to the screen
+        if (x < 0 || y < 0 || x + bw > sw || y + bh > sh)
+            return -(int64_t)NEX_EINVAL;
+        uint64_t len = (uint64_t)bw * (uint64_t)bh * 4u;
+        if (len > (8u << 20)) return -(int64_t)NEX_ERANGE;  // 8 MiB cap
+        if (a0 < USER_BASE64 || a0 + len > USER_LIMIT64){
+            px_puts("[K64-WINSRV] root: bad user pointer refused\n");
+            return -(int64_t)NEX_EFAULT;
+        }
+        const uint32_t* src = (const uint32_t*)(uintptr_t)a0;
+        for (int r = 0; r < bh; r++){
+            uint32_t* d = bb + (uint64_t)(y + r) * sw + x;
+            const uint32_t* s = src + (uint64_t)r * bw;
+            for (int c = 0; c < bw; c++) d[c] = s[c];
+        }
+        if (!g_root.live){ g_root.dx0 = x; g_root.dy0 = y;
+                           g_root.dx1 = x + bw; g_root.dy1 = y + bh; }
+        else {
+            if (x < g_root.dx0) g_root.dx0 = x;
+            if (y < g_root.dy0) g_root.dy0 = y;
+            if (x + bw > g_root.dx1) g_root.dx1 = x + bw;
+            if (y + bh > g_root.dy1) g_root.dy1 = y + bh;
+        }
+        g_root.w = sw; g_root.h = sh;
+        g_root.live = 1;
+        return 0;
+    }
+
+    case NEX_SYS_PKG_RUN: {                   // 0x0181, SHELL only
+        // a0 = user ptr to a NUL-terminated package id.  The request is
+        // DEFERRED: it is recorded here and executed by pkg_shell_tick()
+        // AFTER the shell's current tick has unwound back to the kernel.
+        // Running the package synchronously INSIDE the shell's own
+        // syscall would nest a second user64_exec() on top of the shell's
+        // still-pending ring-3 frame -- the unwinding (setjmp/longjmp +
+        // CR3 swaps + RSP0 stack reuse) is exactly the kind of state
+        // mixing that produced a #GP in pkg_syscall's epilogue.  Deferral
+        // keeps ONE active ring-3 trip at a time; the compositor shows
+        // the launched window from the next frame on.
+        if (!(g_current->caps & NEX_CAP_SHELL)) return -(int64_t)NEX_EPERM;
+        uint64_t lo = a0;
+        if (lo < USER_BASE64 || lo + PKGEXEC_ID_MAX > USER_LIMIT64)
+            return -(int64_t)NEX_EFAULT;
+        px_copy(g_pkg_req, (const char*)(uintptr_t)lo, sizeof(g_pkg_req));
+        g_pkg_req[PKGEXEC_ID_MAX - 1] = 0;
+        if (!g_pkg_req[0]) return -(int64_t)NEX_EINVAL;
+        px_puts("[K64-PKGP] launch request: ");
+        px_puts(g_pkg_req);
+        px_puts(" (deferred to end of tick)\n");
+        return 0;
+    }
+
     case NEX_SYS_STAT: {                      // 0x0180
         // a0 = user ptr to NexSysStat.  What THIS layer genuinely knows:
         // window and package counts, bigbuf spans/pages.  Deliberately
@@ -928,10 +1098,88 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         o->focus_handle = (g_focus >= 0) ? g_win[g_focus].handle : 0;
         o->packages     = g_reg_n;
         bigbuf_stats(&o->buf_spans, &o->buf_pages);
+        o->screen_w = (uint32_t)(gui_screen_w() > 0 ? gui_screen_w() : 0);
+        o->screen_h = (uint32_t)(gui_screen_h() > 0 ? gui_screen_h() : 0);
+        o->pad = 0;
         return 0;
     }
 
     default:
         return -(int64_t)NEX_ENOSYS;
+    }
+}
+
+// ---------------------------------------------------------------------
+//  Resident ring-3 desktop shell (P2c)
+// ---------------------------------------------------------------------
+//  The compositor calls pkg_shell_tick() once per frame (see
+//  gui_legacy.cpp render_all).  First call loads and maps the shell
+//  payload; every call runs ONE tick of it -- the payload draws the
+//  desktop into its buffer, commits it via SURFACE_ROOT, drains its
+//  events and returns.  g_current is set for the duration so the
+//  shell's syscalls attribute correctly, and cleared afterwards.
+//
+//  A boot failure is latched: a missing or broken shell blob must not
+//  turn every frame into a retry storm -- the compositor falls back to
+//  the legacy desktop layers and the serial log says why.
+extern "C" int  user64_shell_boot(const char* entry);
+extern "C" long user64_shell_tick(void);
+extern "C" void user64_shell_teardown(void);
+extern "C" void user64_set_exit_quiet(int q);
+
+static PkgRow* g_shell_row    = nullptr;
+static int     g_shell_booted = 0;
+static int     g_shell_failed = 0;
+
+extern "C" void pkg_shell_reset(void){
+    if (g_shell_booted) user64_shell_teardown();
+    g_shell_booted = 0;
+    g_shell_row    = nullptr;
+    g_shell_failed = 0;
+    g_root.live = 0;
+    g_root.ev_head = g_root.ev_tail = 0;
+}
+
+extern "C" void pkg_shell_tick(void){
+    if (g_shell_failed) return;
+    if (!g_reg_ready) pkgexec_init();
+    if (!g_shell_row){
+        for (int i = 0; i < g_reg_n; i++){
+            // the manifest id is the full bundle id; accept both forms so
+            // a future "desktop" alias keeps working
+            if (px_eq("desktop", g_reg[i].id) ||
+                px_eq("nexos.app.desktop", g_reg[i].id)){
+                g_shell_row = &g_reg[i];
+                break;
+            }
+        }
+        if (!g_shell_row){
+            g_shell_failed = 1;
+            px_puts("[K64-DESKTOP] no 'desktop' package in the registry"
+                    " -- shell mode idle\n");
+            return;
+        }
+    }
+    if (!g_shell_booted){
+        if (user64_shell_boot(g_shell_row->entry) != 0){
+            g_shell_failed = 1;
+            return;
+        }
+        g_shell_booted = 1;
+    }
+    g_current = g_shell_row;
+    user64_set_exit_quiet(1);
+    user64_shell_tick();
+    user64_set_exit_quiet(0);
+    g_current = nullptr;
+
+    // Deferred launch (NEX_SYS_PKG_RUN): the shell tick is fully unwound,
+    // so this is the plain serial-console execution path -- one ring-3
+    // trip, no nesting.
+    if (g_pkg_req[0]){
+        char id[PKGEXEC_ID_MAX];
+        px_copy(id, g_pkg_req, sizeof(id));
+        g_pkg_req[0] = 0;
+        pkgexec_run(id);
     }
 }

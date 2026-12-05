@@ -252,6 +252,19 @@ def main():
              "kernel serial command console never announced itself")
         need(wait_for("[GUI] Entered GUI mode", 240), "desktop never came up")
 
+        # ---- P2c: the ring-3 desktop shell must be resident -------------
+        need(wait_for("[DESKTOP] DESKTOP_SHELL_UP", 120),
+             "ring3 desktop shell never announced itself")
+
+        # ---- P2c: hotkey launch through the root queue ------------------
+        #  Keyboard '1' -> shell root queue -> NEX_SYS_PKG_RUN: proves the
+        #  ring-3 launch path (SHELL cap) end to end, from an input event.
+        #  Sent BEFORE the pkgs-run loop so no package window holds focus
+        #  (a focused window would consume the key instead of the shell).
+        print("[*] sendkey 1 (hotkey launch via the shell root queue)")
+        mon.sendall(b"sendkey 1\n")
+        time.sleep(2.0)
+
         # run the packages over the serial console
         for pkg in ("nexos.app.hello", "nexos.app.monitor",
                     "nexos.app.about"):
@@ -264,6 +277,7 @@ def main():
         # give the compositor a few frames with the window open
         time.sleep(4.0)
         need(screendump(mon), "screendump failed")
+
         ser.close()
         mon.sendall(b"quit\n")
         time.sleep(1.0)
@@ -282,7 +296,10 @@ def main():
     print("\n--- serial log tail ---")
     print("\n".join(data.splitlines()[-30:]))
 
-    need("[K64-WINSRV] win_create hello2 420x280 at 80,60 -> handle 1" in data,
+    # P2c: the shell hotkey may have launched another package first, so
+    # hello's window is no longer guaranteed handle 1 / the first cascade
+    # slot -- match the record, not the placement.
+    need(re.search(r"\[K64-WINSRV\] win_create hello2 420x280", data) is not None,
          "win_create did not produce the expected handle line")
     need("HELLO2_RING3_WIN nexos.app.hello" in data, "payload identity missing")
     need("HELLO2_WIN_CREATED" in data, "win_create syscall path broken")
@@ -316,6 +333,16 @@ def main():
     need(re.search(r"\[K64-PKEXEC\] run nexos\.app\.about rc=69", data) is not None,
          "about payload did not exit 0x45")
     need("*** USER-MODE FAULT" not in data, "a user fault escaped (P2 payloads)")
+
+    # ---- P2c: ring-3 desktop shell assertions --------------------------
+    need(re.search(r"\[DESKTOP\] DESKTOP_SHELL_UP screen=12\d+x\d+ icons=\d+",
+                   data) is not None,
+         "desktop shell did not report a real screen size")
+    need("[DESKTOP] DESKTOP_RUN " in data,
+         "shell hotkey did not launch a package (PKG_RUN path broken)")
+    need("[K64-PKEXEC] run " in data and
+         re.search(r"\[K64-PKEXEC\] run nexos\.app\.\w+ rc=\d+", data) is not None,
+         "PKG_RUN did not reach the package executor")
 
     frac = dark_or_red_fraction()
     print(f"\n[*] window-rect dark/red pixel share: {frac:.2%}")

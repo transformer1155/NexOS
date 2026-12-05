@@ -6319,7 +6319,14 @@ static void cmd_appnotepad(const char* args) {
     term.write("appnotepad: standalone Notepad is not wired up yet\n");
 }
 
+// P2c: the desktop is the native ring-3 shell package (root surface +
+// winsrv compositing).  The managed Demo.mex shell and its apps are
+// gone; gui_legacy skips mforms_boot and routes all input through
+// winsrv when this flag is set before gui_enter().
+extern "C" int g_shell_desktop;         // defined in gui_legacy.cpp
+
 static void cmd_gui(const char* args){
+    g_shell_desktop = 1;
     if(!g_vbe_active){
         term.set_color(make_color(RED, BLACK));
         term.write("GUI not available (VBE graphics mode not set).\n");

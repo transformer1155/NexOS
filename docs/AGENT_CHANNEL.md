@@ -893,3 +893,14 @@ tools/pkg/test_winsrv.py build/os_v2.img
 | Stage 19 | 2026-11-29 | 桥接分支、`run_sh()` watchdog、IPv6-over-tap 脚本 | `.workbuddy/memory/2026-11-29.md` |
 | Stage 20 | 2026-12-02 | MSI 判定不可行、`resolv.conf`、watchdog 加固、IPv6 egress 脚本 | `.workbuddy/memory/2026-12-02.md` |
 | Stage 21 | 2026-12-04 | RTL8139 + `lxguest` 入口 + LXBLK01；顺带修 ICR / tick / 存储容量 / hlt_cap | `.workbuddy/memory/2026-12-04.md` |
+
+## M-028 · 2026-12-05 · ring3 原生桌面替换 + 旧托管应用全删 (P2c)
+- 桌面 shell = 原生包 `nexos.app.desktop`（SHELL cap）：常驻 ring3，`user64_shell_boot/tick`（user64.cpp）每帧重入 entry，.bss 状态跨 tick 持久。
+- `SURFACE_ROOT 0x0128`：SHELL 包按 band 提交全屏背景，**直写 retained backbuffer**（gui_backbuffer getter）；不要改回"内核 private copy"——`alloc_low_frame` <32MiB 池会被 3.7MiB 副本 + shell 513 页榨干，嵌套 run 直接 rc=-18。
+- `NEX_SYS_PKG_RUN 0x0181` 是**延迟启动**：PKG_RUN 只记录 `g_pkg_req`，`pkg_shell_tick` 在 shell tick 完全退栈后才 `pkgexec_run`。在 shell 的 syscall 里同步嵌套 `user64_exec` 会 #GP（pkg_syscall epilogue，rip 偏移 +0x472）——别再试。
+- `user64_exec` 展开目标改为 `g_uctx[4]` LIFO 栈（PKG_RUN 嵌套遗留保护）；shell tick 用 `user64_set_exit_quiet` 静音每帧 "exit code 0" 刷屏。
+- gui_legacy：`g_shell_desktop`（cmd_gui 置位）→ 跳过 mforms_boot、`repaint_desk=false`（旧错误横幅不再画）、鼠标/键盘全走 winsrv，miss 落 root 事件队列（EV_POLL：SHELL cap 直接排 root 队列）。
+- **旧桌面应用已删**：8 个 .mex（Demo/Controls/Motion/Monitor/Editor/Settings/About/Explorer）从 sfs_files/SFS 卷移除，apps.man 清空（解析为 0 应用，别再加 .mex 条目）；tools/standalone_apps.mk `STANDALONE_MEX :=` 空。桌面图标来自 packages.man（PKG_LIST）。
+- badptr64_unmapped 语义更新：全窗映射后"窗口内未映射"不存在，blob 改打窗外 0x8000201000（range gate 拒绝），test 断言 "bad user pointer refused"。
+- NexSysStat 加 screen_w/screen_h（32 字节，nexgfx.h 已同步）。
+- 验收：winsrv（含 sendkey 热键 → root 队列 → 延迟 PKG_RUN → About 窗口）、pkgexec、--suite、--drv、--irq、badptr64 全 PASS。图标点击 = 坐标命中（未实机验证鼠标路径），键盘 1-8 热键已验证。

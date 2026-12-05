@@ -1,39 +1,14 @@
 # =====================================================================
 #  NexOS application manifest -- SINGLE SOURCE OF TRUTH
 # ---------------------------------------------------------------------
-#  The 64-bit kernel parses this file from the SFS volume at boot; the
-#  desktop / Start menu / taskbar / native launcher all read this table
-#  through the APMS icalls.
+#  P2c: the managed (C#) desktop era is over.  Every .mex application
+#  that used to be listed here -- Demo (shell), Controls, Motion,
+#  Monitor, Editor, Settings, About, Explorer -- has been DELETED from
+#  the SFS volume.  The desktop is now the native ring-3 package
+#  `nexos.app.desktop` (packages/apps/desktop), and all user-facing
+#  applications are native packages registered in packages.man (icons,
+#  names and descriptions come from there, not from this file).
 #
-#  Seven managed applications ship now:
-#    * Demo.mex      -- the desktop shell (slot 0, kind 11, stable)
-#    * Controls.mex  -- control library        (slot 1)
-#    * Motion.mex    -- motion / effects lab   (slot 2)
-#    * Monitor.mex   -- system monitor         (slot 3)
-#    * Editor.mex    -- text editor            (slot 4)
-#    * Settings.mex  -- appearance settings    (slot 5)
-#    * About.mex     -- about / diagnostics    (slot 6)
-#  Each app is a SEPARATE .mex resident in its own CLR slot; the desktop
-#  (slot 0) hosts every window and forwards paint / click / key to them
-#  through Host.AppCall.  They are dispatched by the shell, not by this
-#  file -- apps.man is the registry the kernel and shell read for names,
-#  icons and descriptions.
-#
-#  Format (one app per line, '|' separated, no escaping):
-#      kind | display name | mex file | icon colour (RGB hex) | letter | description
-#
-#  Rules:
-#    * "kind" is the stable numeric id used by .lnk shortcuts and AppType
-#      mapping.  Never renumber an existing kind (11 = Demo).
-#    * "mex file" must exist in sfs_files/ and be <= 19 characters.
-#    * Lines starting with '#' or blank lines are ignored.
-#    * UTF-8 is allowed in names/descriptions; keep them short.
+#  This file stays as the APMS registry surface; it parses to ZERO
+#  apps by design.  Never add .mex entries again.
 # =====================================================================
-11|Demo|Demo.mex|D07A3C|D|Full-screen UI control + API gallery (desktop shell)
-20|Controls|Controls.mex|0067C0|C|控件库 / Controls
-21|Motion|Motion.mex|22C7B0|M|动效实验室 / Motion
-22|Monitor|Monitor.mex|3FA0FF|S|系统监视器 / Monitor
-23|Editor|Editor.mex|F0A030|E|文本编辑器 / Editor
-24|Settings|Settings.mex|9B6CF0|T|外观设置 / Settings
-25|About|About.mex|2E9E6B|A|关于 / About
-26|Explorer|Explorer.mex|2EA043|F|文件资源管理器 / Explorer

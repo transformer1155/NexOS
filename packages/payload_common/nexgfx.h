@@ -30,7 +30,11 @@ typedef unsigned long long u64;
 #define NEX_SYS_WIN_MOVE      0x127 /* a0=win, a1=(y<<16)|x               */
 #define NEX_SYS_EV_POLL       0x130 /* a0=ev array, a1=max -> count       */
 #define NEX_SYS_PKG_LIST      0x170 /* a0=NexPkgInfo array, a1=max        */
+#define NEX_SYS_PKG_RUN       0x181 /* SHELL: a0=id string -> package rc  */
 #define NEX_SYS_STAT          0x180 /* a0=NexSysStat*                     */
+
+/* capability bits (mirror of abi_v1.h) */
+#define NEX_CAP_SHELL         0x00010000u
 
 /* NexPkgInfo layout mirror (176 bytes, see abi_v1.h). */
 typedef struct NexPkgInfo {
@@ -43,13 +47,15 @@ typedef struct NexPkgInfo {
     unsigned pad;
 } NexPkgInfo;
 
-/* NexSysStat layout mirror (24 bytes, see abi_v1.h). */
+/* NexSysStat layout mirror (32 bytes, see abi_v1.h). */
 typedef struct NexSysStat {
     unsigned windows_live;
     unsigned focus_handle;
     unsigned packages;
     unsigned buf_spans;
     unsigned buf_pages;
+    unsigned screen_w;
+    unsigned screen_h;
     unsigned pad;
 } NexSysStat;
 

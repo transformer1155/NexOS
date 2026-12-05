@@ -105,9 +105,23 @@ extern "C" void longjmp64_asm(UCtx* ctx, int val) __attribute__((noreturn));
 // ---------------------------------------------------------------------
 //  State
 // ---------------------------------------------------------------------
-static UCtx      g_uctx;                 // unwind target (shell stack frame)
+// P2c: the unwind target is now a small STACK of contexts.  The desktop
+// shell is resident in ring 3 while the compositor runs, and its PKG_RUN
+// syscall runs a nested payload TO COMPLETION from inside the shell's own
+// tick -- a nested user64_exec().  One shared jmp_buf would be overwritten
+// by the nested setjmp, and the shell's next exit/fault would unwind into
+// the stale inner context.  Slots follow strict LIFO discipline (see
+// user64_exec); EXIT and faults always unwind the INNERMOST one.
+#define UCTX_MAX 4
+static UCtx      g_uctx[UCTX_MAX];       // unwind targets, one per exec level
+static int       g_uctx_sp = 0;          // next free slot
 static long      g_exit_code = -1;
 static int       g_u64_init  = 0;
+// P2c: the resident shell exits (rc=0) EVERY frame; the "[usys64] exit
+// code 0" line that a normal payload prints once would flood COM1 at
+// frame rate.  The shell tick glue toggles this around each tick.
+static int       g_exit_quiet = 0;
+extern "C" void user64_set_exit_quiet(int q){ g_exit_quiet = q; }
 
 // ---------------------------------------------------------------------
 //  Page-table walking: map/unmap one 4 KiB page inside the user subtree
@@ -346,10 +360,13 @@ extern "C" void sys64_dispatch(Sys64Regs* r){
     switch (r->rax){
     case SYS64_EXIT:
         g_exit_code = (long)r->rdi;
-        u64_serial("\n[usys64] exit code ");
-        u64_dec((uint64_t)g_exit_code);
-        u64_serial("\n");
-        longjmp64_asm(&g_uctx, 1);      // abandon the RSP0 syscall stack
+        if (!g_exit_quiet){
+            u64_serial("\n[usys64] exit code ");
+            u64_dec((uint64_t)g_exit_code);
+            u64_serial("\n");
+        }
+        // unwind the innermost exec level (shell tick nesting, P2c)
+        longjmp64_asm(&g_uctx[g_uctx_sp - 1], 1);
         /* not reached */
 
     case SYS64_WRITE: {
@@ -428,7 +445,7 @@ extern "C" void user64_fault_exit(uint32_t vec){
     u64_serial(" -> exit code ");
     u64_hex((uint64_t)g_exit_code);
     u64_serial("\n");
-    longjmp64_asm(&g_uctx, 1);          // back into user64_exec
+    longjmp64_asm(&g_uctx[g_uctx_sp - 1], 1);   // innermost exec level (P2c)
     /* not reached */
 }
 
@@ -436,8 +453,13 @@ extern "C" void user64_fault_exit(uint32_t vec){
 //  Ring switch
 // ---------------------------------------------------------------------
 extern "C" long user64_exec(uint64_t entry, uint64_t stack_top){
+    if (g_uctx_sp >= UCTX_MAX){
+        u64_serial("[usys64] exec nesting overflow\n");
+        return -1;
+    }
+    const int my = g_uctx_sp++;         // LIFO slot (PKG_RUN nesting, P2c)
     g_exit_code = -1;
-    if (setjmp64_asm(&g_uctx) == 0){
+    if (setjmp64_asm(&g_uctx[my]) == 0){
         // Build the iretq frame and drop to ring 3.  In 64-bit mode
         // DS/ES are ignored for data accesses, so only SS/CS need user
         // selectors.  IF stays 0 (the kernel is fully polled).
@@ -457,6 +479,7 @@ extern "C" long user64_exec(uint64_t entry, uint64_t stack_top){
         __builtin_unreachable();
     }
     // Unwound via SYS_EXIT or a user fault (or a future kill path).
+    g_uctx_sp--;                        // my slot is dead, pop it
     return g_exit_code;
 }
 
@@ -586,6 +609,112 @@ extern "C" void cmd_probe64(const char* name){ (void)probe64_run(name); }
 // gate, but the caller gets the exit code.  pkgexec_run() forwards it so
 // `pkgs run` prints what the payload actually returned.
 extern "C" long user64_run_blob(const char* name){ return probe64_run(name); }
+
+// ---------------------------------------------------------------------
+//  Resident ring-3 shell (P2c): the desktop as a native package
+// ---------------------------------------------------------------------
+//  The old desktop was the managed Demo.mex CLR slot plus the legacy
+//  gui_legacy wallpaper/taskbar/icon layers.  P2c replaces it with a
+//  native package that stays MAPPED across frames: the compositor calls
+//  user64_shell_tick() once per frame, which re-enters the payload's
+//  entry; the payload draws one frame (state in its .bss persists --
+//  the address space is never torn down) and exits via the normal EXIT
+//  syscall, unwinding back here with the space still alive.
+//
+//  user64_shell_boot():  load blob, build the private space, KEEP it
+//  user64_shell_tick():  one ring-3 round trip, returns the payload rc
+//  user64_shell_teardown(): destroy the space (never called today --
+//                            the shell outlives the machine session)
+// ---------------------------------------------------------------------
+static USpace g_shell_sp;
+static int    g_shell_live = 0;
+
+extern "C" int user64_shell_boot(const char* name){
+    user64_init();                      // idempotent (TSS.RSP0)
+
+    if (g_shell_live) return 0;         // already resident
+    if (!name || !name[0]){
+        u64_serial("[shell64] no entry name\n");
+        return -1;
+    }
+
+    static uint8_t sbuf[BLOB_MAX];      // static: boot happens once
+    int n = kern_fs_read(name, sbuf, (int)BLOB_MAX);
+    if (n <= 0){
+        u64_serial("[shell64] shell blob not found in SFS: ");
+        u64_serial(name);
+        u64_serial("\n");
+        return -1;
+    }
+    u64_serial("[shell64] shell blob ");
+    u64_serial(name);
+    u64_serial(" bytes=");
+    u64_dec((uint64_t)n);
+    u64_serial("\n");
+
+    if (space_create(&g_shell_sp) != 0){
+        u64_serial("[shell64] shell space create failed\n");
+        return -1;
+    }
+    const uint64_t kernel_cr3 = u64_cr3();
+    space_switch(g_shell_sp.cr3);
+
+    // Same contract as probe64_run: whole 2 MiB window mapped, blob at the
+    // base, zeroed .bss/heap above it, one stack page on top.
+    const uint64_t win_pages = (USER_STACK_VA - USER_BASE64) / 4096;
+    uint64_t pages = ((uint64_t)n + 4095) / 4096;
+    uint64_t mapped = 0;
+    for (uint64_t i = 0; i < win_pages; i++){
+        uint64_t pa = alloc_low_frame();
+        if (!pa) break;
+        if (map_in(g_shell_sp.pml4, USER_BASE64 + i * 4096, pa) != 0) break;
+        uint8_t* dst = (uint8_t*)(USER_BASE64 + i * 4096);
+        for (int k = 0; k < 4096; k++)
+            dst[k] = ((uint64_t)(i * 4096 + k) < (uint64_t)n) ? sbuf[i * 4096 + k] : 0;
+        mapped++;
+    }
+    uint64_t spa = (mapped >= pages) ? alloc_low_frame() : 0;
+    if (mapped < pages || !spa ||
+        map_in(g_shell_sp.pml4, USER_STACK_VA, spa) != 0){
+        u64_serial("[shell64] shell window map failed\n");
+        space_switch(kernel_cr3);
+        space_destroy(&g_shell_sp);
+        return -1;
+    }
+    for (int k = 0; k < 4096; k++) ((uint8_t*)USER_STACK_VA)[k] = 0;
+    tlb_flush_all();
+    space_switch(kernel_cr3);
+    tlb_flush_all();                    // CR3 write above already flushes;
+                                        // keep it explicit and symmetric
+
+    g_shell_live = 1;
+    u64_serial("[shell64] shell resident cr3=");
+    u64_hex(g_shell_sp.cr3);
+    u64_serial("\n");
+    return 0;
+}
+
+extern "C" long user64_shell_tick(void){
+    if (!g_shell_live) return -1;
+    const uint64_t kernel_cr3 = u64_cr3();
+    space_switch(g_shell_sp.cr3);
+    // Re-enter the payload entry with a fresh stack page.  The payload's
+    // .bss survives because the PAGES survive -- only the stack pointer is
+    // reset, which is exactly the "one tick" contract the shell payload
+    // is written against.
+    long rc = user64_exec(USER_BASE64, USER_STACK_TOP);
+    space_switch(kernel_cr3);
+    return rc;
+}
+
+extern "C" void user64_shell_teardown(void){
+    if (!g_shell_live) return;
+    const uint64_t kernel_cr3 = u64_cr3();
+    space_switch(kernel_cr3);
+    space_destroy(&g_shell_sp);
+    tlb_flush_all();
+    g_shell_live = 0;
+}
 
 // ---------------------------------------------------------------------
 //  Shell command:  ringspace

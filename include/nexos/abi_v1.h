@@ -79,6 +79,15 @@ extern "C" {
 #define NEX_SYS_SURFACE_COMMIT  0x0125  /* a0=win, a1=packed xywh (same-rect flush) */
 #define NEX_SYS_WIN_FOCUS       0x0126  /* a0=win (own windows only)     */
 #define NEX_SYS_WIN_MOVE        0x0127  /* a0=win, a1=(y<<16)|x          */
+#define NEX_SYS_SURFACE_ROOT    0x0128  /* SHELL: a0=user buf, a1=(h<<16)|w.
+                                           Full-screen root surface: the
+                                           kernel copies the WHOLE buffer
+                                           into its private copy on every
+                                           call and composites it as the
+                                           desktop background (no frame,
+                                           no title, z-bottom, receives
+                                           input that falls through every
+                                           window).                       */
 
 #define NEX_SYS_EV_POLL         0x0130  /* a0=ev,a1=max (non-blocking)   */
 
@@ -104,6 +113,13 @@ extern "C" {
 #define NEX_SYS_PKG_INSTALL     0x0172  /* a0=path, a1=fs_type          */
 
 #define NEX_SYS_STAT            0x0180  /* a0=NexSysStat* (out)         */
+#define NEX_SYS_PKG_RUN         0x0181  /* SHELL: a0=user ptr to package
+                                           id string (NUL-terminated).
+                                           Runs the package TO COMPLETION
+                                           synchronously; the caller's
+                                           address space and context are
+                                           preserved across the nested
+                                           run. Returns the package rc.  */
 #define NEX_SYS_PKG_REMOVE      0x0173  /* a0=bundle_id                 */
 #define NEX_SYS_PKG_EVENTS      0x0174  /* a0=out, a1=max -> count      */
 
@@ -147,6 +163,8 @@ extern "C" {
 #define NEX_CAP_PKG_INSTALL  0x00002000u
 #define NEX_CAP_PKG_REMOVE   0x00004000u
 #define NEX_CAP_EV_INPUT     0x00008000u  /* keyboard / pointer events   */
+#define NEX_CAP_SHELL        0x00010000u  /* desktop shell: full-screen
+                                           root surface + ring-3 launch */
 
 /* ---------------------------------------------------------------------
  *  Fixed-layout structs.  Sizes are part of the ABI; do not reorder.
@@ -199,8 +217,10 @@ typedef struct NexSysStat {
     uint32_t packages;      /* registered packages                       */
     uint32_t buf_spans;     /* live bigbuf allocations                   */
     uint32_t buf_pages;     /* pages held by those allocations           */
+    uint32_t screen_w;      /* framebuffer width (0 = GUI not up)        */
+    uint32_t screen_h;      /* framebuffer height                        */
     uint32_t pad;
-} NexSysStat;               /* 24 bytes */
+} NexSysStat;               /* 32 bytes */
 
 #define NEX_RUNTIME_MANAGED 1  /* .mex on MiniCLR                         */
 #define NEX_RUNTIME_NATIVE  2  /* ELF64 REL driver/plugin                 */

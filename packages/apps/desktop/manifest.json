@@ -1,0 +1,47 @@
+{
+  "id": "nexos.app.desktop",
+  "name": "Desktop",
+  "version": "1.0.0",
+  "abi": 1,
+  "runtime": "native",
+  "entry": "ring3/desktop.bin",
+  "publisher": "NexOS",
+  "description": "Native ring-3 desktop shell: commits a full-screen root surface per frame, draws wallpaper + package icons and launches packages on click or hotkey. Replaces the managed Demo.mex desktop and every legacy desktop app.",
+  "license": "MIT",
+  "provides": [
+    "app.desktop"
+  ],
+  "requires": [
+    {
+      "id": "nexos.base.shell",
+      "range": ">=0.1"
+    }
+  ],
+  "capabilities": [
+    "SHELL",
+    "EV_INPUT",
+    "PKG_LIST",
+    "PKG_LAUNCH",
+    "GUI_WINDOW"
+  ],
+  "window": {
+    "max": 0,
+    "default": [
+      0,
+      0
+    ],
+    "layer": "root"
+  },
+  "desktop": {
+    "categories": [
+      "System"
+    ],
+    "icon": "icon.png"
+  },
+  "sandbox": {
+    "address_space": "process",
+    "heap_mb": 4,
+    "network": false,
+    "restart": "no"
+  }
+}

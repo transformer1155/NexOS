@@ -197,8 +197,11 @@ def main():
          "badptr64_unmapped: write() accepted an unmapped in-window buffer")
     need("BAD64_UNMAPPED_REFUSED" in data,
          "badptr64_unmapped: write() did not return -EFAULT")
-    need("unmapped user buffer refused" in data,
-         "sys64_dispatch never ran the page-table pointer check")
+    # P2: the whole user window is mapped now, so the refusal comes from
+    # the RANGE gate ("bad user pointer refused") -- the page-table walk
+    # stays as defence in depth.
+    need("bad user pointer refused" in data,
+         "sys64_dispatch never ran the user-pointer range gate")
 
     # kernel recovered every fault
     faults = data.count("*** USER-MODE FAULT (kernel survives)")
