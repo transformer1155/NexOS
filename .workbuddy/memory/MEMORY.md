@@ -39,7 +39,12 @@
 - **退出码必须由 naked trampoline 取 eax**：普通 C 函数 prologue 会冲掉 eax，且 `pending_ret` 历史上从无写入点 → 所有 PE 退出码恒 0。
 - **并发保护**：`compat_pe_active()>0` 时 `win64_run` 返回 -8，否则新加载会 `w32_free_image()` 掉挂起 PE 正在执行的镜像。
 - **验收**：`./tools/verify/test_pe_fiber_host.sh`（宿主 g++，1 秒，15 条断言，含两次挂起/恢复点/退出码/无让出点/fault 路径）。
-- **⚠️ 机内未验 + 产品缺口**：64 位 QEMU 启动即 GUI，无串口命令输入；PS/2 鼠标 headless 无法定位；托管壳 `Demo.cs:455 OnKey` 全是单字母热键，**没有运行对话框/终端**，`launch_pe_exe()` 只挂在旧 native 门户桌面。→ **64 位 GUI 目前没有任何路径能调到 `win32_run()`**。用 `sfs_files/hello64.exe`（PE32+，1260 B）可一次跑通，前提是先给个入口。
+- **✅ 机内已验证（Stage 23 起）**：`winapp hello64.exe` → `[app] Hello from Win64 PE!` / `[compat] PE session 1 exited rc=0 calls=1` / `State : exited`，期间桌面继续出帧。
+
+## 串口命令控制台（Stage 23，64 位 headless 的唯一命令入口）
+- 64 位内核启动即 GUI（无控制台、输入只有 PS/2），所以 `serial_cmd_poll()` 是 **headless 下调用 `run_command` 的唯一路径**：轮询 COM1 0x3F8 拼行 → `kernel_exec_line()`；输出用 `term_swap_ssh_sink(ser_sink)` 镜像到串口。协议 `[sh] > <cmd>` … `[sh] done`。
+- 轮询点在 GUI 帧循环 + 文本模式内外两个循环。**坑**：文本内层循环 break 后 inlen=0，MODE_WRITE 会当成"空行=保存" → 必须 `if (serial_take_ran()) continue;`。
+- 自动化：`python3 tools/verify/test_serial_console.py --suite build/os_v2.img`（6 命令/13 正则，含 ring3 正负例 + PE 端到端）。QEMU 侧 `-chardev socket,...,server=on,wait=off`（QEMU 11 不认 `server=nowait`；`-serial file:` 只有输出方向）。
 
 ## Linux guest（L2）关键事实
 - **guest 内核必须恰好是 `7.2.15+kali-amd64`**（14,545,408 B，`setup_sects=39 payload=20480 init_size=63234048`），因为 `tools/lx/modules/*.ko` 的 vermagic 就是它。用别的内核（如 `linux_root/vmlinuz` 那个 Alpine 6.6.142）会得到 `this_module section size must match` → virtio 全部加载失败 + 跑 `nmi_selftest` 空转 30–200 秒烧穿滴答配额，**看起来像驱动全崩，实际是内核装错**。持久副本在 `tools/lx/kernel/vmlinuz-7.2.15+kali-amd64`（不进 build/），恢复用 `tools/lx/fetch_guest_kernel.sh`（自带指纹校验）。

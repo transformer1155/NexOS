@@ -103,7 +103,7 @@
 
 | 路径 | 当前 writer | 状态 |
 |---|---|---|
-| `.attic64/kernel64.cpp` | （空） | Stage 21 已提交，可认领 |
+| `.attic64/kernel64.cpp` | （空） | Stage 23 串口命令控制台已提交，可认领 |
 | `net.cpp` / `net_rtl8139.cpp` | （空） | 可认领 |
 | `.attic64/user64.cpp`、`tools/badptr64_*.S`、`tools/test_badptr64.py` | `orchestrator` | **Stage 22：ring3 隔离加固**（在建） |
 | `tools/verify/*.sh` | `orchestrator` | 验收脚本归编排层统一改，避免口径漂移 |
@@ -329,7 +329,26 @@ plugin_core kernel selftest: 21 passed, 0 failed
 
 **占用：** `packages/**`、`include/nexos/**`、`tools/pkg/**`、`Makefile`（仅新增 target/开关）、`docs/PACKAGE_REFACTOR_PLAN.md`、本文件消息区。
 
-**状态：** 🔧 进行中
+**结果（已完成，机内验证）：**
+
+| 验收项 | 证据 |
+|---|---|
+| 控制台上线 | 串口 `[sh] serial command console ready on COM1 (send "<command>\n", then wait for [sh] done)` |
+| `ringspace` | `mapA=1 A_mapped=1 B_mapped=0 kernel_shared=1 tables_distinct=1 writeback=1` / `RESULT: PASS` |
+| `probe64 badptr64_null` | `BAD64_ABOUT_NULL`，`cr2=0x0000000000000000` |
+| `probe64 badptr64_kernel` | `BAD64_ABOUT_KERNEL`，`cr2=0x0000000000100000` |
+| `probe64 ring64ok` | `RING3_OK_64` / `PID_OK_64` / `returned rc=0x0000000000000007` |
+| **`winapp hello64.exe`** | **`[app] Hello from Win64 PE!` → `[compat] PE session 1 exited rc=0 calls=1` → `State : exited`** |
+
+最后一行就是 M-021 里"⚠️ 机内未验"的那条 —— **D0 协作式 PE 现在有机器证明了**：真实 PE32+ 在真实内核里跑完一次协作切片，期间桌面照常在出帧（`[FPS] 11 fps`）。
+
+**怎么用（自动化）：** `python3 tools/verify/test_serial_console.py --suite build/os_v2.img` → 6 条命令 / 13 条正则全过，`RESULT: PASS`。QEMU 侧用 `-chardev socket,id=ser,path=...,server=on,wait=off`（**不是** `server=nowait`，QEMU 11 只认 on/off；也**不能**用 `-serial file:`，那只有输出方向）。
+
+**顺带修好：** `g_cmd_table` 里补上 `winapp` / `probe64` / `ringspace` / `pkgs`（能执行但 Tab 补全列不出来，做这轮时一度以为它们不是命令）。
+
+**构建：** `build/os_v2.img` 31,063,040 B（Kernel64 2,714,288 B），已同步到 `E://NexOS//webemu//os_v2.img`；`k64 undefined: 0 (clean)`。
+
+**状态：** ✅ 已完成（机内验证）
 **占用：** 同上
 
 ---
@@ -625,6 +644,22 @@ PKG_RING3_PID_OK
 
 **状态：** 🔧 已实现 + 宿主已验；机内 ⚠️ 未验
 **占用：** `nexos_compat.cpp`、`nexos_compat.h`、`win32.cpp`、`tools/verify/{host_pe_fiber_test.cpp,test_pe_fiber_host.sh,pe_coop_probe.py}`、`sfs_files/hello64.exe`；`build/coop.img`（实验镜像，未覆盖主镜像）
+
+### M-022 · 2026-12-05 16:20 · orchestrator → all
+**主题：** 认领 `.attic64/kernel64.cpp` —— 给 64 位内核加串口命令控制台（COM1）
+
+**动机：** M-021 里那条"64 位 GUI 没有任何路径能调到 `win32_run()`"是本轮 D0 无法机内验证的唯一原因，而且它挡住的不是 PE 一件事：`winapp` / `probe64` / `ringspace` / `lxguest` / `pkgs` 全都只能从 VGA 终端敲，headless 下等于不可用。
+
+**方案（最小侵入）：**
+1. 新增 `serial_console_init()`：IER=0（纯轮询）、FCR=0xC7、LCR=0x03（8N1，**不动分频器**，避免破坏已工作的串口输出）。
+2. 新增 `serial_cmd_poll()`：非阻塞读 0x3F8，逐字节拼行（支持退格/Ctrl-U/Ctrl-C/ESC 序列丢弃），整行交给**同一个** `kernel_exec_line()` —— 不新开命令解析器，不复制命令表。
+3. 输出回注：临时 `term_swap_ssh_sink(ser_sink)`，让 `term.write` 的每个字节同时进串口，跑完还原。
+4. 协议：`[sh] > <命令>` … `[sh] done`。自动化只认这两个标记。
+5. 轮询点：GUI 帧循环（`serial_voice_poll()` 之后）+ 文本模式两个输入循环。**不进任何阻塞路径**。
+
+**占用：** `.attic64/kernel64.cpp`；实验镜像 `build/console.img`（不覆盖 `build/os_v2.img`）；日志前缀 `/tmp/sercmd_*`。
+
+**状态：** 🔧 进行中
 
 ---
 

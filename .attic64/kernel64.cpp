@@ -5994,6 +5994,148 @@ static void serial_voice_poll(void){
     gui_voice_say(buf);
 }
 
+// =====================================================================
+//  Serial command console  (COM1 / 0x3F8, polled, no interrupts)
+// ---------------------------------------------------------------------
+//  Why this exists: the 64-bit kernel boots straight into the GUI, and the
+//  GUI has NO console.  The only input the kernel understands is PS/2, so
+//  on a headless run (QEMU with -display none) the command interpreter was
+//  unreachable -- `winapp`, `probe64`, `ringspace`, `lxguest` and `pkgs`
+//  could not be invoked at all, which is exactly why the PE fibre (D0) had
+//  no in-machine verification.
+//
+//  This drains COM1 without ever blocking, assembles a line, and hands it
+//  to the SAME kernel_exec_line() -> run_command() the VGA terminal uses.
+//  No second command parser, no copied command table: a command that works
+//  at the console works here, and a command added later is reachable for
+//  free.
+//
+//  Output direction: term.write() already knows how to mirror bytes to an
+//  "SSH sink" (net.cpp uses it for remote shells).  We borrow that hook for
+//  the duration of one command, so the command's output lands in the serial
+//  log without touching a single print site.
+//
+//  Wire protocol for automation (deliberately trivial):
+//      host  -> "<line>\n"
+//      guest -> "[sh] > <line>\n"  ...  "[sh] done\n"
+//  Everything between the two markers belongs to that command.
+// =====================================================================
+extern "C" void        kernel_exec_line(const char* line);
+extern "C" ssh_out_fn_t term_swap_ssh_sink(ssh_out_fn_t fn);
+
+#define SER_LINE_MAX 256
+
+static char g_ser_line[SER_LINE_MAX];
+static int  g_ser_len      = 0;
+static int  g_ser_esc      = 0;      // inside an ESC [ ... sequence
+static char g_ser_last     = '\n';   // last byte sent, for tidy markers
+static bool g_ser_inited   = false;
+// Set when a line came in over COM1 and has already been executed.  The text
+// terminal's input loop breaks out on it, and the code that follows that loop
+// must NOT treat the (empty) keyboard buffer as a command -- in MODE_WRITE an
+// empty line means "save and leave write mode".
+static bool g_ser_ran      = false;
+
+// Byte out without the apms log side-effect: console *echo* is not kernel
+// logging, and routing it through serial_tx() would double every echoed
+// character into the APMS ring buffer.
+static void ser_tx(char c){
+    for (uint32_t spin = 0; spin < 100000u; ++spin) {
+        if (inb(0x3FD) & 0x20) break;      // THRE
+    }
+    outb(0x3F8, (uint8_t)c);
+    g_ser_last = c;
+}
+static void ser_puts(const char* s){ while (*s) ser_tx(*s++); }
+static void ser_sink(const char* d, int n){ for (int i = 0; i < n; i++) ser_tx(d[i]); }
+
+// UART bring-up for INPUT only.  The transmitter already works (everything
+// above writes 0x3F8), so the divisor is deliberately left alone -- changing
+// it here is the fastest way to lose the serial log we are trying to read.
+// IER=0 because we poll; FCR=0xC7 so a burst from the host is not truncated
+// at 1 byte; LCR=0x03 = 8N1, DLAB off.
+static void serial_console_init(void){
+    if (g_ser_inited) return;
+    g_ser_inited = true;
+    outb(0x3F9, 0x00);
+    outb(0x3FA, 0xC7);
+    outb(0x3FB, 0x03);
+}
+
+static void serial_cmd_exec(void){
+    g_ser_line[g_ser_len] = 0;
+    g_ser_len = 0;
+    g_ser_ran = true;
+
+    int i = 0;
+    while (g_ser_line[i] == ' ' || g_ser_line[i] == '\t') i++;
+    if (!g_ser_line[i]){                  // empty line: just re-prompt
+        ser_puts("[sh] >\n[sh] done\n");
+        return;
+    }
+
+    // `gui` from the serial console while the desktop is live would re-enter
+    // gui_enter() from inside its own frame loop.  Refuse instead of hanging.
+    if (gui_is_active() && strcmp_(g_ser_line + i, "gui") == 0){
+        ser_puts("[sh] > "); ser_puts(g_ser_line);
+        ser_puts("\n[sh] already in the GUI (ignored)\n[sh] done\n");
+        return;
+    }
+
+    ser_puts("[sh] > "); ser_puts(g_ser_line); ser_puts("\n");
+    ssh_out_fn_t prev = term_swap_ssh_sink(ser_sink);
+    kernel_exec_line(g_ser_line);
+    term_swap_ssh_sink(prev);
+
+    if (g_ser_last != '\n') ser_puts("\n");
+    ser_puts("[sh] done\n");
+}
+
+// Non-blocking: at most one FIFO's worth of bytes per call, so a frame or a
+// keystroke poll is never held up by a host that keeps typing.
+// Returns the number of lines executed (0 in the common case) so a caller
+// that owns a prompt can redraw it.
+static int serial_cmd_poll(void){
+    serial_console_init();
+    int ran = 0;
+    for (int guard = 0; guard < 64; guard++){
+        if ((inb(0x3FD) & 1) == 0) return ran;    // LSR.DR: nothing waiting
+        char c = (char)inb(0x3F8);
+
+        if (g_ser_esc){                            // swallowing ESC [ A etc.
+            if (c >= 0x20 && c <= 0x7E) g_ser_esc = 0;
+            continue;
+        }
+        if (c == 0x1B){ g_ser_esc = 1; continue; }
+
+        if (c == '\r' || c == '\n'){
+            ser_puts("\n");
+            serial_cmd_exec();
+            ran++;
+            continue;
+        }
+        if (c == 0x7F || c == 0x08){               // backspace
+            if (g_ser_len > 0){ g_ser_len--; ser_puts("\b \b"); }
+            continue;
+        }
+        if (c == 0x03 || c == 0x15){               // Ctrl-C / Ctrl-U: drop line
+            g_ser_len = 0;
+            ser_puts("^C\n[sh] > ");
+            continue;
+        }
+        if (c < 0x20) continue;                    // other control bytes
+        if (g_ser_len < SER_LINE_MAX - 1){
+            g_ser_line[g_ser_len++] = c;
+            ser_tx(c);                             // far end does not echo
+        }
+    }
+}
+
+// True once per line that arrived over COM1 (clears on read).  The text
+// terminal's input loop breaks out when a serial line ran, and the code after
+// that loop must not treat its empty keyboard buffer as a command.
+static bool serial_take_ran(void){ bool r = g_ser_ran; g_ser_ran = false; return r; }
+
 static void cmd_voice(const char* args){
     if (args == 0 || args[0] == 0) {
         term.write("usage: voice <on|off|phrase>\n");
@@ -6027,7 +6169,11 @@ static const char* g_cmd_table[] = {
     "run", "runfs", "ai", "generate", "agent",
     "netinfo", "netstat", "netstart",
     "switch", "shutdown", "reboot", "exit", "lxguest",
-    "gui", "nogui", "voice", "appnotepad", "apms"
+    "gui", "nogui", "voice", "appnotepad", "apms",
+    // These dispatch fine but were missing here, so Tab-completion would
+    // never offer them -- during the serial-console work that made them look
+    // like non-commands.
+    "winapp", "probe64", "ringspace", "pkgs"
 };
 static const int g_cmd_count = sizeof(g_cmd_table)/sizeof(g_cmd_table[0]);
 
@@ -16850,6 +16996,12 @@ extern "C" void kmain64(){
 
     // ---- Default-enable GUI (parity with 32-bit kernel) ----
     diag_mark(255, 255, 255, false);   // M6 WHITE : kmain64 reached gui_enter entry (no freeze)
+
+    // Bring the polled COM1 command console up before anything can block, and
+    // say so on the wire: an automated run needs to know when input is read.
+    serial_console_init();
+    serial_puts("[sh] serial command console ready on COM1 "
+                "(send \"<command>\\n\", then wait for [sh] done)\n");
     // Enter the GUI (and paint the desktop) when graphics are available.
     // The old voice-test block forced g_skip_enter_gui=true, which skipped the
     // entire native desktop paint and left real hardware stuck at the
@@ -16878,6 +17030,10 @@ extern "C" void kmain64(){
         // down before we reach this loop, which previously left the poll
         // unreachable (serial_voice_poll only ran inside `if(gui_is_active())`).
         serial_voice_poll();
+
+        // Serial command console (COM1).  Also drained here so the shell
+        // works before the GUI starts, after it exits, and on a `nogui` boot.
+        serial_cmd_poll();
 
         // ---- GUI event loop ----
         // If GUI mode is active (entered via 'gui' command), run a separate
@@ -16950,6 +17106,11 @@ extern "C" void kmain64(){
                 // Voice transport: drain COM2 (0x2F8) every GUI frame so a
                 // spoken phrase is always picked up while the desktop is live.
                 serial_voice_poll();
+
+                // Serial command console: the ONLY way to reach run_command()
+                // while the GUI owns the screen (no console, no PS/2 keyboard
+                // on a headless run).  Polled, never blocking.
+                serial_cmd_poll();
 
                 // Update clock every ~50 iterations
                 if(++gui_tick_counter > 50){
@@ -17087,6 +17248,12 @@ extern "C" void kmain64(){
             // Voice transport: drain COM2 (0x2F8) every text-input iteration
             // so a spoken phrase is handled even on the console boot path.
             serial_voice_poll();
+
+            // Serial command console.  This loop is where a `nogui` boot
+            // spends all its time waiting for a key, so without a poll here
+            // the serial console would only work on the GUI path.  If a line
+            // ran, drop out to the outer loop so it redraws the prompt.
+            if (serial_cmd_poll() > 0) break;
 
             // Handle a staged 32-bit `ask64` question even with no keypress.
             auto_ask_backdoor();
@@ -17288,6 +17455,11 @@ extern "C" void kmain64(){
             }
         }
         inbuf[inlen]=0;
+
+        // The line already ran: it came in over COM1 while this loop was
+        // waiting for a keypress, so the keyboard buffer is empty on purpose.
+        // Without this, MODE_WRITE would treat the empty buffer as "save".
+        if (serial_take_ran()){ term.render(); continue; }
 
         if (g_mode == MODE_WRITE) {
             if (inlen == 0) {
