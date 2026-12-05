@@ -716,7 +716,7 @@ SFS_WILD += $(wildcard $(SFS_DIR)/*/*) $(wildcard $(SFS_DIR)/*/*/*) $(wildcard a
 # defined later in the file would expand to NOTHING here (this exact
 # bug silently shipped an SFS without the payloads).
 BADPTR_BLOBS   := badptr badptr_low badptr_high badptr_kernel
-BADPTR64_BLOBS := badptr64_null badptr64_low badptr64_high badptr64_kernel ring64ok
+BADPTR64_BLOBS := badptr64_null badptr64_low badptr64_high badptr64_kernel badptr64_unmapped ring64ok
 # The stem-less "badptr" target cannot match the badptr% pattern rule
 # (empty stems are not matched), so it gets its own explicit rule.
 $(SFS_DIR)/badptr: tools/badptr.S | $(SFS_DIR)
@@ -861,7 +861,7 @@ $(SFS_DIR)/badptr%: tools/badptr%.S | $(SFS_DIR)
 
 # 64-bit ring-3 payloads for the 64-bit kernel's user window
 # (user64.cpp maps them at 0x8000000000, PML4[1] subtree).
-BADPTR64_BLOBS := badptr64_null badptr64_low badptr64_high badptr64_kernel ring64ok
+BADPTR64_BLOBS := badptr64_null badptr64_low badptr64_high badptr64_kernel badptr64_unmapped ring64ok
 $(SFS_DIR)/badptr64%: tools/badptr64%.S | $(SFS_DIR)
 	$(AS) $(AS64FLAGS) tools/$(@F).S -o $(BUILD)/$(@F).o
 	$(LD) -m elf_x86_64 -static -Ttext=0x8000000000 -o $(BUILD)/$(@F).elf $(BUILD)/$(@F).o

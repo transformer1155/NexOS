@@ -29,7 +29,7 @@ Serial-log assertions (all on COM1, via -serial file:):
               HALT                              (the old halt-the-world path)
     order   : RING3_OK_64 after the 4th fault   (kernel survived the kills)
 """
-import os, sys, socket, time, subprocess
+import os, sys, re, socket, time, subprocess
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(ROOT)
@@ -124,7 +124,8 @@ def main():
         time.sleep(1.0)
 
         payloads = ["badptr64_null", "badptr64_low",
-                    "badptr64_high", "badptr64_kernel", "ring64ok"]
+                    "badptr64_high", "badptr64_kernel",
+                    "badptr64_unmapped", "ring64ok"]
         for p in payloads:
             print(f"[*] probe64 {p}")
             type_line(mon, f"probe64 {p}")
@@ -173,7 +174,7 @@ def main():
     need("[K64-LOGIN] OK user=root" in data, "64-bit shell login never happened")
 
     # payloads actually ran
-    for kind in ["NULL", "LOW", "HIGH", "KERNEL"]:
+    for kind in ["NULL", "LOW", "HIGH", "KERNEL", "UNMAPPED"]:
         need(f"BAD64_ABOUT_{kind}" in data,
              f"badptr64_{kind.lower()}: deref was never reached")
 
@@ -183,12 +184,21 @@ def main():
         need(f"BAD64_AFTER_{kind}" not in data,
              f"badptr64_{kind.lower()}: deref did NOT fault (address was mapped!)")
 
+    # in-window but UNMAPPED syscall pointer: must be refused with -EFAULT
+    # by the page-table walk, NOT accepted and NOT faulted inside the kernel
+    need("BAD64_UNMAPPED_ACCEPTED" not in data,
+         "badptr64_unmapped: write() accepted an unmapped in-window buffer")
+    need("BAD64_UNMAPPED_REFUSED" in data,
+         "badptr64_unmapped: write() did not return -EFAULT")
+    need("unmapped user buffer refused" in data,
+         "sys64_dispatch never ran the page-table pointer check")
+
     # kernel recovered every fault
     faults = data.count("*** USER-MODE FAULT (kernel survives)")
     need(faults >= 4, f"kernel logged only {faults} user-mode faults (need 4)")
     need("[DIAG-FAULT]" in data, "fault_common never logged the faults")
-    need(data.count("[probe64] returned") >= 5,
-         f"probe64 returned {data.count('[probe64] returned')} times (need 5)")
+    need(data.count("[probe64] returned") >= 6,
+         f"probe64 returned {data.count('[probe64] returned')} times (need 6)")
 
     # syscall argument validation (bad pointer into write())
     need("bad user pointer refused" in data,
@@ -198,7 +208,9 @@ def main():
     need("RING3_OK_64" in data, "ring64ok: ring-3 entry broken after the faults")
     need("PID_OK_64" in data, "ring64ok: getpid result wrong (dispatch return path)")
     need("exit code 7" in data, "ring64ok: clean SYS_EXIT(7) did not arrive")
-    need("rc=0x7" in data, "probe64 did not report the clean exit code")
+    # u64_hex prints a zero-padded 16-digit value: rc=0x0000000000000007.
+    need(re.search(r"\[probe64\] returned rc=0x0*7\b", data) is not None,
+         "probe64 did not report the clean exit code")
 
     # the positive control must come AFTER the last fault (survival proof)
     last_fault = data.rfind("*** USER-MODE FAULT")

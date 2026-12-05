@@ -117,7 +117,13 @@ static inline uint64_t u64_cr3(void){
 }
 static void tlb_flush_all(void){
     uint64_t c = u64_cr3();
-    __asm__ __volatile__("mov %%cr3,%0" :: "r"(c) : "memory");
+    // AT&T operand order is `mov src, dst`.  Writing this as
+    // "mov %%cr3,%0" only READS cr3 into a register and flushes nothing,
+    // which is how a whole round of ring-3 testing ended up executing the
+    // previous payload's code: the page tables were right, the data cache
+    // saw the new pages because the copy itself faulted them in, but the
+    // instruction TLB kept translating 0x8000000000 to the old frame.
+    __asm__ __volatile__("mov %0, %%cr3" :: "r"(c) : "memory");
 }
 
 // Physical frames MUST stay below 32 MiB so the kernel can reach them
@@ -157,6 +163,9 @@ static int user_map_page(uint64_t va, uint64_t pa){
     uint64_t* pt = user_next_level(pd, (int)((va >> 21) & 511), f);
     if (!pt) return -1;
     pt[(va >> 12) & 511] = pa | PG_PRESENT | PG_RW | PG_USER;
+    // Drop any stale translation for THIS page now, so the caller's very
+    // next store to `va` cannot land in the frame this PTE just replaced.
+    __asm__ __volatile__("invlpg (%0)" :: "r"(va) : "memory");
     return 0;
 }
 
@@ -171,6 +180,41 @@ static void user_unmap_page(uint64_t va){
     pt[(va >> 12) & 511] = 0;
 }
 
+// Is [va, va+len) fully backed by PRESENT + USER pages?
+//
+// A plain range compare against USER_BASE64..USER_LIMIT64 is NOT enough:
+// the window is 2 MiB but probe64 maps only the blob's own pages plus one
+// stack page, so most of the range has no page behind it.  If a syscall
+// accepted such a pointer and the kernel then dereferenced it, the fault
+// would be a SUPERVISOR #PF -- not the ring-3 unwind path -- and the
+// machine would park.  Walking the user subtree costs a few memory reads
+// and moves that failure into a clean -EFAULT.
+static int user_range_mapped(uint64_t va, uint64_t len){
+    if (!len) return 1;
+    if (va < USER_BASE64) return 0;
+    uint64_t end = va + len;
+    if (end < va || end > USER_LIMIT64) return 0;   // wrap or past window
+
+    uint64_t* pml4 = (uint64_t*)(u64_cr3() & 0x000FFFFFFFFFF000ull);
+    const uint64_t PG_PS = 0x80ull;                // 1 GiB / 2 MiB leaf
+    for (uint64_t p = va & ~0xFFFull; p < end; p += 4096ull){
+        uint64_t e = pml4[(p >> 39) & 511u];
+        if ((e & (PG_PRESENT | PG_USER)) != (PG_PRESENT | PG_USER)) return 0;
+        uint64_t* pdpt = (uint64_t*)(e & 0x000FFFFFFFFFF000ull);
+        e = pdpt[(p >> 30) & 511u];
+        if ((e & (PG_PRESENT | PG_USER)) != (PG_PRESENT | PG_USER)) return 0;
+        if (e & PG_PS) continue;
+        uint64_t* pd = (uint64_t*)(e & 0x000FFFFFFFFFF000ull);
+        e = pd[(p >> 21) & 511u];
+        if ((e & (PG_PRESENT | PG_USER)) != (PG_PRESENT | PG_USER)) return 0;
+        if (e & PG_PS) continue;
+        uint64_t* pt = (uint64_t*)(e & 0x000FFFFFFFFFF000ull);
+        e = pt[(p >> 12) & 511u];
+        if ((e & (PG_PRESENT | PG_USER)) != (PG_PRESENT | PG_USER)) return 0;
+    }
+    return 1;
+}
+
 // ---------------------------------------------------------------------
 //  Lazy init: TSS.RSP0 (the ring-transition kernel stack)
 // ---------------------------------------------------------------------
@@ -183,7 +227,7 @@ extern "C" void user64_init(void){
         // 64-bit TSS layout: +0 reserved, +4 RSP0 (the CPU loads RSP from
         // here on every CPL3 -> CPL0 transition through a gate with IST=0).
         *(uint64_t*)(gdt64_tss + 4) = top;
-        u64_serial("[user64] TSS.RSP0 = 0x"); u64_hex(top);
+        u64_serial("[user64] TSS.RSP0 = "); u64_hex(top);
         u64_serial(" (ring3 kernel stack)\n");
     } else {
         u64_serial("[user64] WARN: no memory for RSP0 stack\n");
@@ -194,8 +238,15 @@ extern "C" void user64_init(void){
 //  sys64_dispatch -- C side of the int 0x80 stub
 // ---------------------------------------------------------------------
 struct Sys64Regs {                    // built by sys64_entry (entry64.asm)
-    uint64_t rax, rcx, rdx, rbx, rbp, rsi, rdi;
-    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    // The stub pushes rax first, and push walks DOWN the stack, so the
+    // first-pushed register lands at the HIGHEST address.  Field order
+    // here is therefore low->high memory, i.e. the reverse of the push
+    // order: r15 first, rax last.  Getting this backwards is silent and
+    // fatal -- every syscall would read the syscall number out of r15
+    // (obs: "unknown syscall 4128", i.e. the byte count left there by
+    // the loader) and take its arguments from the wrong registers.
+    uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
+    uint64_t rdi, rsi, rbp, rbx, rdx, rcx, rax;
     uint64_t rip, cs, rflags, rsp, ss; // CPU frame (informational)
 };
 
@@ -222,7 +273,20 @@ extern "C" void sys64_dispatch(Sys64Regs* r){
         }
         if (ubuf < USER_BASE64 || ubuf + cnt > USER_LIMIT64 || cnt > 4096){
             r->rax = (uint64_t)-1;
-            u64_serial("[usys64] write: bad user pointer refused (buf=0x");
+            u64_serial("[usys64] write: bad user pointer refused (buf=");
+            u64_hex(ubuf);
+            u64_serial(" count=");
+            u64_dec(cnt);
+            u64_serial(")\n");
+            return;
+        }
+        // Range is inside the window -- but that only proves the ADDRESS
+        // is plausible, not that a page is really there.  Walk the user
+        // subtree so an in-window unmapped buffer is refused here instead
+        // of faulting inside the kernel below.
+        if (!user_range_mapped(ubuf, cnt)){
+            r->rax = (uint64_t)-1;
+            u64_serial("[usys64] write: unmapped user buffer refused (buf=");
             u64_hex(ubuf);
             u64_serial(" count=");
             u64_dec(cnt);
@@ -263,7 +327,7 @@ extern "C" void user64_fault_exit(uint32_t vec){
     g_exit_code = 0xF000 + (long)vec;
     u64_serial("[usys64] user fault vec=");
     u64_dec(vec);
-    u64_serial(" -> exit code 0x");
+    u64_serial(" -> exit code ");
     u64_hex((uint64_t)g_exit_code);
     u64_serial("\n");
     longjmp64_asm(&g_uctx, 1);          // back into user64_exec
@@ -361,15 +425,15 @@ extern "C" void cmd_probe64(const char* name){
     for (int k = 0; k < 4096; k++) ((uint8_t*)USER_STACK_VA)[k] = 0;
     tlb_flush_all();
 
-    u64_serial("[probe64] exec entry=0x");
+    u64_serial("[probe64] exec entry=");
     u64_hex(USER_BASE64);
-    u64_serial(" stack=0x");
+    u64_serial(" stack=");
     u64_hex(USER_STACK_TOP);
     u64_serial("\n");
 
     long rc = user64_exec(USER_BASE64, USER_STACK_TOP);
 
-    u64_serial("[probe64] returned rc=0x");
+    u64_serial("[probe64] returned rc=");
     u64_hex((uint64_t)rc);
     u64_serial("\n");
 
