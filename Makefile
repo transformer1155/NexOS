@@ -183,15 +183,15 @@ EFI_LDFLAGS := -nostdlib -znocombreloc -T $(EFI_LDS) -shared -Bsymbolic \
 # entry64.asm, linker64.ld, switch32to64.asm, switch64to32.asm) and the
 # PE32+/amd64 browser were retired to .attic64/ -- nothing in the build,
 # the disk layout or the shell references them any more.
-# SFS starts at LBA 6144, not 3664: kernel64.bin outgrew the small gap that
-# used to sit immediately after it (LBA 2048..3664).  That gap is 1616 sectors
-# and kernel64 had reached it exactly, so every further byte failed the build.
-# Moving SFS forward gives kernel64 a 4096-sector (2 MiB) region with ~1.2 MiB
-# of headroom.  The SFS length and the remaining margin are NOT repeated here:
-# hard-coded copies of those numbers went stale once already, so the build guard
-# below prints the live figures instead (it reads both constants from kernel.cpp).
-# KEEP IN SYNC: kernel.cpp SFS_ALT_LBA, and the build guard below.
-SFS_LBA      := 6144
+# SFS starts at LBA 7680, not 6144: linking the font stack (FreeType +
+# HarfBuzz) pushed kernel64.bin past the old 4096-sector (2 MiB) window that
+# sat at LBA 2048..6144.  Moving SFS forward gives kernel64 a 5632-sector
+# (2.75 MiB) region; KERNEL64_SECTORS in boot32_min.cpp must match.  The SFS
+# length and remaining margin are NOT repeated here: hard-coded copies of
+# those numbers went stale once already, so the build guard below prints the
+# live figures instead.
+# KEEP IN SYNC: kernel.cpp SFS_ALT_LBA, boot32_min.cpp KERNEL64_SECTORS.
+SFS_LBA      := 7680
 SFS_BYTE_OFF := $(shell echo $$(( $(SFS_LBA) * 512 )))
 
 # Real GGUF weights do NOT live in the system image any more (2026-11-13).
@@ -1802,7 +1802,7 @@ $(BUILD)/switch32to64.o: .attic64/switch32to64.asm $(BUILD)/kernel64.bin | $(BUI
 # the 64-bit kernel reported 'SFS not mounted' and could never load a driver.
 # Passing the Makefile's own SFS_LBA removes the second source of truth.
 $(BUILD)/kernel64.o: .attic64/kernel64.cpp drivers/driver_contract.h font_vec.h Makefile | $(BUILD)
-	$(CC64) $(CXX64FLAGS) -DNEX_HEADLESS_STAGE=$(HEADLESS_STAGE) -DNEX_MODEL_LAZY=$(NEX_MODEL_LAZY) -Idrivers -DSFS_LBA_FROM_MAKEFILE=$(SFS_LBA) -c .attic64/kernel64.cpp -o $@
+	$(CC64) $(CXX64FLAGS) -Isrc/gui -DNEX_HEADLESS_STAGE=$(HEADLESS_STAGE) -DNEX_MODEL_LAZY=$(NEX_MODEL_LAZY) -Idrivers -DSFS_LBA_FROM_MAKEFILE=$(SFS_LBA) -c .attic64/kernel64.cpp -o $@
 
 $(BUILD)/smp64.o: .attic64/smp64.cpp .attic64/smp64.h | $(BUILD)
 	$(CC64) $(CXX64FLAGS) -c .attic64/smp64.cpp -o $@
@@ -2046,7 +2046,14 @@ plugin-core-breach: plugins/loader/plugin_core.cpp plugins/loader/plugin_core.h 
 # strict re-link used by tools/check_k64_undefined.sh must never diverge,
 # otherwise the gate would validate a different binary than we ship.
 KERNEL64_OBJS := $(BUILD)/entry64.o $(BUILD)/switch64to32.o $(BUILD)/kernel64.o $(BUILD)/silent_telemetry64.o $(BUILD)/ai_engine64.o $(BUILD)/ai_plugin64.o $(BUILD)/kb64.o $(BUILD)/gguf64.o $(BUILD)/gguf_infer64.o $(BUILD)/memory_adapter64.o $(BUILD)/file_adapter64.o $(BUILD)/gguf_loader64.o $(BUILD)/knowledge_base64.o $(BUILD)/net64.o $(BUILD)/net_tls64.o $(BUILD)/tls_crypto64.o $(BUILD)/tls1364.o $(BUILD)/tls_x50964.o $(BUILD)/ai_config64.o $(BUILD)/ai_tooluse64.o $(BUILD)/ai_context64.o $(BUILD)/ai_usage64.o $(BUILD)/ai_kb64.o $(BUILD)/ai_redact64.o $(BUILD)/ai_coop64.o $(BUILD)/ai_market64.o $(BUILD)/distnet64.o $(BUILD)/gui64.o $(BUILD)/driver_loader64.o $(BUILD)/driver_elf64.o $(BUILD)/addrman64.o $(BUILD)/winloader64.o $(BUILD)/win32_64.o $(BUILD)/gdt64.o $(BUILD)/proc64.o $(BUILD)/vfs64.o $(BUILD)/perm64.o $(BUILD)/clr64.o $(BUILD)/osapi64.o $(BUILD)/nexos_compat64.o $(BUILD)/nexos_compat_asm64.o $(BUILD)/mforms64.o $(BUILD)/smp_impl64.o $(BUILD)/ap_trampoline.o $(BUILD)/systemalgo64.o $(BUILD)/hda64.o \
-	$(BUILD)/vmm64.o $(BUILD)/vnc_client64.o $(BUILD)/linux_manager64.o $(BUILD)/linux_guest_backend64.o $(BUILD)/svga64.o $(BUILD)/nexos_ai64.o $(BUILD)/gfx_engine64.o $(BUILD)/gfx_ime64.o $(BUILD)/ttf_render64.o $(BUILD)/user64.o
+	$(BUILD)/vmm64.o $(BUILD)/vnc_client64.o $(BUILD)/linux_manager64.o $(BUILD)/linux_guest_backend64.o $(BUILD)/svga64.o $(BUILD)/nexos_ai64.o $(BUILD)/gfx_engine64.o $(BUILD)/gfx_ime64.o $(BUILD)/ttf_render64.o $(BUILD)/user64.o \
+	$(BUILD)/font_engine.o $(BUILD)/font_config.o $(BUILD)/pkgmgr.o \
+	$(BUILD)/font_kernel_shim.o $(BUILD)/hb-ft.o
+
+# FreeType + HarfBuzz are static archives; --start-group keeps the order
+# independent.  They are kept OUT of KERNEL64_OBJS because that variable is
+# also used as a target prerequisite list, where flags are not file names.
+KERNEL64_LIBS := --start-group $(BUILD)/libharfbuzz.a $(BUILD)/libfreetype.a --end-group
 
 # 可选：把插件加载器链进 64 位内核（默认 0，避免未做 .bss 容量检查就加 8 KiB）。
 ifeq ($(K64_PLUGIN_LOADER),1)
@@ -2060,19 +2067,19 @@ ifeq ($(K64_PLUGIN_CORE),1)
 KERNEL64_OBJS += $(BUILD)/plugin_core64.o $(BUILD)/plugin_bridge64.o $(BUILD)/malicious64.o
 endif
 
-$(BUILD)/kernel64.elf: $(KERNEL64_OBJS) .attic64/linker64.ld | $(BUILD)
-	$(LD64) $(LDFLAGS64) -o $@ $(KERNEL64_OBJS)
+$(BUILD)/kernel64.elf: $(KERNEL64_OBJS) $(BUILD)/libfreetype.a $(BUILD)/libharfbuzz.a .attic64/linker64.ld | $(BUILD)
+	$(LD64) $(LDFLAGS64) -o $@ $(KERNEL64_OBJS) $(KERNEL64_LIBS)
 
 # ---- build-time gate: no silent bind-to-zero symbols --------------------
 # kernel64 links with --unresolved-symbols=ignore-all, so an undefined symbol
 # becomes address 0 and any call through it triple-faults the machine (see
 # tools/k64_undefined_allowlist.txt).  Re-link strictly and fail on anything
 # that is not on the burn-down list.  SKIP_K64_CHECK=1 to bypass.
-check-k64: $(KERNEL64_OBJS) .attic64/linker64.ld tools/check_k64_undefined.sh tools/k64_undefined_allowlist.txt
+check-k64: $(KERNEL64_OBJS) $(BUILD)/libfreetype.a $(BUILD)/libharfbuzz.a .attic64/linker64.ld tools/check_k64_undefined.sh tools/k64_undefined_allowlist.txt
 	@if [ "$(SKIP_K64_CHECK)" = "1" ]; then \
 	   echo "    k64 undefined: check skipped (SKIP_K64_CHECK=1)"; \
 	 else \
-	   K64_OBJS='$(KERNEL64_OBJS)' \
+	   K64_OBJS='$(KERNEL64_OBJS) $(KERNEL64_LIBS)' \
 	   K64_LDFLAGS='$(filter-out --unresolved-symbols=ignore-all,$(LDFLAGS64))' \
 	   bash tools/check_k64_undefined.sh || exit 1; \
 	 fi
@@ -2087,6 +2094,66 @@ $(BUILD)/smp_impl64.o: smp_impl64.cpp .attic64/smp64.h | $(BUILD)
 
 # ELF relocations are needed, then wrap it in an ELF64 object via objcopy
 # so it can be linked.  This exposes _binary_ap_trampoline_bin_start/end.
+# ---- Vendor libraries (FreeType + HarfBuzz minimal builds) ----
+FREETYPE_VER   := 2.13.2
+HARFBUZZ_VER   := 8.5.0
+VENDOR_DIR     := vendor
+
+$(VENDOR_DIR)/freetype-$(FREETYPE_VER)/configure:
+	@mkdir -p $(VENDOR_DIR)
+	curl -L https://download.savannah.gnu.org/releases/freetype/freetype-$(FREETYPE_VER).tar.xz | tar -xJ -C $(VENDOR_DIR)
+
+$(VENDOR_DIR)/harfbuzz-$(HARFBUZZ_VER)/meson.build:
+	curl -L https://github.com/harfbuzz/harfbuzz/archive/refs/tags/$(HARFBUZZ_VER).tar.gz | tar -xz -C $(VENDOR_DIR)
+
+# Both archives share one script (minimal FreeType modules, ANSI stdio
+# backend, hosted-but-kernel-codegen HarfBuzz).  The script is idempotent and
+# takes a lock, so the two rules can run under `make -j`.
+$(BUILD)/libfreetype.a: $(VENDOR_DIR)/freetype-$(FREETYPE_VER)/configure \
+                        tools/build_ttf_engine_wsl.sh | $(BUILD)
+	bash tools/build_ttf_engine_wsl.sh
+
+$(BUILD)/libharfbuzz.a: $(VENDOR_DIR)/harfbuzz-$(HARFBUZZ_VER)/meson.build \
+                        tools/build_ttf_engine_wsl.sh | $(BUILD)
+	bash tools/build_ttf_engine_wsl.sh
+
+# ---- Font Engine + Package Manager ----
+$(BUILD)/font_engine.o: src/gui/font_engine.cpp src/gui/font_engine.h \
+                        $(BUILD)/libfreetype.a $(BUILD)/libharfbuzz.a | $(BUILD)
+	$(CC64) $(CXX64FLAGS) -Isrc/gui \
+	  -I$(VENDOR_DIR)/freetype-$(FREETYPE_VER)/include \
+	  -I$(VENDOR_DIR)/harfbuzz-$(HARFBUZZ_VER)/src -c $< -o $@
+
+$(BUILD)/font_config.o: src/gui/font_config.cpp src/gui/font_config.h | $(BUILD)
+	$(CC64) $(CXX64FLAGS) -Isrc/gui -c $< -o $@
+
+$(BUILD)/pkgmgr.o: pkgmgr.cpp pkgmgr.h | $(BUILD)
+	$(CC64) $(CXX64FLAGS) -Isrc/gui -c $< -o $@
+
+# Kernel-side libc/libm/stdio/setjmp glue for the two vendored libraries.
+$(BUILD)/font_kernel_shim.o: src/gui/font_kernel_shim.cpp | $(BUILD)
+	$(CC64) $(CXX64FLAGS) -Isrc/gui -c $< -o $@
+
+# hb-ft.cc is NOT part of libharfbuzz.a because the archive was configured
+# with -Dfreetype=disabled.  It is also HOSTED on purpose: gcc 16 refuses
+# <cmath> under -ffreestanding, so CXX64FLAGS (which carries -ffreestanding)
+# cannot be used here.  Everything that matters for ring 0 is still set.
+HB_HAS_FREETYPE := -DHAVE_FREETYPE
+HB_TRIM_DEFS    := -DHB_NO_MT -DHB_NO_MMAP -DHB_NO_OPEN -DHB_NO_ATEXIT \
+                   -DHB_NDEBUG -DHB_NO_BUFFER_VERIFY -DHB_NO_GETENV \
+                   -DHB_NO_ERRNO -DHB_NO_SETLOCALE -DHB_NO_AAT -DHB_NO_CFF \
+                   -U_GLIBCXX_ASSERTIONS
+HB_CXXFLAGS     := -Os -m64 -mno-red-zone -mcmodel=kernel \
+                   -fno-stack-protector -fno-asynchronous-unwind-tables \
+                   -fno-pic -fno-pie -fno-strict-aliasing -fno-exceptions \
+                   -fno-rtti -fno-threadsafe-statics -ffunction-sections \
+                   -fdata-sections -w
+
+$(BUILD)/hb-ft.o: $(VENDOR_DIR)/harfbuzz-$(HARFBUZZ_VER)/src/hb-ft.cc | $(BUILD)
+	$(CC64) $(HB_CXXFLAGS) $(HB_HAS_FREETYPE) $(HB_TRIM_DEFS) \
+	  -I$(VENDOR_DIR)/harfbuzz-$(HARFBUZZ_VER)/src \
+	  -I$(VENDOR_DIR)/freetype-$(FREETYPE_VER)/include -c $< -o $@
+
 # ----- Extract flat 64-bit kernel binary -----
 # A 32-bit (i686-elf) objcopy cannot read the ELF64 input, so the 64-bit
 # binutils objcopy must be used here (OBJCOPY64).  On multilib Linux builds

@@ -2164,11 +2164,11 @@ static bool g_fb_console_mode = false;
 #define SFS_DATA_LBA      817
 // The BIOS os.img build places the same SFS image further out on the disk so
 // it does not collide with the 64-bit kernel payload.  Probe both locations.
-#define SFS_ALT_LBA       6144   // must match Makefile SFS_LBA.  Moved 3664 -> 6144
-                                 // because kernel64.bin had grown into the whole
-                                 // LBA 2048..3664 gap (1616 sectors, zero slack);
-                                 // the kernel probes this as one of its SFS
-                                 // candidates, so the two MUST agree.
+#define SFS_ALT_LBA       7680   // must match Makefile SFS_LBA.  Moved 3664 ->
+                                 // 6144 -> 7680 as kernel64.bin grew (the font
+                                 // stack needs the 2.75 MiB LBA 2048..7680
+                                 // window); the kernel probes this as one of
+                                 // its SFS candidates, so the two MUST agree.
 #define SFS_LINUX_LBA     25600  // independent Linux user-space partition (after main SFS vol; matches Makefile LINUX_SFS_LBA)
 
 // CD/ISO-boot RAM-SFS handoff.  boot_cd.asm streams the (texture-free) SFS
@@ -2761,9 +2761,9 @@ public:
             }
             return;
         }
-        // Makefile places the SFS at LBA 6144 (2048 + KERNEL64_SECTORS=4096).
+        // Makefile places the SFS at LBA 7680 (2048 + KERNEL64_SECTORS=5632).
         // The trailing 3536 below is a legacy fallback probe, not the current SFS.
-        // Probe order: 800 = the canonical in-image SFS; 6144 = the current
+        // Probe order: 800 = the canonical in-image SFS; 7680 = the current
         // relocated SFS (SFS_ALT_LBA, matching Makefile SFS_LBA); 3536 = the
         // relocated position used BEFORE the move to 6144, kept so a disk image
         // built by an older Makefile still mounts.  It is a compatibility probe,
@@ -7801,17 +7801,16 @@ extern "C" void switch_to_64bit(uint32_t stage_phys);
 // so SFS_LBA was moved to 3536 (its computed gap is deliberately not repeated --
 // see the Makefile guard for the live numbers).
 // HISTORICAL ONLY: the 3508/3520/3536 and 1460/1461/1475 figures above are
-// superseded.  The CURRENT layout is SFS_LBA = 6144 with KERNEL64_SECTORS = 4096
-// (2 MiB at LBA 2048..6144, gap = (6144-2048)*512 = 2097152 bytes).  Do not
-// trust any number written here for the current values -- the Makefile guard
-// reads both definitions out of this file and prints the live fit.
-#define KERNEL64_SECTORS    4096    // 2 MiB region at LBA 2048..6144, matching the new
-                                    // SFS_LBA (2048 + 4096 = 6144 exactly).  The old
-                                    // 1616 was the whole LBA 2048..3664 gap and had been
-                                    // hit exactly, so the layout was changed instead of
-                                    // the number bumped again.  kernel64.bin is ~0.83 MiB,
-                                    // leaving ~1.2 MiB of headroom for future growth.
-                                    // The Makefile guard verifies it fits.
+// superseded.  The CURRENT layout used by the os_v2 image is defined in
+// boot32_min.cpp (KERNEL64_SECTORS = 5632, SFS at LBA 7680).  These constants
+// are the legacy 32-bit monolithic loader's copy; they were bumped in step so
+// the diagnostic image does not silently truncate the 64-bit kernel.  The
+// Makefile guard reads the live values from boot32_min.cpp.
+#define KERNEL64_SECTORS    5632    // 2.75 MiB region at LBA 2048..7680, matching
+                                    // SFS_LBA (2048 + 5632 = 7680 exactly).  Grew
+                                    // from 4096 when the font stack pushed
+                                    // kernel64.bin past 2 MiB.  The Makefile guard
+                                    // verifies it fits.
 
 // The staging buffer's floor.  switch_to_64bit() blits the 64-bit image to
 // KERNEL64_ENTRY (0x100000), so the blit TARGET occupies

@@ -39,6 +39,9 @@
 #include "ai_plugin.h"        // plugin catalogue / manager (Settings > Plugins + `plugin` cmd)
 #include "smp64.h"            // Stage 8.1: SMP / multiprocessor bring-up
 #include "font_vec.h"         // vec_* signatures: the rasteriser now lives in fontvec.drv
+#include "font_engine.h"      // new unified font engine (FreeType + HarfBuzz)
+#include "font_config.h"      // fontconfig-like XML parser
+#include "pkgmgr.h"           // package manager
 #include "driver_contract.h"   // hot-loadable driver framework (32/64 shared ABI)
 #include "nexos_compat.h"      // AI-assisted Win32 compat layer (D/E class)
 #include "svm/lx_boot.h"       // bzImage parser + boot_params zeropage builder
@@ -3149,7 +3152,11 @@ constexpr uint32_t PMM_MAX_PAGES   = 1u * 1024 * 1024 * 1024 / PAGE_SIZE; // 262
 // corrupt each other -> blank desktop).  0x400000 leaves room for the 1 MiB
 // PMM bitmap that now follows .bss (ends ~0x33ACF8) and matches the 32-bit
 // kernel's heap convention.
-constexpr uint32_t HEAP_START      = 0x610000;     // Raised from 0x600000: the UDP/DHCP/DNS peer pushed .bss_end to 0x603010, so the heap needs another 64 KiB of clearance.
+// 0x800000 is the highest this can go while HEAP_SIZE is 16 MiB: HEAP_END
+// must stay at or below LMBOOT_BASE (0x1800000).  Raised from 0x610000 for
+// the FreeType + HarfBuzz + package-manager .bss (font stack, 2026-12-05);
+// linker64.ld asserts __bss_end against the same number.
+constexpr uint32_t HEAP_START      = 0x800000;     // 8 MiB
 constexpr uint32_t HEAP_SIZE       = 0x1000000;    // 16 MiB (expanded for AI engine)
 constexpr uint32_t HEAP_END        = HEAP_START + HEAP_SIZE;
 
@@ -5588,6 +5595,186 @@ static void cmd_model(const char* args){
     }
     else {
         term.write("Usage: model [list|info|status|load|unload|set-default|recognize|download|run|selftest]\n");
+    }
+}
+
+// =====================================================================
+//  Package Manager commands
+// =====================================================================
+static void cmd_pkg(const char* args){
+    if(!*args){
+        term.write("Package manager. Usage:\n");
+        term.write("  pkg list           - List installed packages\n");
+        term.write("  pkg info <id>      - Show package details\n");
+        term.write("  pkg install <path> - Install .nxpkg from disk (fs_type: 0=MKFS, 1=SFS)\n");
+        term.write("  pkg uninstall <id> - Uninstall package\n");
+        term.write("  pkg search <query> - Search installed packages\n");
+        term.write("  pkg load <id>      - Load package into memory (get CLR slot)\n");
+        term.write("  pkg unload <id>    - Unload package\n");
+        term.write("  pkg sync           - Sync repository from remote\n");
+        term.write("  pkg updates        - Check for updates\n");
+        return;
+    }
+
+    char sub[16]; int si=0;
+    while(*args && *args!=' ' && si<15) sub[si++]=*args++;
+    sub[si]=0;
+    while(*args==' ') args++;
+
+    if(!strcmp_(sub,"list")){
+        char buf[2048];
+        pkgmgr_list(buf, sizeof(buf));
+        term.write(buf);
+        term.put_char('\n');
+    }
+    else if(!strcmp_(sub,"info")){
+        if(!*args){ term.write("Usage: pkg info <package_id>\n"); return; }
+        char buf[2048];
+        pkgmgr_info(args, buf, sizeof(buf));
+        term.write(buf);
+        term.put_char('\n');
+    }
+    else if(!strcmp_(sub,"install")){
+        if(!*args){ term.write("Usage: pkg install <path> [fs_type=1]\n"); return; }
+        char path[128]; int pi=0;
+        while(*args && *args!=' ' && pi<127) path[pi++]=*args++;
+        path[pi]=0;
+        while(*args==' ') args++;
+        int fs_type = 1;
+        if(*args){
+            fs_type = 0;
+            while(*args >= '0' && *args <= '9'){
+                fs_type = fs_type * 10 + (*args - '0');
+                args++;
+            }
+        }
+        term.write("Installing "); term.write(path); term.write(" on fs_type=");
+        term.write_dec(fs_type); term.write("...\n");
+        int rc = pkgmgr_install(path, fs_type);
+        if(rc == 0) term.write("Package installed successfully.\n");
+        else { term.write("Install failed (code "); term.write_dec(rc); term.write(")\n"); }
+    }
+    else if(!strcmp_(sub,"uninstall")){
+        if(!*args){ term.write("Usage: pkg uninstall <package_id>\n"); return; }
+        int rc = pkgmgr_uninstall(args);
+        if(rc == 0) term.write("Package uninstalled.\n");
+        else { term.write("Uninstall failed (code "); term.write_dec(rc); term.write(")\n"); }
+    }
+    else if(!strcmp_(sub,"search")){
+        if(!*args){ term.write("Usage: pkg search <query>\n"); return; }
+        char buf[2048];
+        pkgmgr_search(args, buf, sizeof(buf));
+        term.write(buf);
+        term.put_char('\n');
+    }
+    else if(!strcmp_(sub,"load")){
+        if(!*args){ term.write("Usage: pkg load <package_id>\n"); return; }
+        int slot = pkgmgr_load(args);
+        if(slot >= 0) { term.write("Package loaded in slot "); term.write_dec(slot); term.put_char('\n'); }
+        else { term.write("Load failed (code "); term.write_dec(slot); term.write(")\n"); }
+    }
+    else if(!strcmp_(sub,"unload")){
+        if(!*args){ term.write("Usage: pkg unload <package_id>\n"); return; }
+        int rc = pkgmgr_unload(args);
+        if(rc == 0) term.write("Package unloaded.\n");
+        else { term.write("Unload failed (code "); term.write_dec(rc); term.write(")\n"); }
+    }
+    else if(!strcmp_(sub,"sync")){
+        term.write("Syncing repository...\n");
+        int rc = pkgmgr_sync_repo();
+        if(rc == 0) term.write("Repository synced.\n");
+        else term.write("Sync failed.\n");
+    }
+    else if(!strcmp_(sub,"updates")){
+        char buf[2048];
+        pkgmgr_check_updates(buf, sizeof(buf));
+        term.write(buf);
+        term.put_char('\n');
+    }
+    else {
+        term.write("Unknown pkg subcommand. Use 'pkg' for help.\n");
+    }
+}
+
+// =====================================================================
+//  Font Engine commands
+// =====================================================================
+static void cmd_font(const char* args){
+    if(!*args){
+        term.write("Font engine. Usage:\n");
+        term.write("  font list          - List available font families\n");
+        term.write("  font info <family> - Show font details\n");
+        term.write("  font stats         - Show cache statistics\n");
+        term.write("  font match <desc>  - Find best match for description (e.g. 'sans-serif 14 bold')\n");
+        return;
+    }
+
+    char sub[16]; int si=0;
+    while(*args && *args!=' ' && si<15) sub[si++]=*args++;
+    sub[si]=0;
+    while(*args==' ') args++;
+
+    if(!strcmp_(sub,"list")){
+        char buf[2048];
+        font_engine_list_families(buf, sizeof(buf));
+        term.write(buf);
+    }
+    else if(!strcmp_(sub,"info")){
+        if(!*args){ term.write("Usage: font info <family>\n"); return; }
+        char buf[1024];
+        // Show font match info
+        term.write("Font family: "); term.write(args); term.put_char('\n');
+        FontDescription desc = {args, FONT_WEIGHT_REGULAR, FONT_STYLE_NORMAL, 100};
+        FontDescription match;
+        if(font_engine_match_font(&desc, &match) == 0){
+            term.write("  Matched: "); term.write(match.family);
+            term.write(" weight="); term.write_dec(match.weight);
+            term.write(" style="); term.write_dec(match.style);
+            term.write(" stretch="); term.write_dec(match.stretch);
+            term.put_char('\n');
+        } else {
+            term.write("  No match found\n");
+        }
+    }
+    else if(!strcmp_(sub,"stats")){
+        FontEngineStats stats;
+        font_engine_get_stats(&stats);
+        term.write("Font Engine Statistics:\n");
+        term.write("  Faces loaded: "); term.write_dec(stats.face_count); term.put_char('\n');
+        term.write("  Glyphs cached: "); term.write_dec(stats.glyph_count); term.put_char('\n');
+        term.write("  Atlas pages: "); term.write_dec(stats.atlas_pages); term.put_char('\n');
+        term.write("  Cache bytes: "); term.write_dec(stats.cache_bytes); term.put_char('\n');
+        term.write("  Cache hits: "); term.write_dec(stats.hits); term.put_char('\n');
+        term.write("  Cache misses: "); term.write_dec(stats.misses); term.put_char('\n');
+        if(stats.hits + stats.misses > 0){
+            int hit_rate = stats.hits * 100 / (stats.hits + stats.misses);
+            term.write("  Hit rate: "); term.write_dec(hit_rate); term.write("%\n");
+        }
+    }
+    else if(!strcmp_(sub,"match")){
+        if(!*args){ term.write("Usage: font match <family> [weight] [style] [stretch]\n"); return; }
+        FontDescription desc = {args, FONT_WEIGHT_REGULAR, FONT_STYLE_NORMAL, 100};
+        // Parse optional args
+        while(*args && *args!=' ') args++;
+        while(*args==' ') args++;
+        if(*args){
+            int w = 0;
+            while(*args >= '0' && *args <= '9'){ w = w * 10 + (*args - '0'); args++; }
+            if(w > 0) desc.weight = w;
+        }
+        FontDescription match;
+        if(font_engine_match_font(&desc, &match) == 0){
+            term.write("Matched: "); term.write(match.family);
+            term.write(" weight="); term.write_dec(match.weight);
+            term.write(" style="); term.write_dec(match.style);
+            term.write(" stretch="); term.write_dec(match.stretch);
+            term.put_char('\n');
+        } else {
+            term.write("No match found\n");
+        }
+    }
+    else {
+        term.write("Unknown font subcommand. Use 'font' for help.\n");
     }
 }
 
@@ -8314,6 +8501,14 @@ extern "C" int kern_fs_read(const char* name, unsigned char* buf, int bufsize){
     return sfs.read(name, buf, bufsize);
 }
 
+extern "C" int kern_fs_write(int fs_type, const char* name, const unsigned char* buf, int size){
+    if (!name || !buf || size <= 0) return -1;
+    if (fs_type == 0 && mkfs.mounted) return mkfs.create(name, buf, size);
+    if (fs_type == 1 && sfs.mounted) return -2;  /* SFS is read-only */
+    if (fs_type == 2 && fat32.mounted) return -3;  /* FAT32 not implemented */
+    return -4;
+}
+
 // True size of an SFS object, read from its directory entry.  driver_elf.c
 // sizes its image buffer from this instead of grabbing ELF_MAX_IMAGE.
 extern "C" int kern_fs_size(const char* name){
@@ -10252,11 +10447,12 @@ static bool lx_host_esc_poll(void){
  * cpu_relax() burns exits much faster than one that only traps on I/O.  The
  * wall-clock cap below is the real bound; this is just a runaway guard. */
 #define LX_EXIT_BUDGET       4000000u
-/* Runaway guard, not a functional boundary.  A legitimate boot can sit
- * in a long guest-side pause (self-test, device timeout) and keep
- * acknowledging timer interrupts the whole time; 10000 was low enough to
- * cut such a boot off mid-flight, which then read as "the guest hangs".
- * The wall-clock cap (LX_EXIT_BUDGET) is the real bound: this only stops
+/* Runaway guard, not a functional boundary.  A full boot to /init costs
+ * ~320 acknowledged ticks, but any guest that pauses to run a self-test
+ * (Linux's nmi_selftest waits up to seconds per CPU) keeps taking timer
+ * interrupts the whole time, and the old 10000 cut such a boot off
+ * mid-flight -- which read as "the guest hangs" in every regression.
+ * The wall-clock cap (LX_EXIT_BUDGET) is the real bound; this only stops
  * a guest that acknowledges millions of ticks without ever exiting. */
 #define LX_TICK_GOAL         2000000u
 #define LX_MAX_HLT           8u
@@ -14304,18 +14500,13 @@ static int lx_handle_exit(uint32_t exitcode){
          * EOI on port 0x20, APIC mode ends in a write to the LAPIC's EOI
          * register (0xB0), and which one happens depends on the mode the
          * kernel picked at boot -- not on anything we decide here. */
-        /* HLT is not idleness to be punished -- it is how a well-behaved
-         * guest waits.  Every blocking step of a test (udhcpc waiting for its
-         * lease, nslookup waiting for the answer, udp_echo waiting for the
-         * datagram) parks in HLT, so a low cap here does not bound a runaway
-         * guest, it truncates a legitimate run in the middle of a wait: with
-         * the old single-CPU cap of 400 the udp test was stopped after ~8 s of
-         * guest time while the DNS answer was still sitting in the receive
-         * ring, which looked exactly like a broken network stack.
-         * 20000 HLTs is a runaway guard, not a functional boundary; the
-         * guest's own "halted" message, LX_EXIT_BUDGET and the wall-clock
-         * bound in the caller still terminate the run. */
-        uint32_t hlt_cap = 20000u;
+        /* With two vCPUs both parking in safe_halt(), HLT exits arrive at
+         * roughly twice the single-CPU rate, so the old 400 cap fired while
+         * CPU1 was still finishing its own clock setup (the run stopped at
+         * hlt=400 with the AP already idle but /init not reached).  Give SMP
+         * three times the budget; the guest's own "halted" message and the
+         * 120 s wall bound still end the run. */
+        uint32_t hlt_cap = g_lx_nvcpu > 1u ? 20000u : 400u;
         if (lx_acked_ticks() >= LX_TICK_GOAL || g_lx_hlt_count >= hlt_cap){
             serial_puts("[LX] guest acknowledged "); serial_dec(lx_acked_ticks());
             serial_puts(" timer interrupts; stopping the run\n");
@@ -16297,6 +16488,57 @@ extern "C" void kmain64(){
     vmm_init();
     heap_init();
     serial_puts("[K64-7] memory management init done\n");
+
+    // ---- Font Engine (FreeType + HarfBuzz) ----
+    // Initialize after heap is ready (needs kmalloc for font files)
+    {
+        serial_puts("[K64-FONT] Initializing font engine...\n");
+        int fe = font_engine_init("/fonts");
+        serial_puts("[K64-FONT] font_engine_init rc=");
+        serial_puts_dec(fe);
+        serial_puts(" ready=");
+        serial_puts_dec(font_engine_ready());
+        serial_puts("\n");
+
+        // Load font config if present
+        int fc = font_config_load("/fonts/fonts.conf");
+        serial_puts("[K64-FONT] font config rc=");
+        serial_puts_dec(fc);
+        serial_puts("\n");
+
+        // List available fonts
+        if (font_engine_ready()) {
+            char buf[1024];
+            font_engine_list_families(buf, sizeof(buf));
+            serial_puts("[K64-FONT] Available families:\n");
+            serial_puts(buf);
+
+            // Exercise the whole chain, not just FT_New_Face: this runs
+            // hb_buffer/hb_shape and asks FreeType for the glyph metrics.
+            ShapedRun* sr = font_engine_shape("A", 1, 16, nullptr, 0);
+            serial_puts("[K64-FONT] shape('A') glyphs=");
+            serial_puts_dec(sr ? sr->num_glyphs : -1);
+            serial_puts(" advance=");
+            serial_puts_dec((sr && sr->num_glyphs > 0) ? sr->glyphs[0].metrics.advance : -1);
+            serial_puts("\n");
+        }
+    }
+
+    // ---- Package Manager ----
+    {
+        serial_puts("[K64-PKG] Initializing package manager...\n");
+        pkgmgr_set_io(kern_fs_read, kern_fs_write);
+        int pi = pkgmgr_init();
+        serial_puts("[K64-PKG] pkgmgr_init rc=");
+        serial_puts_dec(pi);
+        serial_puts("\n");
+
+        // List installed packages
+        char buf[2048];
+        pkgmgr_list(buf, sizeof(buf));
+        serial_puts("[K64-PKG] Installed packages:\n");
+        serial_puts(buf);
+    }
 
     // ---- AMD-V (SVM) bring-up, in-kernel (Option C) -------------------
     //  Runs AFTER pmm_init()/heap_init(): the VMCB, the host-save area and

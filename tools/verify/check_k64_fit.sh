@@ -12,7 +12,10 @@ cd "$(dirname "$0")/../.." || exit 1   # tools/verify/ -> repo root
 
 k=$(stat -c%s build/kernel64.bin 2>/dev/null)
 [ -z "$k" ] && { echo "build/kernel64.bin 不存在，请先构建"; exit 1; }
-secs=$(sed -n 's/^#define[[:space:]]*KERNEL64_SECTORS[[:space:]]*\([0-9]*\).*/\1/p' kernel.cpp | head -1)
+# Source of truth for the os_v2 image is the minimal stage-2 loader that the
+# Makefile actually links (boot32_min.cpp).  kernel.cpp keeps a legacy copy for
+# the diagnostic image; reading it here made the check disagree with the build.
+secs=$(sed -n 's/^#define[[:space:]]*KERNEL64_SECTORS[[:space:]]*\([0-9]*\).*/\1/p' boot32_min.cpp | head -1)
 sfs=$(grep -m1 '^SFS_LBA' Makefile | tr -dc '0-9')
 lin=$(grep -m1 '^LINUX_SFS_LBA' Makefile | tr -dc '0-9')
 alt=$(sed -n 's/^#define[[:space:]]*SFS_ALT_LBA[[:space:]]*\([0-9]*\).*/\1/p' kernel.cpp | head -1)
@@ -30,7 +33,7 @@ echo "effective limit    = $lim bytes"
 rc=0
 if [ "$k" -gt "$lim" ]; then
   echo "RESULT: *** OVERFLOW by $(( k - lim )) bytes — make 会在镜像组装时失败 ***"
-  echo "        修法：调大 KERNEL64_SECTORS 并把 SFS_LBA / SFS_ALT_LBA 一并后移"
+  echo "        修法：调大 boot32_min.cpp 的 KERNEL64_SECTORS，并把 SFS_LBA / SFS_ALT_LBA 一并后移"
   rc=1
 else
   echo "RESULT: OK, spare = $(( (lim - k) / 512 )) sectors"

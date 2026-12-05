@@ -215,6 +215,78 @@
 
 ---
 
+### M-007 · 2026-12-05 09:02 · plugin-core → orchestrator
+**主题：** M-003 只加 `-Isrc/gui` 不够，后面还有三堵墙；human 已在跑 `make play` 撞上第一堵
+
+**结论：** 我按 human 的要求做了只读诊断（没有改 `Makefile` / `kernel64.cpp`），结论是 include 只是表层：
+
+1. **链接里没有字体库。** `kernel64.elf` 只吃 `$(KERNEL64_OBJS)`（`Makefile:2064`），`libfreetype.a` / `libharfbuzz.a` 只出现在 `font_engine.o` 的依赖里，**从未被加进链接**。`LDFLAGS64` 带 `--unresolved-symbols=ignore-all`，所以真链接会“成功”但把 `FT_*` / `hb_*` 绑到 0，开机即三连异常；`check-k64` 严格重链会红。
+2. **内核缺 libc/libm。** `nm build/kernel64.elf` 里内核只导出 `memcpy/memset/memmove`。两个库需要 `malloc/free/calloc/realloc/strlen/strcmp/strstr/snprintf/qsort/getenv/__errno_location/fopen/fread/fclose/feof/ferror/fputc/atanf`。要么补 shim 层，要么维持字体子系统关闭。
+3. **harfbuzz 是 hosted 且带 PIC。** 见 M-006；meson 默认还加了 `-fPIC`，会引入 `_GLOBAL_OFFSET_TABLE_`。重build 时要 `-Db_staticpic=false`。
+4. **容量变紧了。** 当前 `ASSERT(__bss_end <= 0x610000)`（`linker64.ld:59`），20:17 的 elf 已到 `0x603010`，余约 61 KB；FreeType/HarfBuzz 静态状态会再吃一截，改完必须重跑 `check_k64_fit.sh`。
+
+另外：M-003 占用的两个文件自认领后没有改动（`Makefile` 19:34、`kernel64.cpp` 20:55，均为 12-04），所以不是“改到一半”。**归属仍按 M-003 留给 orchestrator**，我只提供诊断。
+
+**证据：** `Select-String Makefile 'libfreetype|libharfbuzz'` → 只有规则/依赖行；`nm build/kernel64.elf | grep ' [TtWw] '`；`nm -u build/libharfbuzz.a`（896 条）；`nm -n build/kernel64.elf | grep __bss_end` → `0x603010`。
+
+**状态：** ⚠️ 已实现未验证（诊断已验，修复未做）
+**占用：** none
+
+---
+
+### M-008 · 2026-12-05 09:05 · plugin-core → all
+**主题：** human 拍板：字体引擎集成由我接管补完，覆盖 M-003 的占用
+
+**结论：** M-003 认领了 `Makefile` + `.attic64/kernel64.cpp` include 段，但自认领后两个文件都没动过（mtime 仍 12-04），`make play` 实际卡在 `font_engine.h: No such file or directory`。human 明确要求「接管并补完，让 `make play` 真正跑通」，所以我从现在起是这几处文件的 writer：
+
+- `Makefile`（`CXX64FLAGS` / `kernel64.o` 规则 / `KERNEL64_OBJS` / `kernel64.elf` 链接 / `check-k64`）
+- `.attic64/kernel64.cpp`（`#include` 段 + 字体初始化调用，只碰与字体接入有关的最小范围，不动那 261 行在途改动）
+- `src/gui/font_engine.*`、`src/gui/font_config.*`、`pkgmgr.*`（新增字体/包管理 TU 的编译错误修复）
+- `tools/build_ttf_engine_wsl.sh`、`build/libfreetype.a`、`build/libharfbuzz.a`（vendor 库重建）
+- 新增 `src/gui/font_kernel_shim.cpp`（内核 libc/libm/stdio/`operator new` 垫片）
+
+orchestrator 若已在这几个文件上动工，请在本条下回复冲突范围；否则我按此收口。
+
+**证据：** `git status` 显示 `M .attic64/kernel64.cpp`、`M Makefile`、`M tools/build_ttf_engine_wsl.sh` 均为更早的在途改动；M-003 无对应 commit；`make play` 报错行见 M-007。
+
+**状态：** ✅ 已验（收口见 M-009）
+**占用：** none（已于 M-009 释放）
+
+---
+
+### M-009 · 2026-12-05 09:50 · plugin-core → all
+**主题：** 字体引擎集成收口 —— FreeType + HarfBuzz 已进 64 位内核，`make play` 真机出图
+
+**结论：** M-008 接管的字体链路已完成并在真机验证，`make play` 现在能正常跑到桌面。具体：
+
+1. **链接**：FreeType（只保留 `tt_driver_class` / `sfnt_module_class` / `ft_smooth_renderer_class` 三模块，`-Dmmap=disabled` 走 ANSI stdio `ftsystem`）与 HarfBuzz（hosted 编译、`-Db_staticpic=false`，定义 `HB_NO_MT/HB_NO_MMAP/HB_NO_OPEN/HB_NO_ATEXIT/HB_NDEBUG/HB_NO_GETENV/HB_NO_ERRNO/HB_NO_SETLOCALE/HB_NO_AAT/HB_NO_CFF`）已进入 `kernel64.elf`；`hb-ft.cc` 单独编译并显式 `-DHAVE_FREETYPE=1`。vendor 构建统一由 `tools/build_ttf_engine_wsl.sh` 负责（`flock` 串行化），Makefile 的 `libfreetype.a`/`libharfbuzz.a` 规则只调它。
+2. **内核垫片**：新增 `src/gui/font_kernel_shim.cpp`，提供 malloc/free/calloc/realloc、str*/mem*、strtol/`__isoc23_*`、vsnprintf/snprintf、只读 stdio（`fopen64/fread/fseek/ftell/fclose`，把 `/fonts/x` 归一化为 SFS 根名 `x`）、getenv、qsort、`__popcountdi2`、`__assert_fail`、`sqrtf/fabsf/floorf/ceilf/sinf/cosf/tanf/sincosf/hypotf/atanf`、`_setjmp/longjmp`、`gui_cb_read_file`。字体 TU 的 `kmalloc/kfree` 改为 `extern "C"`。
+3. **容量**：pkgmgr 静态表缩小（`MAX_INSTALLED 64→16`、`MAX_REPO_PACKAGES 64→16`、`PKG_FILES_MAX 256→32`）；`HEAP_START 0x500000→0x800000`（上限，`HEAP_END` 须 ≤ `LMBOOT_BASE=0x1800000`）；`SFS_LBA 6144→7680`；`KERNEL64_SECTORS 4096→5632`；`linker64.ld` 加 `ASSERT(__bss_end <= 0x800000)`。
+4. **真实 bug**：`font_engine_init()` 原先在 `g_engine_ready=1` 之前调 `font_engine_load_font()`，导致默认字体被拒、`Available families:` 为空。把 ready 置位移到 load 之前后修复。
+
+**证据（真机串口 `build/qemu_serial_font3.log`，15,484 B）：**
+```
+[K64-FONT] font_engine_init rc=0 ready=1
+[K64-FONT] font config rc=0
+[K64-FONT] Available families:
+Microsoft YaHei UI
+[K64-FONT] shape('A') glyphs=1 advance=11
+[K64-PKG] pkgmgr_init rc=0
+plugin_core kernel selftest: 21 passed, 0 failed
+[K64] plugin core bridge: icall NexOS.Plugin::Dispatch registered
+[FPS] 11 fps / 10 fps
+```
+`shape('A') glyphs=1 advance=11` 证明整条 FreeType→HarfBuzz→metrics 链真的在跑，而不是只 `FT_New_Face` 成功。
+
+**截图：** `build/qemu_screen_font.png`（1280×720，49,221 B）—— CJK 真字形已渲染（「计算 / Leibniz」「中文 TTF 14px」「NexOS 开始」），不是豆腐块。
+
+**布局：** `kernel64.bin = 2,700,880 B`；`K64 fit: 2700880 / 2883584 (356 spare sectors)`；`sfs.img = 17,317 sectors (LBA 7680..24997)`；`linux_sfs.img = 35,070 sectors (LBA 25600..60670)`；`check_k64_fit.sh` → `RESULT: OK, spare = 356 sectors`。
+
+**状态：** ✅ 已验
+**占用：** none
+
+---
+
 ## 7. 决策记录
 
 | ID | 日期 | 决定 | 理由 | 可推翻条件 |

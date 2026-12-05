@@ -53,10 +53,14 @@ SECTIONS
        200-second mystery instead of a one-line build error.
 
        SECOND SOURCE OF TRUTH: HEAP_START is a C++ constant in kernel64.cpp
-       (currently 0x610000), not a linker symbol.  If you change one, change BOTH.  The
+       (currently 0x800000), not a linker symbol.  If you change one, change BOTH.  The
        durable fix (have the constant reference this symbol) is deliberate
-       technical debt, not an oversight. */
-    ASSERT(__bss_end <= 0x610000,
+       technical debt, not an oversight.
+
+       0x800000 is the ceiling: HEAP_SIZE is 16 MiB and HEAP_END must stay at
+       or below LMBOOT_BASE (0x1800000, the .lmboot block in linker.ld), so
+       the heap floor cannot go higher without moving that block. */
+    ASSERT(__bss_end <= 0x800000,
         "kernel64 .bss overruns HEAP_START (see kernel64.cpp HEAP_START) -- raise HEAP_START or shrink .bss")
 
     /DISCARD/ : {
