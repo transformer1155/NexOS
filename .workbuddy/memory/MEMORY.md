@@ -22,6 +22,15 @@
 - AI Win32 兼容层 D0–D4 骨架已编译但执行路径未接线。
 - HEADLESS_STAGE 0/1/2/3 只注入 `build/kernel64.o` 编译行，勿进 `CXX64FLAGS`。
 
+## ring3 / 用户态隔离（2026-12-05 建立并验证）
+- **结构**：`PML4[1]` 私有子树 VA `0x8000000000..0x8000200000`（2 MiB）；`PML4[0]` 的 identity 子树与内核**共享同一张 PDPT**（切 CR3 只 flush 一次，内核栈/堆/IDT/GDT/TSS.RSP0/帧缓冲仍可达）。用户段 0x38(code)/0x40(data)，RPL3 = 0x3B/0x43。
+- **API**（`user64.cpp` 内 static）：`space_create/space_switch/space_destroy`、`map_in/mapped_in`。`space_destroy` **只释放 slot 1**，绝不碰 slot 0。
+- **`Sys64Regs` 字段是低→高内存序 = push 顺序的逆序**（`r15..r8, rdi, rsi, rbp, rbx, rdx, rcx, rax`，然后 rip/cs/rflags/rsp/ss）。写反的后果：所有 syscall 参数错位，`rax` 读到 `r15`，表现为 `unknown syscall <某个字节数>`。
+- syscall 号：`1 EXIT / 4 WRITE / 20 GETPID`，`int 0x80` DPL3 门 → `sys64_entry`（entry64.asm）。入口栈对齐恰好正确（CPU 5×8 + push 15×8，call 前 rsp%16==0），别乱加 sub rsp。
+- **用户指针必须逐页走查 present+PG_USER**（`user_range_mapped`）。只做区间比较会漏掉窗口内未映射页，内核自己解引用 → supervisor #PF → 不是 ring3 unwind 路径 → `cli;hlt` 停机。
+- **TLB 刷新必须写 `mov %0, %%cr3`（AT&T 源,目标）**。写成 `mov %%cr3,%0` 只是读 CR3，TLB 从不刷新，症状是"页表内容经内核读回完全正确，但 CPU 执行的是上一个程序的代码"（dTLB 因写入新建条目所以对，iTLB 留着旧翻译）。`map_in` 里另有逐页 `invlpg`。
+- **验收**：`python3 tools/test_badptr64.py build/os_v2.img` → 期望 `=== BADPTR64 TEST PASS ===`。含 6 个 payload（NULL/LOW/HIGH/KERNEL/UNMAPPED/ring64ok）+ `ringspace` 两空间隔离自测。判据：4 个 `cr2` 互不相同（`0x0/0x1000/0xFFFFFFFFC0000000/0x100000`）、`B_mapped=0`、`RING3_OK_64`/`PID_OK_64`/`exit code 7`。
+
 ## Linux guest（L2）关键事实
 - **guest 内核必须恰好是 `7.2.15+kali-amd64`**（14,545,408 B，`setup_sects=39 payload=20480 init_size=63234048`），因为 `tools/lx/modules/*.ko` 的 vermagic 就是它。用别的内核（如 `linux_root/vmlinuz` 那个 Alpine 6.6.142）会得到 `this_module section size must match` → virtio 全部加载失败 + 跑 `nmi_selftest` 空转 30–200 秒烧穿滴答配额，**看起来像驱动全崩，实际是内核装错**。持久副本在 `tools/lx/kernel/vmlinuz-7.2.15+kali-amd64`（不进 build/），恢复用 `tools/lx/fetch_guest_kernel.sh`（自带指纹校验）。
 - **2-vCPU（`0x5025=1`）Linux guest 已通**（commit `45fe60c`）：关键是 ICR 目的解析——Linux 用 **flat 逻辑目的模式**发 IPI（`ICR[11]=1`，此时 `ICR[19:12]` 是**位图** CPU0=bit0/CPU1=bit1，不是物理 apic id），按物理 id 解析会丢掉全部 INIT/SIPI；另外首次 STARTUP 必须按 **vCPU 下标**匹配（AP 的 LAPIC 对象要等 `lx_start_ap()` 里 `lapic_init(idx,idx)` 之后才存在）。`run_linux_guest_smp_kvm.sh` 19/19 含 `CPU1 came up under Linux`。7 条网络/存储脚本仍默认单 vCPU 是**为了快**（2 vCPU 会翻倍 HLT exits、约三倍墙钟），`LXSMP=1` 可开。
