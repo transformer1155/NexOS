@@ -318,6 +318,14 @@ extern "C" void user64_init(void){
     }
 }
 
+// Package syscall segment handler (src/pkg/pkgexec.cpp).  Borrowed
+// integration: per channel M-021 the package side asked for exactly this
+// hook; the Stage 22 owner was busy with the D0-D4 compat work, so the
+// package session landed the three lines itself.  The gate, Sys64Regs,
+// core numbers and every other line in this file remain untouched.
+extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
+                               uint64_t a2);
+
 // ---------------------------------------------------------------------
 //  sys64_dispatch -- C side of the int 0x80 stub
 // ---------------------------------------------------------------------
@@ -395,6 +403,12 @@ extern "C" void sys64_dispatch(Sys64Regs* r){
         return;
 
     default:
+        // ---- Package segment (0x0100-0x01FF): dispatched to pkgexec ----
+        if (r->rax >= 0x0100 && r->rax < 0x0200){
+            r->rax = (uint64_t)pkg_syscall((uint64_t)r->rax,
+                                           r->rdi, r->rsi, r->rdx);
+            return;
+        }
         u64_serial("[usys64] unknown syscall ");
         u64_dec(r->rax);
         u64_serial("\n");

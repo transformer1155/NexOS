@@ -69,13 +69,14 @@ extern "C" {
 #define NEX_SYS_SHM_MAP         0x0111  /* a0=handle, a1=vaddr, a2=flags*/
 #define NEX_SYS_SHM_FREE        0x0112  /* a0=handle                    */
 
-#define NEX_SYS_WIN_CREATE      0x0120  /* a0=flags,a1=title,a2=w,a3=h  */
-#define NEX_SYS_WIN_DESTROY     0x0121  /* a0=win                       */
-#define NEX_SYS_WIN_SET_TITLE   0x0122  /* a0=win, a1=title             */
-#define NEX_SYS_SURFACE_ATTACH  0x0123  /* a0=win,a1=shm,a2=stride,a3=fmt */
-#define NEX_SYS_SURFACE_COMMIT  0x0124  /* a0=win,a1=rects,a2=n         */
+#define NEX_SYS_WIN_CREATE      0x0120  /* a0=title(user), a1=(h<<16)|w  */
+#define NEX_SYS_WIN_DESTROY     0x0121  /* a0=win handle (1-based)       */
+#define NEX_SYS_WIN_SET_TITLE   0x0122  /* a0=win, a1=title              */
+#define NEX_SYS_SURFACE_BLIT    0x0123  /* a0=win, a1=packed xywh, a2=src*/
+#define NEX_SYS_SURFACE_ATTACH  0x0124  /* shm-based surface: ENOSYS now */
+#define NEX_SYS_SURFACE_COMMIT  0x0125  /* no-op on the blit path        */
 
-#define NEX_SYS_EV_POLL         0x0130  /* a0=ev,a1=max,a2=timeout_ms   */
+#define NEX_SYS_EV_POLL         0x0130  /* a0=ev,a1=max (non-blocking)   */
 
 #define NEX_SYS_FS_OPEN         0x0140  /* a0=path, a1=flags            */
 #define NEX_SYS_FS_READ         0x0141  /* a0=fd, a1=buf, a2=len        */

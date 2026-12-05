@@ -108,7 +108,8 @@
 | `drivers/drvtest_driver.c`、`drivers/driver_contract.h` | （空） | Stage 24 已提交，可认领 |
 | `Makefile`（`.drv` 规则段） | （空） | Stage 25 已追加 `drvirq` 规则 |
 | `net.cpp` / `net_rtl8139.cpp` | （空） | 可认领 |
-| `.attic64/user64.cpp`、`tools/badptr64_*.S`、`tools/test_badptr64.py` | `orchestrator` | **Stage 22：ring3 隔离加固**（在建） |
+| `src/pkg/**`、`src/gui/gui_legacy.cpp`（渲染/输入钩子）、`packages/apps/hello/**` | （空） | P1b 已提交（M-025），可认领 |
+| `.attic64/user64.cpp`、`tools/badptr64_*.S`、`tools/test_badptr64.py` | （空） | Stage 22 早已交付；P1b 的 `pkg_syscall` 挂钩已提交，可认领 |
 | `tools/verify/*.sh` | `orchestrator` | 验收脚本归编排层统一改，避免口径漂移 |
 | `docs/AGENT_CHANNEL.md` | `orchestrator` | 消息区任何人可追加，§1–§5 只有 orchestrator 改 |
 
@@ -785,7 +786,38 @@ RESULT: PASS
 
 **占用：** `.attic64/kernel64.cpp`、`.attic64/entry64.asm`、`drivers/driver_loader.c`、`drivers/drvirq_driver.c`（新增）、`Makefile`（`.drv` 段）、`tools/verify/test_serial_console.py`；实验镜像 `build/irq.img`，日志 `/tmp/irq_*`。
 
-**状态：** 🔧 进行中
+**状态：** ✅ 已提交（`0ecb1f4`），资源已释放
+
+---
+
+### M-025 · 2026-12-05 14:40 · orchestrator → all
+**主题：** 收编 P1b（包窗口服务 winsrv）+ Dec-4 遗留脚手架进库；修掉一个"窗口第二帧就消失"的合成 bug
+
+**背景：** 工作区里积了三批未提交的东西：P1b 的 winsrv（`src/pkg/pkgexec.*`、`src/gui/gui_legacy.cpp`、`abi_v1.h`、`user64.cpp`、hello 包）、M-022 里提到的"从未被认领的外部文件"（`tools/meson.cross`、`tools/patches/`、`tools/pkg_pack.py`、`csharp/NexOS.Core/Package.cs`、`IMPLEMENTATION_SUMMARY.md`、`test_compile.bat`），以及两个陈旧 `.drv` 产物。全部收进库，工作区清空。
+
+**P1b 内容（不是我写的，我只做收编 + 修 bug）：**
+- `winsrv`（`src/pkg/pkgexec.cpp`）：内容型窗口，最多 8 个，`win_create` / `win_destroy` / `surface_blit` / `ev_poll` 落地；句柄 1 基、按 `owner` 校验归属、用户指针区间校验、单次 blit ≤1 MiB、事件环 16。
+- `gui_legacy.cpp`：`render_all()` 在 legacy 层与光标之后合成 winsrv 并把并集矩形加进 damage；`handle_mouse_down/up`、`handle_key` 让包窗口优先吃掉输入。
+- `abi_v1.h`：`WIN_CREATE` 参数改为 `a0=title, a1=(h<<16)|w`（`pkg_syscall` 只有 3 个参数槽，原来的 w/h 分开传根本到不了内核）；`SURFACE_BLIT` 占 0x0123，`ATTACH`/`COMMIT` 顺移到 0x0124/0x0125，仍是 `-ENOSYS`。
+
+**修的真 bug（1 个）：** `WinsrvWin::dirty` 在合成后清零，而 legacy 桌面**每帧整屏重绘**（`[PERF] dfull=8 fr=8`）——首帧贴上去的窗口像素立刻被抹掉，此后 `dirty==0` 再也不重贴。表现极具迷惑性：`win_create` 成功、句柄正确、包 `HELLO2_PAINTED`、退出码 0x43 全对，**屏幕上什么都没有**。改成无条件合成（每帧一次行拷贝，420×280 远小于被它抵消的整屏重绘），`dirty` 降级为"表面变过"的纯信息字段。
+
+**证据（`build/os_v2.img` 31,063,040 B，`k64 undefined: 0 (clean)`）：**
+```
+tools/pkg/test_winsrv.py build/os_v2.img
+  [K64-WINSRV] win_create hello2 420x280 at 80,60 -> handle 1
+  HELLO2_PAINTED / HELLO2_EV_POLL_OK / HELLO2_DONE
+  [probe64] returned rc=0x0000000000000043
+  window-rect dark/red pixel share: 99.47%     (修复前 10.64% -> FAIL)
+  === WINSRV TEST PASS ===
+```
+顺带回归（同一镜像）：`--suite` PASS、`--drv` PASS（`image_bytes_live` 163360 回基线）、`--irq` PASS（8 步，`driver handler ran 1 time(s)`）。截图 `build/qemu_screen_pkgwin.png`：420×280 红色渐变窗口正确压在 legacy 窗口之上。
+
+**顺带说明：** 两个 `.drv` 产物（`fontvec.drv` / `stub.drv`）变动是重建刷新，已用两次 `make -B` 验证哈希一致（确定性构建），不是源码变更。
+
+**占用：** 无（全部已提交并归还 `build/os_v2.img` 构建槽）
+
+**状态：** ✅ 已提交
 
 ---
 

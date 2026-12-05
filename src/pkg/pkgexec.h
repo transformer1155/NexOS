@@ -59,6 +59,36 @@ long pkgexec_run(const char* id);
  * handler does.  Returns the value for rax (negative = -NEX_E*). */
 int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2);
 
+/* ---------------------------------------------------------------------
+ *  winsrv -- package window service (P1b).  Windows are CONTENT-ONLY:
+ *  decorations (title bar, buttons) belong to the shell package (P2).
+ *  Surfaces are kernel-side 0x00RRGGBB buffers; the composite primitive
+ *  is called by the legacy desktop's render_all() until the shell
+ *  package replaces it, and the input hooks are fed from the same
+ *  handlers.  A window SURVIVES its package exiting (no scheduler yet:
+ *  a new run of the same package starts a fresh window set).
+ * ------------------------------------------------------------------- */
+#define WINSRV_MAX_WINDOWS 8
+#define WINSRV_TITLE_MAX   64
+#define WINSRV_EVQ         16
+
+typedef struct WinsrvRect { int x, y, w, h; } WinsrvRect;
+
+/* Composite every dirty package window into the legacy backbuffer.
+ * Returns the number of windows painted and fills *out with the union
+ * rect the caller must present.  Safe to call every frame; a frame with
+ * no package windows costs one table walk. */
+int  winsrv_composite(uint32_t* backbuffer, int fbw, int fbh,
+                      WinsrvRect* out);
+
+/* Input hooks (called from the desktop's input handlers).  hit() returns
+ * the topmost package window id under the point or -1.  key() enqueues
+ * to the focused window and returns 1 if a package window consumed it. */
+int  winsrv_hit(int x, int y);
+void winsrv_mouse(int x, int y, int down);
+int  winsrv_key(char ch);
+int  winsrv_focused(void);
+
 #ifdef __cplusplus
 }
 #endif

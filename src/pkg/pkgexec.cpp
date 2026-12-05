@@ -25,6 +25,8 @@ extern "C" void serial_puts(const char* s);
 extern "C" void serial_puts_dec(int v);
 extern "C" int  kern_fs_read(const char* name, unsigned char* buf, int bufsize);
 extern "C" void cmd_probe64(const char* name);   // Stage 22 probe path
+extern "C" void* bigbuf_alloc(uint32_t size);    // PMM-backed large buffers
+extern "C" void  bigbuf_free(void* ptr);
 
 // ---------------------------------------------------------------------
 //  Local helpers (no libc in the kernel)
@@ -102,10 +104,174 @@ int     g_reg_n     = 0;
 int     g_reg_ready = 0;
 PkgRow* g_current   = nullptr;   // synchronous model: at most one package runs
 
-const uint64_t USER_BASE64 = 0x8000000000ull;
+const uint64_t USER_BASE64  = 0x8000000000ull;
 const uint64_t USER_LIMIT64 = 0x8000200000ull;
 
 } // anonymous namespace
+
+// =====================================================================
+//  winsrv -- package window service (P1b)
+// ---------------------------------------------------------------------
+//  Content-only windows: the title text is stored for the shell package
+//  (P2 owns decorations).  Surfaces are kernel-side 0x00RRGGBB buffers
+//  (same pixel format as the legacy backbuffer, so composite is a plain
+//  row copy).  Until a scheduler exists a window outlives its package:
+//  each pkgexec_run() closes the windows of a previous run of the same
+//  package, so a re-run is a fresh session, and `pkgs close` will land
+//  with the scheduler.
+// =====================================================================
+namespace {
+
+struct WinsrvWin {
+    uint32_t* px;                 // surface (backbuffer pixel format)
+    int       w, h, pitch;
+    int       x, y;               // position on screen (cascade placement)
+    int       visible;
+    int       dirty;              // surface changed since the last blit
+                                  // (informational: the composite is
+                                  // unconditional, see winsrv_composite)
+    char      title[WINSRV_TITLE_MAX];
+    char      owner[PKGEXEC_ID_MAX];
+    // event ring (filled by the desktop's input hooks, drained by
+    // the package's NEX_SYS_EV_POLL)
+    NexEv     evq[WINSRV_EVQ];
+    int       ev_head, ev_tail;   // tail=write, head=read
+};
+
+WinsrvWin g_win[WINSRV_MAX_WINDOWS];
+int       g_win_n   = 0;        // windows are compacted; index = z-order
+int       g_focus   = -1;       // index into g_win, or -1
+
+void w_ev_push(WinsrvWin& w, uint32_t type, int a, int b, int c){
+    int next = (w.ev_tail + 1) % WINSRV_EVQ;
+    if (next == w.ev_head) return;            // queue full: drop oldest-less
+    NexEv& e = w.evq[w.ev_tail];
+    e.type = type; e.win = 0; e.a = a; e.b = b; e.c = c;
+    e.seq++; e.pad = 0; e.ts_ms = 0;
+    w.ev_tail = next;
+}
+
+void w_destroy(int idx){
+    if (idx < 0 || idx >= g_win_n) return;
+    if (g_win[idx].px) bigbuf_free(g_win[idx].px);
+    for (int i = idx; i + 1 < g_win_n; i++) g_win[i] = g_win[i + 1];
+    g_win_n--;
+    if (g_focus == idx) g_focus = g_win_n ? g_win_n - 1 : -1;
+    else if (g_focus > idx) g_focus--;
+}
+
+void w_close_owned(const char* owner){
+    for (int i = g_win_n - 1; i >= 0; i--)
+        if (px_eq(g_win[i].owner, owner)) w_destroy(i);
+}
+
+// Clip-rect copy of a user-supplied pixel chunk into the surface.
+// The chunk travels as a packed 12-bit field per component:
+//     packed = x | (y<<12) | (w<<24) | (h<<36)
+// (12 bits each: enough for any window on a 4096x4096 screen).
+int w_blit(WinsrvWin& w, uint64_t src_user, uint64_t packed){
+    if (!(g_current->caps & NEX_CAP_GUI_WINDOW)) return -(int64_t)NEX_EPERM;
+    int x = (int)(packed & 0xFFF);
+    int y = (int)((packed >> 12) & 0xFFF);
+    int bw = (int)((packed >> 24) & 0xFFF);
+    int bh = (int)((packed >> 36) & 0xFFF);
+    if (bw <= 0 || bh <= 0) return -(int64_t)NEX_EINVAL;
+    // clip to the surface
+    if (x < 0 || y < 0 || x + bw > w.w || y + bh > w.h)
+        return -(int64_t)NEX_EINVAL;
+    uint64_t len = (uint64_t)bw * (uint64_t)bh * 4u;
+    if (len > (1u << 20)) return -(int64_t)NEX_ERANGE;   // 1 MiB per call
+    if (src_user < USER_BASE64 || src_user + len > USER_LIMIT64){
+        px_puts("[K64-WINSRV] blit: bad user pointer refused\n");
+        return -(int64_t)NEX_EFAULT;
+    }
+    const uint32_t* s = (const uint32_t*)(uintptr_t)src_user;
+    for (int r = 0; r < bh; r++)
+        for (int c = 0; c < bw; c++)
+            w.px[(uint64_t)(y + r) * w.pitch + (x + c)] = s[(uint64_t)r * bw + c];
+    w.dirty = 1;
+    return 0;
+}
+
+// Validate the handle, then blit.  Split so the syscall layer stays thin.
+int w_blit_at(int handle, uint64_t packed, uint64_t src_user){
+    int idx = handle - 1;
+    if (idx < 0 || idx >= g_win_n) return -(int64_t)NEX_ESTALE;
+    if (!px_eq(g_win[idx].owner, g_current->id)) return -(int64_t)NEX_EPERM;
+    return w_blit(g_win[idx], src_user, packed);
+}
+
+} // anonymous namespace
+
+extern "C" int winsrv_composite(uint32_t* backbuffer, int fbw, int fbh,
+                                WinsrvRect* out){
+    int painted = 0;
+    int ux0 = 0, uy0 = 0, ux1 = 0, uy1 = 0;
+    for (int i = 0; i < g_win_n; i++){
+        WinsrvWin& w = g_win[i];
+        // Composite every frame, not only when the package blitted: the
+        // legacy desktop repaints whole frames (see `dfull` in [PERF]),
+        // which erases everything painted here.  A dirty flag cleared after
+        // the first composite leaves the window blank from frame two on --
+        // which is exactly how P1b first showed up (window created, handle
+        // returned, package painted, screen clean).  One row copy of a
+        // 420x280 surface is cheap next to the full-screen repaint that
+        // just wiped it.
+        if (!w.visible || !w.px) continue;
+        // clip against the framebuffer
+        int x0 = w.x < 0 ? 0 : w.x;
+        int y0 = w.y < 0 ? 0 : w.y;
+        int x1 = w.x + w.w > fbw ? fbw : w.x + w.w;
+        int y1 = w.y + w.h > fbh ? fbh : w.y + w.h;
+        if (x1 <= x0 || y1 <= y0) continue;
+        // row copy: surface -> backbuffer (same 0x00RRGGBB format)
+        for (int r = y0; r < y1; r++){
+            uint32_t* d = backbuffer + (uint64_t)r * fbw + x0;
+            const uint32_t* s = w.px + (uint64_t)(r - w.y) * w.pitch + (x0 - w.x);
+            for (int c = 0; c < x1 - x0; c++) d[c] = s[c];
+        }
+        if (!painted){ ux0 = x0; uy0 = y0; ux1 = x1; uy1 = y1; }
+        else {
+            if (x0 < ux0) ux0 = x0;
+            if (y0 < uy0) uy0 = y0;
+            if (x1 > ux1) ux1 = x1;
+            if (y1 > uy1) uy1 = y1;
+        }
+        painted++;
+    }
+    if (painted && out){
+        out->x = ux0; out->y = uy0;
+        out->w = ux1 - ux0; out->h = uy1 - uy0;
+    }
+    return painted;
+}
+
+extern "C" int winsrv_hit(int x, int y){
+    for (int i = g_win_n - 1; i >= 0; i--){    // topmost first (newest)
+        WinsrvWin& w = g_win[i];
+        if (!w.visible) continue;
+        if (x >= w.x && x < w.x + w.w && y >= w.y && y < w.y + w.h) return i;
+    }
+    return -1;
+}
+
+extern "C" void winsrv_mouse(int x, int y, int down){
+    int idx = winsrv_hit(x, y);
+    if (idx < 0) return;
+    WinsrvWin& w = g_win[idx];
+    g_focus = idx;
+    // screen coords -> window-local
+    w_ev_push(w, down ? NEX_EV_MOUSE_DOWN : NEX_EV_MOUSE_UP,
+              x - w.x, y - w.y, 0);
+}
+
+extern "C" int winsrv_key(char ch){
+    if (g_focus < 0 || g_focus >= g_win_n) return 0;
+    w_ev_push(g_win[g_focus], NEX_EV_KEY_DOWN, (unsigned char)ch, 0, 0);
+    return 1;
+}
+
+extern "C" int winsrv_focused(void){ return g_focus; }
 
 // ---------------------------------------------------------------------
 //  Boot-time registry load
@@ -237,6 +403,7 @@ extern "C" long pkgexec_run(const char* id){
     // unwind).  A clean user64_run_blob() export with an exit code is
     // requested in channel M-020; until then rc stays unavailable and
     // the payload's own serial markers are the assertion surface.
+    w_close_owned(p->id);                 // fresh window session per run
     g_current = p;
     cmd_probe64(p->entry);
     g_current = nullptr;
@@ -247,7 +414,7 @@ extern "C" long pkgexec_run(const char* id){
 //  0x0100 package syscall segment (called from sys64_dispatch)
 // ---------------------------------------------------------------------
 extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
-                               uint64_t /*a2*/){
+                               uint64_t a2){
     // No package context -> the request cannot be attributed to a
     // manifest, so nothing in this segment may run.
     if (!g_current) return -(int64_t)NEX_EPERM;
@@ -285,19 +452,98 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
     case NEX_SYS_PKG_LAUNCH:                  // 0x0171
         // Launching a package FROM a package needs a scheduler (a second
         // space must stay resident while the launcher keeps running).
-        // Shell-side launch (`pkg run`) exists now; ring-3 launch is P2.
+        // Shell-side launch (`pkgs run`) exists now; ring-3 launch is P2.
         return -(int64_t)NEX_EAGAIN;
 
-    // Window / surface / event calls: capability gate first, then the
-    // display service lands here in P1b (gui_legacy extraction).
-    case NEX_SYS_WIN_CREATE: case NEX_SYS_WIN_DESTROY:
-    case NEX_SYS_WIN_SET_TITLE:
-    case NEX_SYS_SURFACE_ATTACH: case NEX_SYS_SURFACE_COMMIT:
-    case NEX_SYS_EV_POLL:
-        if (!(g_current->caps & NEX_CAP_GUI_WINDOW) &&
-            !(g_current->caps & NEX_CAP_EV_INPUT))
+    // ---- windows / surfaces / events (winsrv, P1b) --------------------
+    case NEX_SYS_WIN_CREATE: {                // 0x0120
+        // a0 = title (user ptr), a1 = (h<<16)|w.  Capability: GUI_WINDOW.
+        if (!(g_current->caps & NEX_CAP_GUI_WINDOW))
             return -(int64_t)NEX_EPERM;
-        return -(int64_t)NEX_ENOSYS;          // P1b: display service
+        int w = (int)(a1 & 0xFFFF);
+        int h = (int)((a1 >> 16) & 0xFFFF);
+        if (w <= 0 || h <= 0 || w > 4096 || h > 4096)
+            return -(int64_t)NEX_EINVAL;
+        uint64_t len = (uint64_t)w * (uint64_t)h * 4u;
+        if (len > (1u << 20)) return -(int64_t)NEX_ERANGE;  // 1 MiB cap
+        uint64_t tlo = a0;
+        if (tlo < USER_BASE64 ||
+            tlo + WINSRV_TITLE_MAX > USER_LIMIT64)
+            return -(int64_t)NEX_EFAULT;
+        if (g_win_n >= WINSRV_MAX_WINDOWS) return -(int64_t)NEX_EAGAIN;
+        uint32_t* px = (uint32_t*)bigbuf_alloc((uint32_t)len);
+        if (!px) return -(int64_t)NEX_ENOMEM;
+        for (uint64_t i = 0; i < len / 4; i++) px[i] = 0x002A2A2Au;
+        // cascade placement
+        int slot = g_win_n++;
+        WinsrvWin& nw = g_win[slot];
+        nw.px = px; nw.w = w; nw.h = h; nw.pitch = w;
+        nw.x = 80 + (slot % 5) * 24;
+        nw.y = 60 + (slot % 5) * 24;
+        nw.visible = 1; nw.dirty = 1;
+        nw.ev_head = nw.ev_tail = 0;
+        px_copy(nw.title, (const char*)(uintptr_t)tlo, sizeof(nw.title));
+        px_copy(nw.owner, g_current->id, sizeof(nw.owner));
+        g_focus = slot;
+        px_puts("[K64-WINSRV] win_create ");
+        px_puts(nw.title);
+        px_puts(" ");
+        px_putdec((unsigned long)w); px_puts("x"); px_putdec((unsigned long)h);
+        px_puts(" at "); px_putdec((unsigned long)nw.x); px_puts(",");
+        px_putdec((unsigned long)nw.y);
+        px_puts(" -> handle "); px_putdec((unsigned long)(slot + 1));
+        px_puts("\n");
+        return slot + 1;                      // 1-based handle
+    }
+
+    case NEX_SYS_WIN_DESTROY: {               // 0x0121
+        int handle = (int)a0;
+        int idx = handle - 1;
+        if (idx < 0 || idx >= g_win_n) return -(int64_t)NEX_ESTALE;
+        if (!px_eq(g_win[idx].owner, g_current->id))
+            return -(int64_t)NEX_EPERM;       // not your window
+        w_destroy(idx);
+        return 0;
+    }
+
+    case NEX_SYS_SURFACE_BLIT:                // 0x0123
+        // a0 = win handle, a1 = packed (x|y<<12|w<<24|h<<36), a2 = src pixels
+        return w_blit_at((int)a0, a1, (uint64_t)a2);
+
+    case NEX_SYS_EV_POLL: {                   // 0x0130
+        // a0 = user array of NexEv, a1 = max.  Non-blocking drain; events
+        // are injected by the desktop's input hooks (device polling moves
+        // into this handler once the kernel exposes a poll hook).
+        if (!(g_current->caps & NEX_CAP_EV_INPUT)) return -(int64_t)NEX_EPERM;
+        if (g_focus < 0 || g_focus >= g_win_n) return 0;
+        WinsrvWin& w = g_win[g_focus];
+        int max = (int)a1;
+        if (max <= 0) return 0;
+        if (max > 8) max = 8;                 //失控保护: one page of events
+        uint64_t span = (uint64_t)max * sizeof(NexEv);
+        if (a0 < USER_BASE64 || a0 + span > USER_LIMIT64){
+            px_puts("[K64-WINSRV] ev_poll: bad user pointer refused\n");
+            return -(int64_t)NEX_EFAULT;
+        }
+        NexEv* out = (NexEv*)(uintptr_t)a0;   // safe: current CR3 maps it
+        int k = 0;
+        while (k < max && w.ev_head != w.ev_tail){
+            out[k++] = w.evq[w.ev_head];
+            w.ev_head = (w.ev_head + 1) % WINSRV_EVQ;
+        }
+        return k;
+    }
+
+    case NEX_SYS_WIN_SET_TITLE:               // 0x0122
+        if (!(g_current->caps & NEX_CAP_GUI_WINDOW))
+            return -(int64_t)NEX_EPERM;
+        return 0;                             // cosmetic only; lands with P2
+
+    case NEX_SYS_SURFACE_ATTACH: case NEX_SYS_SURFACE_COMMIT:
+        // ATTACH is the shm-based surface of the final design; it needs the
+        // user64 space-mapping export (channel M-021/M-023).  COMMIT is a
+        // no-op for the blit path.  Both stay ENOSYS for now.
+        return -(int64_t)NEX_ENOSYS;
 
     default:
         return -(int64_t)NEX_ENOSYS;

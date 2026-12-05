@@ -1784,6 +1784,19 @@ extern "C" void gui_font_cache_clear(void) {
 // ---- framebuffer surface + pixel operations (see gfx_graphics.inc) ----
 #include "gfx_graphics.inc"
 
+// ---- package window service (src/pkg/pkgexec.cpp, P1b) ----------------
+//  Package windows are content-only surfaces composited ABOVE the legacy
+//  layers; decorations arrive with the shell package (P2).  See
+//  docs/PACKAGE_REFACTOR_PLAN.md sections 2.5 / 8 and channel M-023.
+extern "C" {
+typedef struct WinsrvRect { int x, y, w, h; } WinsrvRect;
+int  winsrv_composite(uint32_t* backbuffer, int fbw, int fbh, WinsrvRect* out);
+int  winsrv_hit(int x, int y);
+void winsrv_mouse(int x, int y, int down);
+int  winsrv_key(char ch);
+int  winsrv_focused(void);
+}
+
 // =====================================================================
 //  Compositor Surface: each App paints into its own off-screen memory region.
 //  The compositor (render_all) then blits only changed regions to the LFB.
@@ -7021,6 +7034,17 @@ struct Win11Desktop {
                       MouseCursor::CURSOR_SIZE, MouseCursor::CURSOR_SIZE);
         }
 
+        // ---- Package windows (winsrv): composited ABOVE the legacy layers.
+        //  Content-only surfaces painted by ring-3 packages; the union rect
+        //  is added to the damage list so the existing flip walks it.
+        {
+            WinsrvRect wr;
+            if (winsrv_composite(gfx.backbuffer, (int)gfx.width,
+                                 (int)gfx.height, &wr)) {
+                dirty_add(wr.x, wr.y, wr.w, wr.h);
+            }
+        }
+
         // Retro pixel / CRT-monitor post-process over the whole backbuffer
         // BEFORE presenting.  The backbuffer is always in the internal 0x00RRGGBB
         // (= BGRx in memory) format, so this path is independent of the real
@@ -7654,6 +7678,15 @@ struct Win11Desktop {
         mouse_hover_pending = false;   // the click path repaints everything
         start_menu_open = false; // close by default, reopen if clicked
 
+        // ---- Package windows (winsrv) sit ABOVE every legacy layer ----
+        //  A click inside a package window belongs to that package and must
+        //  not reach the desktop / taskbar / legacy windows underneath.
+        if (winsrv_hit(mouse_x, mouse_y) >= 0) {
+            winsrv_mouse(mouse_x, mouse_y, 1);   // left button down
+            render_all();
+            return;
+        }
+
         // ---- BUG-#6: window caption buttons have the HIGHEST priority ------
         // They used to be reached only through window_click(), which runs
         // after the taskbar strip, the (now removed) transparency slider and
@@ -8072,6 +8105,13 @@ struct Win11Desktop {
     }
 
     void handle_mouse_up() {
+        // ---- Package windows (winsrv): release inside a package window
+        //  belongs to the package, not to the legacy window underneath.
+        if (winsrv_hit(mouse_x, mouse_y) >= 0) {
+            winsrv_mouse(mouse_x, mouse_y, 0);   // left button up
+            render_all();
+            return;
+        }
         // Finish a window drag: tell the source which managed window is under
         // the pointer (so it can drop a file into ANOTHER window).
         if (g_win_drag_id >= 0) {
@@ -9309,6 +9349,15 @@ struct Win11Desktop {
 
     bool handle_key(char ch) {
         if (!gui_mode) return false;
+
+        // ---- Package windows (winsrv): a focused package window owns the
+        //  keyboard; its events go to the package's queue, the desktop does
+        //  not see them.  (Special keys reach packages in P2 with the
+        //  shell package; P1b routes printable characters only.)
+        if (winsrv_focused() >= 0 && winsrv_key(ch)) {
+            render_all();
+            return true;
+        }
 
         // WSL2-style Linux Guest: forward the keystroke to the nested Linux
         // desktop.  Return true so no NexOS app/desktop sees the key.

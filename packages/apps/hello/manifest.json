@@ -4,20 +4,36 @@
   "version": "0.1.0",
   "abi": 1,
   "runtime": "native",
-  "entry": "ring3/hello_ring3.bin",
+  "entry": "ring3/hello_win.bin",
   "publisher": "NexOS",
-  "description": "P1 bring-up test package: runs as a ring-3 process in its own address space and talks to the kernel through the 0x0100 package syscall segment. First package launched through the package executor (pkgexec).",
+  "description": "P1b bring-up package: opens a real window through the 0x0100 package syscall segment, paints a gradient into the kernel-side surface and leaves it composited on the desktop. First package window on the display service.",
   "license": "MIT",
-  "provides": ["app.hello"],
-  "requires": [{ "id": "nexos.base.shell", "range": ">=0.1" }],
-  "capabilities": ["GUI_WINDOW", "EV_INPUT"],
+  "provides": [
+    "app.hello"
+  ],
+  "requires": [
+    {
+      "id": "nexos.base.shell",
+      "range": ">=0.1"
+    }
+  ],
+  "capabilities": [
+    "GUI_WINDOW",
+    "EV_INPUT"
+  ],
   "window": {
     "max": 2,
-    "default": [420, 280],
+    "default": [
+      420,
+      280
+    ],
     "layer": "normal"
   },
   "desktop": {
-    "categories": ["Utility", "Development"],
+    "categories": [
+      "Utility",
+      "Development"
+    ],
     "icon": "icon.png"
   },
   "sandbox": {

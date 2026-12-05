@@ -9,7 +9,7 @@
 #  Format: id | runtime | sfs entry | caps(comma) | display name
 # =====================================================================
 
-nexos.app.hello|native|hello_ring3|GUI_WINDOW,EV_INPUT|Hello Package
+nexos.app.hello|native|hello_win|GUI_WINDOW,EV_INPUT|Hello Package
 nexos.base.pkgservice|service|main.mex|FS_READ,FS_WRITE,FS_LIST,FS_MKDIR,PKG_LIST,PKG_INSTALL,PKG_REMOVE|NexOS Package Service
 nexos.base.settings|managed|app.mex|GUI_WINDOW,FS_READ,FS_WRITE,EV_INPUT|NexOS Settings
 nexos.base.shell|managed|app.mex|GUI_WINDOW,FS_READ,FS_LIST,PKG_LIST,PKG_LAUNCH,EV_INPUT|NexOS Desktop Shell
