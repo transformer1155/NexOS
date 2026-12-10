@@ -28,10 +28,12 @@ not exist before this suite, and without it a reload leaked a whole image
 silently.
 
 The --irq suite is the one that would catch "IRQ support" that is only
-bookkeeping: it loads a driver that claims PIC line 0, watches the kernel's
+bookkeeping: it loads a driver that claims ISA line 1, watches the kernel's
 per-line delivery counter climb, then checks the count the DRIVER itself
 accumulated in interrupt context, then unloads and proves the line went deaf.
-Before it, request_irq() recorded ownership and programmed nothing.
+Line 0 is deliberately avoided: on machines with working interrupt delivery
+the kernel claims it at boot as the system clock.  Before this suite existed,
+request_irq() recorded ownership and programmed nothing.
 
 Exit: 0 all pass, 1 otherwise.
 """
@@ -175,13 +177,16 @@ def run_irq_suite(exec_cmd, dwell):
     Four claims are checked separately, because they fail for different
     reasons and a single "it works" would hide which one:
 
-      1. the controller is programmed -- request_irq() clears the 8259 mask
-         bit for the line (irqstat: armed=1).  Before this work request_irq()
-         only appended a row to a booking table.
-      2. the gate exists           -- vector 32 is a real IDT entry that
-         returns with iretq.  `irqprobe` raises it in software; if the entry
-         still pointed at the fault handler the machine would halt instead of
-         reporting.
+      1. the controller is programmed -- request_irq() arms the line on the
+         controller the boot probe selected (irqstat: armed=1).  Under IOAPIC
+         fixed delivery the 8259 bit stays masked on purpose; `armed` now
+         reads the IOAPIC redirection entry instead of blindly trusting imr.
+         Before this work request_irq() only appended a row to a booking
+         table.
+      2. the gate exists           -- vector 33 (ISA line 1) is a real IDT
+         entry that returns with iretq.  `irqprobe 1` raises it in software;
+         if the entry still pointed at the fault handler the machine would
+         halt instead of reporting.
       3. the DRIVER's handler runs  -- irqprobe goes through the dispatcher,
          so the driver's own interrupt-context counter increments and its
          unload() reports that number.  This is the claim that matters: the
@@ -190,9 +195,9 @@ def run_irq_suite(exec_cmd, dwell):
          mask bit is back, so nothing can dispatch into freed driver code.
 
     Hardware delivery is reported, not assumed: the boot self-test measures
-    it, and this suite prints the verdict.  On this QEMU the verdict is "no
-    source delivers" while everything above still passes -- which is exactly
-    the distinction that used to be invisible.
+    it, and this suite prints the verdict.  TCG and KVM differ on this
+    machine; the gate-chain assertions below are valid either way because the
+    vector is raised in software.
     """
     rc = 0
 
@@ -219,42 +224,48 @@ def run_irq_suite(exec_cmd, dwell):
         print("ok  %s" % (label or cmd))
         return seg
 
-    base = step("irqstat", [r"\[irq\] 0 vec=32 handler=- .*armed=0"],
-                label="irqstat (line 0 unowned and masked)")
+    # IRQ0 belongs to the kernel clock on any accelerator with real delivery,
+    # so the test driver uses line 1.  This is also a better baseline: a
+    # still-unowned line must stay handler=- and armed=0 before drvload.
+    line = 1
+    base = step("irqstat", [r"\[irq\] %d vec=%d handler=- .*armed=0" %
+                            (line, 32 + line)],
+                label="irqstat (line 1 unowned and masked)")
     if base is None:
         return 1
-    row = _irq_line(base)
+    row = _irq_line(base, line)
     if row is None:
         print("FAIL: could not parse the irqstat line")
         return 1
 
     seg = step("drvload drvirq.mod",
-               [r"\[drvirq\] irq0 attached", r"\[drv\] load .* -> OK"],
-               label="drvload -> driver claims IRQ0")
+               [r"\[drvirq\] irq1 attached", r"\[drv\] load .* -> OK"],
+               label="drvload -> driver claims IRQ1")
     if seg is None:
         return 1
     if re.search(r"self-test: NO interrupt source delivers", seg):
         pass
 
-    step("irqstat", [r"\[irq\] 0 vec=32 handler=drvirq .*armed=1"],
-         label="irqstat (line armed through the controller)")
+    step("irqstat", [r"\[irq\] %d vec=%d handler=drvirq .*armed=1" %
+                     (line, 32 + line)],
+         label="irqstat (line armed through the selected controller)")
 
     # The decisive one: raise the vector in software and watch the DRIVER's
     # counter move.  A gate wired to anything other than the dispatcher fails
     # here, and a dispatcher wired to anything other than the driver fails at
     # the next step (unload reports the count).
-    probe = step("irqprobe",
+    probe = step("irqprobe %d" % line,
                  [r"\[irqprobe\] RESULT: PASS", r"fired \d+ -> \d+"],
-                 label="irqprobe -> gate, dispatcher and EOI all return")
+                 label="irqprobe 1 -> gate, dispatcher and EOI all return")
     if probe is None:
         return 1
 
     un_seg = step("drvunload drvirq",
-                  [r"\[drvirq\] served \d+ irq0 ticks", r"unload complete"],
+                  [r"\[drvirq\] served \d+ irq1 entries", r"unload complete"],
                   label="drvunload -> driver reports its own IRQ count")
     if un_seg is None:
         return 1
-    served = int(re.search(r"served (\d+) irq0 ticks", un_seg).group(1))
+    served = int(re.search(r"served (\d+) irq1 entries", un_seg).group(1))
     if served < 1:
         print("FAIL: the driver's handler never ran -- the gate does not "
               "reach the registered handler")
@@ -262,7 +273,8 @@ def run_irq_suite(exec_cmd, dwell):
     else:
         print("    driver handler ran %d time(s) from interrupt context" % served)
 
-    closed = step("irqstat", [r"\[irq\] 0 vec=32 handler=- .*armed=0"],
+    closed = step("irqstat", [r"\[irq\] %d vec=%d handler=- .*armed=0" %
+                              (line, 32 + line)],
                   label="irqstat (line released)")
     if closed is None:
         return 1
@@ -303,9 +315,19 @@ def main():
 
     errlog = tempfile.NamedTemporaryFile(prefix="sercmd_err_", suffix=".log",
                                          delete=False)
+    # Hardware interrupt delivery is a property of the ACCELERATOR, not of the
+    # kernel: this QEMU's TCG injects nothing into the guest (IRR asserts, ISR
+    # sets, the vCPU never takes it), while KVM delivers normally.  So the IRQ
+    # paths are only meaningful with KVM, and it is opt-in because every port
+    # I/O becomes a VM exit: a KVM boot spends minutes in the ATA PIO loader.
+    accel = []
+    if os.environ.get("NEX_KVM") == "1":
+        accel = ["-enable-kvm", "-cpu", "host"]
+
     proc = subprocess.Popen(
-        ["qemu-system-x86_64", "-m", "512M", "-display", "none", "-no-reboot",
-         "-chardev", "socket,id=ser,path=%s,server=on,wait=off" % sock_path,
+        ["qemu-system-x86_64", "-m", "512M", "-display", "none", "-no-reboot"]
+        + accel +
+        ["-chardev", "socket,id=ser,path=%s,server=on,wait=off" % sock_path,
          "-serial", "chardev:ser",
          "-drive", "format=raw,file=%s" % img],
         stdout=errlog, stderr=errlog)
@@ -322,7 +344,7 @@ def main():
 
     # ---- connect to the console, then wait for its ready line ----------
     conn = None
-    deadline = time.time() + 40
+    deadline = time.time() + (300 if accel else 40)
     while time.time() < deadline and proc.poll() is None:
         if os.path.exists(sock_path):
             try:
@@ -355,9 +377,13 @@ def main():
             except OSError:
                 return
 
+    # KVM turns every guest port I/O into a VM exit; the ATA PIO kernel load
+    # can take far longer than TCG.  This is a runaway guard, not a functional
+    # boundary -- raise it for KVM runs instead of declaring a false FAIL.
+    boot_timeout = float(os.environ.get("NEX_BOOT_TIMEOUT", "25"))
     pump(4)
     if b"serial command console ready" not in bytes(buf):
-        pump(25)
+        pump(boot_timeout)
     if b"serial command console ready" not in bytes(buf):
         print("FAIL: console never announced itself")
         print(bytes(buf).decode("latin-1", "replace")[-2000:])

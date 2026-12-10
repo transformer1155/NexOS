@@ -175,6 +175,10 @@ static inline void apms_log_byte(uint8_t b) {
 }
 
 void serial_puts(const char* s){
+    // Stage 5: ring3 payloads on an AP can execute SYS_WRITE concurrently
+    // with the BSP's console prints.  Without this lock two CPUs interleave
+    // bytes on COM1 and `[sh] done` silently becomes unreadable noise.
+    serial_lock_acquire();
     while (*s) {
         // Wait for THR-empty before each byte: the UART FIFO is only 16 deep
         // and this port is written from long mode too, so an unthrottled loop
@@ -191,6 +195,7 @@ void serial_puts(const char* s){
         apms_log_byte((uint8_t)*s);
         s++;
     }
+    serial_lock_release();
 }
 // EVERY character goes through this one wait.  serial_puts already throttles,
 // but serial_hex / serial_puthex / serial_dec did NOT: they fired bytes at
@@ -910,6 +915,9 @@ struct idt_entry {
 };
 static idt_entry g_idt[256];
 static struct { uint16_t limit; uint64_t base; } __attribute__((packed)) g_idt_desc;
+// Load delta of the flat binary.  IPI gates are installed by build_idt()
+// but re-installable from an AP, so keep it outside the function.
+static uint64_t g_idt_delta = 0;
 
 // Last diag step reached, so a fault can report where it died.
 static uint32_t g_last_step = 0;
@@ -1131,10 +1139,16 @@ extern int32_t osapi_ic_mem_self_test(int32_t*);
 extern "C" void irq0_stub(void);
 // entry64.asm: 16 generic IRQ gates for the remapped 8259A (vectors 32..47).
 extern "C" const uint64_t k64_irq_stub_table[16];
-extern "C" void k64_irq_dispatch_c(uint32_t vec);
+// SMP IPI gates (0x50 reschedule, 0x51 TLB shootdown), from entry64.asm.
+extern "C" const uint64_t k64_ipi_stub_table[2];
+extern "C" void k64_ipi_gate_install(void);
+extern "C" void k64_ap_idt_load(void);
+// Returns alternate frame pointer for preemption, or 0 to resume interrupted context.
+extern "C" uint64_t k64_irq_dispatch_c(uint32_t vec);
 extern "C" void irq_stub_spurious(void);
 extern "C" uint64_t k64_irq_dbg_entry;   // entry64.asm: gates entered
 extern "C" uint64_t k64_irq_dbg_vec;     // entry64.asm: last vector seen
+extern "C" uint64_t k64_ipi_dbg_entry;   // entry64.asm: IPI gates entered
 // user64.cpp: allocates the CPL3 kernel stack and patches TSS.RSP0 (idempotent)
 extern "C" void user64_init(void);
 // ring-3 syscall entry (entry64.asm + user64.cpp): int 0x80 gate target
@@ -1230,7 +1244,15 @@ static void hs_pit_init(uint32_t hz){
 //  takes a test-and-set lock, and an IRQ arriving while the interrupted code
 //  holds that lock would spin forever with the lock held.
 // =====================================================================
-enum { IRQ_SRC_PIC = 0, IRQ_SRC_LAPIC = 1, IRQ_SRC_NONE = 2 };
+// Who raised the interrupt, which is also who must be acknowledged.
+//   IRQ_SRC_PIC     the 8259 pair; EOI goes to ports 0x20/0xA0
+//   IRQ_SRC_LAPIC   the local APIC timer; EOI goes to LAPIC offset 0xB0
+//   IRQ_SRC_IOAPIC  an I/O APIC redirection entry with a REAL vector (fixed
+//                   delivery).  The 8259 is not in the path at all, so the
+//                   in-service bit to retire lives in the LAPIC -- EOI'ing the
+//                   8259 instead leaves vector 32..47 blocked forever and the
+//                   line fires exactly once, which looks like a dead driver.
+enum { IRQ_SRC_PIC = 0, IRQ_SRC_LAPIC = 1, IRQ_SRC_NONE = 2, IRQ_SRC_IOAPIC = 3 };
 
 struct K64IrqSlot {
     void  (*fn)(void*);
@@ -1241,6 +1263,43 @@ struct K64IrqSlot {
     volatile uint32_t spurious;   // arrived with no handler installed
 };
 static K64IrqSlot g_k64_irq[16];
+
+// ---- Kernel clock ------------------------------------------------------
+// One monotonic counter for the whole system.  It is fed by the PIT on IRQ0
+// when the boot probe measured that hardware interrupts really arrive, and by
+// the frame loop otherwise.  Two properties matter here:
+//   * the clock always exists, so no caller has to branch on "is there a
+//     timer on this machine";
+//   * WHICH source is feeding it stays observable (`irqstat`), because a clock
+//     that silently stopped counting is worse than no clock at all -- every
+//     timeout, retry and scheduler quantum in the system would hang off it.
+static volatile uint64_t g_k64_ticks    = 0;
+static volatile uint32_t g_k64_tick_irq = 0;   // 1 = IRQ0 drives the clock
+extern "C" uint64_t nexos_tick_count(void){ return g_k64_ticks; }
+extern "C" uint32_t nexos_tick_is_hardware(void){ return g_k64_tick_irq; }
+extern "C" void     nexos_tick_software(void){ g_k64_ticks++; }
+static void k64_clock_tick(void* ctx){
+    (void)ctx;
+    g_k64_ticks++;
+    // SMP load balancing runs in IRQ0 context.  It only touches the
+    // spinlock-protected runqueue tables and sends LAPIC IPIs; it must not
+    // log to the serial port (that lock is not IRQ-safe).
+    if (g_ncpus > 1) smp_load_balance();
+}
+
+// ---- Preemptive scheduler support (P3a) -----------------------------------
+// The IRQ0 handler (vector 32) is the preemption point.  When the scheduler
+// decides to switch to another process, it sets g_preempt_next and
+// g_preempt_frame.  k64_irq_dispatch_c sees these on the next tick and
+// returns the alternate frame pointer, causing the asm stub to iretq into
+// the new process's context.
+// These are written by pkgexec.cpp (scheduler) and read by kernel64.cpp (IRQ).
+volatile int g_preempt_next = 0;
+volatile uint64_t g_preempt_frame = 0;
+extern "C" void k64_set_preempt_target(uint64_t frame_ptr) {
+    g_preempt_frame = frame_ptr;
+    g_preempt_next = 1;
+}
 
 // ---- I/O APIC ----------------------------------------------------------
 // The 8259 pair is not the delivery path on any machine that has an I/O APIC:
@@ -1295,9 +1354,41 @@ static int ioapic_detect(void){
 // (Trying to route ISA IRQs to individual GSIs does not work and produces a
 // very confusing picture: the RTE reads back exactly as written, the 8259's
 // IRR shows the request pending, and nothing is ever delivered.)
-static void ioapic_open_pic_cascade(void){
+//
+// AND SO DOES UNMASKING GSI2 AS ExtINT -- on QEMU.  That was the long-standing
+// "no interrupt source delivers" bug, and the register dump that proves it is
+//
+//     pic irr=0x01 isr=0x01    <- the 8259 WAS acknowledged (INTA happened)
+//     gate_entry=0 gate_vec=0  <- ...and k64_irq_dispatch_c never ran
+//
+// An ISR bit that is set with no dispatch means the vector was taken from the
+// 8259 and then dropped before the CPU ever executed the gate.  There are two
+// possible carriers for the 8259's INT output and they do not coexist:
+//
+//   (a) LINT0 in ExtINT delivery (virtual-wire mode).  The 8259 is wired
+//       straight to the CPU's LINT0; the IOAPIC is not involved at all.
+//   (b) IOAPIC GSI2 redirection entry with delivery mode ExtINT.
+//
+// Our boot code did BOTH: irq_enable_virtual_wire() set LINT0=0x700 and then
+// ioapic_open_pic_cascade() unmasked GSI2 as ExtINT.  Once the IOAPIC entry
+// is live, QEMU routes the 8259 through the IOAPIC, whose ExtINT delivery
+// performs the INTA (hence isr=0x01) but never injects the resulting vector
+// into the CPU.  The interrupt is consumed and lost, permanently -- the ISR
+// bit is never retired, so the 8259 stops asserting and every later line on
+// the master PIC looks dead too.
+//
+// So `enable` has to be a decision, not an unconditional setup: the self-test
+// tries the LINT0 route first, and only falls back to GSI2/ExtINT (which is
+// what real firmware may need) if the CPU actually reports delivery.
+static void ioapic_pic_cascade(int enable){
     if (!g_ioapic_ok || 2 >= g_ioapic_entries) return;
     uint32_t idx = 0x10u + 2u * 2u;            // GSI2 = the 8259 cascade
+    if (!enable){
+        // Masked, so the 8259's INT stays on LINT0 and the IOAPIC never
+        // performs an INTA on its behalf.
+        ioapic_write(idx, ioapic_read(idx) | (1u << 16));
+        return;
+    }
     uint32_t lo  = ioapic_read(idx);
     uint32_t hi  = ioapic_read(idx + 1u);
     lo &= ~0xFFu;                              // vector: supplied by the PIC
@@ -1311,6 +1402,39 @@ static void ioapic_open_pic_cascade(void){
     hi |= (uint32_t)g_bsp_apic_id << 24;
     ioapic_write(idx, lo);
     ioapic_write(idx + 1u, hi);
+}
+
+// Retire a stuck in-service bit.  A 8259 that was acknowledged but never
+// EOI'd (see the ExtINT note above) keeps ISR=1 forever and refuses to assert
+// INT again.  Re-initialising the 8259 does not clear ISR -- only an EOI does.
+// Without this, a route that failed once poisons every later attempt.
+static void irq_pic_retire_in_service(void){
+    outb(0xA0, 0x20);                          // slave first
+    outb(0x20, 0x20);
+}
+
+// Route one GSI with a REAL vector (delivery mode fixed).  This is what ACPI
+// mode means: the IOAPIC owns the line and supplies the vector itself, so the
+// 8259 is not involved and its ExtINT quirk cannot swallow the interrupt.
+static void ioapic_route_gsi_fixed(uint32_t gsi, uint8_t vec){
+    if (!g_ioapic_ok || gsi >= g_ioapic_entries) return;
+    uint32_t idx = 0x10u + 2u * gsi;
+    uint32_t lo = 0;
+    lo |= (uint32_t)vec;                       // vector
+    lo &= ~(0x7u << 8);                        // delivery mode = fixed
+    lo &= ~(1u << 11);                         // physical destination
+    lo &= ~(1u << 13);                         // active high
+    lo &= ~(1u << 15);                         // edge triggered
+    lo &= ~(1u << 16);                         // unmask
+    uint32_t hi = ((uint32_t)g_bsp_apic_id << 24) & 0xFF000000u;
+    ioapic_write(idx, lo);
+    ioapic_write(idx + 1u, hi);
+}
+
+static void ioapic_mask_gsi(uint32_t gsi){
+    if (!g_ioapic_ok || gsi >= g_ioapic_entries) return;
+    uint32_t idx = 0x10u + 2u * gsi;
+    ioapic_write(idx, ioapic_read(idx) | (1u << 16));
 }
 
 static void irq_pic_mask(uint32_t irq, bool masked){
@@ -1334,9 +1458,10 @@ static void irq_pic_mask(uint32_t irq, bool masked){
 }
 
 // Called from k64_irq_common (entry64.asm) with interrupts disabled.
-extern "C" void k64_irq_dispatch_c(uint32_t vec){
+// Returns alternate frame pointer for preemption, or 0 to resume interrupted context.
+extern "C" uint64_t k64_irq_dispatch_c(uint32_t vec){
     uint32_t idx = vec - 32u;
-    if (idx >= 16u) return;                  // not a PIC line; should not happen
+    if (idx >= 16u) return 0;                  // not a PIC line; should not happen
     K64IrqSlot* s = &g_k64_irq[idx];
     s->fired++;
     if (s->fn) s->fn(s->ctx);
@@ -1345,7 +1470,7 @@ extern "C" void k64_irq_dispatch_c(uint32_t vec){
     // Acknowledge through the controller that raised it.  Getting this pair
     // wrong is a silent stall, not an error: the source simply never fires
     // again because its in-service bit is never retired.
-    if (s->src == IRQ_SRC_LAPIC){
+    if (s->src == IRQ_SRC_LAPIC || s->src == IRQ_SRC_IOAPIC){
         *(volatile uint32_t*)(uintptr_t)(0xFEE00000ull + 0xB0ull) = 0;   // LAPIC EOI
     } else {
         // EOI after the handler, slave first: the master's cascade line stays
@@ -1353,6 +1478,20 @@ extern "C" void k64_irq_dispatch_c(uint32_t vec){
         if (idx >= 8u) outb(0xA0, 0x20);
         outb(0x20, 0x20);
     }
+
+    // IRQ0 (vector 32) drives the kernel clock and is the preemption point.
+    // If hardware IRQs are delivering (g_k64_tick_irq == 1), we can preempt.
+    // The scheduler (pkgexec.cpp) will set g_preempt_next and g_preempt_frame
+    // to point to the next process's saved frame.
+    if (vec == 32u && g_k64_tick_irq != 0) {
+        extern volatile uint64_t g_preempt_frame;
+        extern volatile int g_preempt_next;
+        if (g_preempt_next) {
+            g_preempt_next = 0;
+            return g_preempt_frame;
+        }
+    }
+    return 0;
 }
 
 // Driver-facing: program the gate, then open the line.  Returns 0 on
@@ -1388,45 +1527,252 @@ static inline uint64_t irq_rdtsc(void){
     __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
     return ((uint64_t)hi << 32) | lo;
 }
+static inline uint64_t irq_rdcr4(void){
+    uint64_t v; __asm__ __volatile__("mov %%cr4, %0" : "=r"(v)); return v;
+}
+static inline uint32_t irq_idt_limit(void){
+    struct { uint16_t limit; uint64_t base; } __attribute__((packed)) idtr;
+    __asm__ __volatile__("sidt %0" : "=m"(idtr));
+    return idtr.limit;
+}
 
 static int g_irq0_src = IRQ_SRC_PIC;
+// Which carrier moves the 8259's INT to the CPU: LINT0 virtual wire, or the
+// IOAPIC's GSI2 ExtINT entry.  Only one can be live; see ioapic_pic_cascade().
+enum { IRQ_ROUTE_LINT0 = 0, IRQ_ROUTE_IOAPIC = 1, IRQ_ROUTE_IOAPIC_FIXED = 2, IRQ_ROUTE_LEGACY_PIC = 3 };
+static int g_irq_pic_route = IRQ_ROUTE_LINT0;
+static int g_irq0_gsi = 2;
 static void irq0_probe_handler(void* ctx){ (void)ctx; }
 
-// Ask the hardware, do not assume: arm line 0, wait a bounded time, and see
-// whether anything actually arrived.  On a machine where the PIC works this
-// keeps the 8259 as the delivery path; where it does not, line 0 falls back
-// to the LAPIC timer so "the timer interrupt" still exists as a real,
-// asynchronous, driver-owned interrupt instead of a dead line.
-static void irq_delivery_selftest(void){
+// Open a measurement window: the caller has already armed the source, this
+// only waits and counts.  ~50 ms at any plausible clock; the PIT runs at
+// 100 Hz, so a working path shows about five ticks.
+static int irq_probe_window(void){
     K64IrqSlot* s0 = &g_k64_irq[0];
-    s0->fn = irq0_probe_handler; s0->ctx = 0; s0->owner = 0;
-    s0->src = IRQ_SRC_PIC; s0->fired = 0; s0->spurious = 0;
+    s0->fired = 0; s0->spurious = 0;
+    // Run the FULL window instead of stopping at the first interrupt: the
+    // count is the evidence.  One tick means "delivered but the in-service bit
+    // was never retired" (wrong EOI target); several ticks mean the whole
+    // raise -> gate -> dispatch -> handler -> EOI loop actually cycles.
+    uint64_t t0 = irq_rdtsc();
+    while ((irq_rdtsc() - t0) < 150000000ull)
+        __asm__ __volatile__("pause");
+    int n = (int)s0->fired;
+    s0->fired = 0; s0->spurious = 0;
+    return n;
+}
+
+// Arm line 0, wait a bounded window, report how many ticks actually arrived.
+// ALWAYS retires the in-service bit first: a 8259 left mid-service by a failed
+// route asserts nothing ever again, which is exactly how one wrong IOAPIC
+// entry made every subsequent probe look like "the hardware is dead".
+static int irq_pic_probe_irq0(void){
+    K64IrqSlot* s0 = &g_k64_irq[0];
+    irq_pic_mask(0, true);                     // no assertion while we clear
+    irq_pic_retire_in_service();
+    s0->fired = 0; s0->spurious = 0;
     irq_pic_mask(0, false);
 
     // ~50 ms at any plausible clock: the PIT runs at 100 Hz, so this window
-    // contains five ticks if the path works at all.
+    // contains five ticks if the path works at all.  The window runs to the
+    // end even after the first tick -- see irq_probe_window().
     uint64_t t0 = irq_rdtsc();
-    while (!s0->fired && (irq_rdtsc() - t0) < 150000000ull)
+    while ((irq_rdtsc() - t0) < 150000000ull)
         __asm__ __volatile__("pause");
 
-    int pic_ok = (s0->fired > 0);
+    int n = (int)s0->fired;
     irq_pic_mask(0, true);
+    irq_pic_retire_in_service();
     s0->fired = 0; s0->spurious = 0;
-    serial_puts(pic_ok ? "[K64-IRQ] self-test: line 0 delivered by the 8259\n"
-                       : "[K64-IRQ] self-test: the 8259 delivers nothing "
-                         "(INTA sets ISR, no dispatch)\n");
+    return n;
+}
 
-    if (pic_ok){ g_irq0_src = IRQ_SRC_PIC; s0->fn = 0; return; }
+// Ask the hardware, do not assume.  Three delivery paths are tried in order,
+// and each one is *measured* rather than trusted:
+//
+//   1. 8259 -> LINT0 (virtual wire).  The IOAPIC's GSI2 entry is masked, so
+//      the chipset has exactly one carrier for the 8259's INT.
+//   2. 8259 -> IOAPIC GSI2 (delivery mode ExtINT).  Some firmware needs this
+//      and cannot do path 1; QEMU is the opposite (it performs the INTA and
+//      then drops the vector), which is why path 1 must be tried first.
+//   3. LAPIC timer (fixed delivery) -- inside the CPU, no chipset wiring at
+//      all, still exercises the same gate / dispatcher / handler / EOI.
+//
+// The verdict is printed because "interrupts do not work here" is a property
+// of the machine that every caller has to know about.
+static void irq_delivery_selftest(void){
+    K64IrqSlot* s0 = &g_k64_irq[0];
+    s0->fn = irq0_probe_handler; s0->ctx = 0; s0->owner = 0;
+    s0->src = IRQ_SRC_PIC;
+
+    // Report the CPU's real interrupt-enable state here, not the state we
+    // believe we asked for.  "Everything is programmed, IF is 0" is the one
+    // failure mode that makes every source below look simultaneously dead.
+    {
+        uint64_t f = 0;
+        __asm__ __volatile__("pushfq; pop %0" : "=r"(f));
+        serial_puts("[K64-IRQ] probe: IF=");
+        serial_putdec((uint32_t)((f >> 9) & 1u));
+        serial_puts(" CR4=");
+        serial_hex((uint32_t)irq_rdcr4());
+        serial_puts(" idt_limit=");
+        serial_hex(irq_idt_limit());
+        serial_puts(" lapic_esr=");
+        serial_hex(lapic_rd(0x280));
+        // IA32_APIC_BASE is part of the path, not decoration: if bit 11 (EN)
+        // is clear the CPU is considered to have no enabled local APIC, and
+        // no amount of MMIO programming makes it deliver.  Bit 10 selects
+        // x2APIC, in which case the MMIO window we are using is not the APIC
+        // at all.
+        {
+            uint32_t lo, hi;
+            __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0x1Bu));
+            serial_puts(" apic_base=");
+            serial_hex(hi);
+            serial_puts(":");
+            serial_hex(lo);
+        }
+        serial_puts("\n");
+    }
+
+    ioapic_pic_cascade(0);
+
+    // Route 0: legacy PIC mode -- the LAPIC switched OFF.
+    //
+    // Evidence that this works where everything else does not: before this
+    // kernel touches the APIC, QEMU delivers IRQ0 fourteen times at the
+    // post-reset vector 8.  That is the 8259 driving the CPU's INTR pin
+    // directly.  The moment SVR.EN is set, the delivery path moves into the
+    // LAPIC, where this machine queues the vector in IRR (irr1=0x00000081,
+    // vector 32 pending) and the CPU never takes it -- TPR=0, IF=1, IDT valid,
+    // ESR clean.  So the *working* configuration here is the one with the
+    // APIC out of the way, and that is what must be tried first.
+    {
+        uint32_t svr = lapic_rd(0xF0);
+        lapic_wr(0xF0, svr & ~0x100u);            // SVR.EN = 0 -> PIC mode
+        int t = irq_pic_probe_irq0();        if (t > 0){
+            g_irq0_src = IRQ_SRC_PIC; g_irq_pic_route = IRQ_ROUTE_LEGACY_PIC;
+            serial_puts("[K64-IRQ] self-test: line 0 delivered in legacy PIC "
+                        "mode (LAPIC disabled, ticks seen = ");
+            serial_putdec((uint32_t)t);
+            serial_puts(")\n");
+            s0->fn = 0; return;
+        }
+        lapic_wr(0xF0, svr);                      // restore, try the APIC paths
+        serial_puts("[K64-IRQ] self-test: legacy PIC mode delivers nothing; "
+                    "trying LINT0 virtual wire\n");
+    }
+
+    int n = irq_pic_probe_irq0();
+    if (n > 0){
+        g_irq0_src = IRQ_SRC_PIC; g_irq_pic_route = IRQ_ROUTE_LINT0;
+        serial_puts("[K64-IRQ] self-test: line 0 delivered via LINT0 "
+                    "virtual wire (ticks seen = ");
+        serial_putdec((uint32_t)n);
+        serial_puts(")\n");
+        s0->fn = 0; return;
+    }
+    serial_puts("[K64-IRQ] self-test: LINT0 route delivers nothing "
+                "(INTA sets ISR, no dispatch); trying IOAPIC fixed vectors\n");
+
+    // Route 3: ACPI-style, the IOAPIC owns the line and supplies a real
+    // vector.  The 8259 stays fully masked so nothing can perform an ExtINT
+    // INTA on our behalf and lose the vector.  Which GSI the ISA timer lands
+    // on is a machine property (QEMU pc splits ISA IRQ n onto GSI n+2), so it
+    // is measured, not assumed.
+    {
+        static const uint32_t gsi_try[] = { 2u, 0u, 1u };
+        irq_pic_mask(0, true);
+        irq_pic_retire_in_service();
+        // Acknowledge through the LAPIC while probing: on this route the
+        // vector's in-service bit is the LAPIC's, and retiring the wrong
+        // controller makes the probe report a single tick and stop.
+        s0->src = IRQ_SRC_IOAPIC;
+        int hit = -1, ticks = 0;
+        for (unsigned i = 0; i < sizeof(gsi_try) / sizeof(gsi_try[0]); i++){
+            ioapic_route_gsi_fixed(gsi_try[i], 32u);
+            int t = irq_probe_window();
+            ioapic_mask_gsi(gsi_try[i]);
+            if (t > 0){ hit = (int)gsi_try[i]; ticks = t; break; }
+        }
+        if (hit >= 0){
+            g_irq0_src = IRQ_SRC_IOAPIC;
+            g_irq_pic_route = IRQ_ROUTE_IOAPIC_FIXED;
+            g_irq0_gsi = hit;
+            serial_puts("[K64-IRQ] self-test: line 0 delivered via IOAPIC "
+                        "fixed delivery, GSI=");
+            serial_putdec((uint32_t)hit);
+            serial_puts(" vector=32 (ticks seen = ");
+            serial_putdec((uint32_t)ticks);
+            serial_puts(")\n");
+            s0->fn = 0; return;
+        }
+        serial_puts("[K64-IRQ] self-test: IOAPIC fixed delivery also delivers "
+                    "nothing (tried GSI 2/0/1)\n");
+    }
+
+    ioapic_pic_cascade(1);
+    n = irq_pic_probe_irq0();
+    if (n > 0){
+        g_irq0_src = IRQ_SRC_PIC; g_irq_pic_route = IRQ_ROUTE_IOAPIC;
+        serial_puts("[K64-IRQ] self-test: line 0 delivered via IOAPIC GSI2 "
+                    "ExtINT (ticks seen = ");
+        serial_putdec((uint32_t)n);
+        serial_puts(")\n");
+        s0->fn = 0; return;
+    }
+    // Leave the IOAPIC entry masked: a live ExtINT entry that cannot inject
+    // actively steals and destroys every PIC interrupt.
+    ioapic_pic_cascade(0);
+    serial_puts("[K64-IRQ] self-test: IOAPIC GSI2 ExtINT also delivers "
+                "nothing\n");
 
     // Second opinion from a source that does not depend on chipset wiring at
     // all: a fixed-delivery interrupt raised by the CPU's own LAPIC timer.
     s0->src = IRQ_SRC_LAPIC;
     s0->fired = 0;
-    lapic_timer_start(32u, 20000u);
-    t0 = irq_rdtsc();
+    lapic_timer_start(32u, 800u);
+    uint64_t t0 = irq_rdtsc();
     while (!s0->fired && (irq_rdtsc() - t0) < 150000000ull)
         __asm__ __volatile__("pause");
     int lapic_ok = (s0->fired > 0);
+    // Read the LAPIC's own state back.  This separates the two failure modes
+    // that look identical from the outside:
+    //   IRR bit 32 set, CPU did not take it  -> delivery works, the CPU is
+    //                                           refusing (IF/TPR/hflags)
+    //   IRR empty                           -> the timer never raised at all
+    //                                           (LVT/period/counter problem)
+    {
+        uint32_t lvt = lapic_rd(0x320), cur = lapic_rd(0x390);
+        // Vector 32 lives in the SECOND IRR/ISR register: 0x200/0x100 cover
+        // vectors 0..31 only. Reading just those makes a perfectly pending
+        // vector-32 interrupt look like "nothing was ever raised", which is
+        // how this probe lied for two rounds.
+        uint32_t irr0 = lapic_rd(0x200), irr1 = lapic_rd(0x210);
+        uint32_t isr0 = lapic_rd(0x100), isr1 = lapic_rd(0x110);
+        uint32_t tpr = lapic_rd(0x80);
+        uint64_t f = 0;
+        __asm__ __volatile__("pushfq; pop %0" : "=r"(f));
+        serial_puts("[K64-IRQ] lapic timer probe: fired=");
+        serial_putdec((uint32_t)s0->fired);
+        serial_puts(" lvt=");
+        serial_hex(lvt);
+        serial_puts(" cur=");
+        serial_hex(cur);
+        serial_puts(" irr0=");
+        serial_hex(irr0);
+        serial_puts(" irr1=");
+        serial_hex(irr1);
+        serial_puts(" isr0=");
+        serial_hex(isr0);
+        serial_puts(" isr1=");
+        serial_hex(isr1);
+        serial_puts(" tpr=");
+        serial_hex(tpr);
+        serial_puts(" IF=");
+        serial_putdec((uint32_t)((f >> 9) & 1u));
+        serial_puts("\n");
+    }
     lapic_timer_stop();
     s0->fired = 0; s0->spurious = 0; s0->fn = 0;
 
@@ -1440,6 +1786,42 @@ static void irq_delivery_selftest(void){
     serial_puts("[K64-IRQ] self-test: NO interrupt source delivers on this "
                 "machine (8259 and LAPIC timer both silent with IF=1). "
                 "Lines can still be booked; delivery will not happen.\n");
+
+    // Last discriminator: a self-IPI.  No device, no 8259, no IOAPIC -- the
+    // LAPIC is asked to inject vector 32 into this very CPU.  This separates
+    // the two halves of the path: if the self-IPI arrives, the LAPIC->CPU hop
+    // is fine and the loss is upstream (device assertion never reaches
+    // apic_update_irq); if it does not, fixed delivery into the CPU is dead on
+    // this machine no matter what raised it, and no scheduler tick can ever
+    // be built on it.
+    {
+        s0->fn = irq0_probe_handler; s0->src = IRQ_SRC_LAPIC;
+        s0->fired = 0; s0->spurious = 0;
+        lapic_wr(0x300, 0x0000C020u);          // vector 32, fixed, assert, self
+        lapic_wr(0x310, 0u);                   // destination = this CPU
+        int ipi = irq_probe_window();
+        // If the vector is queued but nothing woke the CPU, ask whether a
+        // fresh write to the APIC's own control register drains it.  This
+        // distinguishes "the request never reaches the vCPU" from "the vCPU
+        // sees it only when something re-evaluates the APIC state" -- and the
+        // second case has a usable workaround.
+        int kicked = 0;
+        if (ipi == 0 && lapic_rd(0x210) != 0){
+            lapic_wr(0xF0, lapic_rd(0xF0));        // rewrite SVR
+            kicked = irq_probe_window();
+        }
+        serial_puts("[K64-IRQ] self-IPI probe: fired=");
+        serial_putdec((uint32_t)ipi);
+        serial_puts(" irr1=");
+        serial_hex(lapic_rd(0x210));
+        serial_puts(" isr1=");
+        serial_hex(lapic_rd(0x110));
+        serial_puts(" after_svr_rewrite=");
+        serial_putdec((uint32_t)kicked);
+        serial_puts(ipi > 0 ? " (LAPIC->CPU fixed delivery WORKS)\n"
+                            : " (LAPIC->CPU fixed delivery is dead)\n");
+        s0->fired = 0; s0->spurious = 0; s0->fn = 0;
+    }
 }
 
 extern "C" int nexos_irq_attach(uint8_t irq, void (*fn)(void*), void* ctx,
@@ -1454,6 +1836,19 @@ extern "C" int nexos_irq_attach(uint8_t irq, void (*fn)(void*), void* ctx,
     s->spurious = 0;
     // Arm exactly one line, through the controller the self-test found
     // working on this machine.
+    if (g_irq_pic_route == IRQ_ROUTE_IOAPIC_FIXED){
+        // Measured at boot: only an IOAPIC fixed-delivery vector reaches this
+        // CPU.  The 8259 stays fully masked -- unmasking the same line there
+        // as well would deliver one event twice (once as ExtINT on LINT0, once
+        // as GSI) -- and the line gets a real vector of its own.
+        // The ISA-IRQ-to-GSI offset is a machine property, so it is taken from
+        // the number the boot probe actually measured for line 0, not assumed.
+        irq_pic_mask(irq, true);
+        ioapic_route_gsi_fixed((uint32_t)irq + (uint32_t)g_irq0_gsi,
+                               (uint8_t)(32u + irq));
+        s->src = IRQ_SRC_IOAPIC;
+        return 0;
+    }
     // Always program the controller: "the driver owns this line" means the
     // 8259 mask bit is cleared and the line will assert.  Whether the chipset
     // forwards that assertion to the CPU is a property of the machine, which
@@ -1475,7 +1870,11 @@ extern "C" void nexos_irq_detach(uint8_t irq){
     if (irq >= 16u) return;
     // Close the line before the code it points at is released.
     if (g_k64_irq[irq].src == IRQ_SRC_LAPIC) lapic_timer_stop();
-    irq_pic_mask(irq, true);
+    if (g_irq_pic_route == IRQ_ROUTE_IOAPIC_FIXED){
+        ioapic_mask_gsi((uint32_t)irq + (uint32_t)g_irq0_gsi);
+    } else {
+        irq_pic_mask(irq, true);
+    }
     g_k64_irq[irq].fn    = 0;
     g_k64_irq[irq].ctx   = 0;
     g_k64_irq[irq].owner = 0;
@@ -1507,10 +1906,28 @@ static void irq_enable_virtual_wire(void){
         serial_puts("[K64-IRQ] no local APIC; 8259 wired directly to INTR\n");
         return;
     }
+    // Leave x2APIC before touching the APIC.  This kernel drives the local
+    // APIC through the 0xFEE00000 MMIO window, which is only valid in xAPIC
+    // mode; with IA32_APIC_BASE.X2APIC (bit 10) set the window is not the
+    // APIC, and a mixed state programs registers that read back correctly and
+    // never deliver anything.  Quietly clearing the bit is what any OS
+    // without x2APIC support must do, and it is the difference between "my
+    // APIC writes take effect" and "my APIC writes are a diorama".
+    {
+        uint32_t lo = 0, hi = 0;
+        __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0x1Bu));
+        if (lo & (1u << 10)){
+            uint32_t nlo = lo & ~(1u << 10);
+            __asm__ __volatile__("wrmsr" :: "c"(0x1Bu), "a"(nlo), "d"(hi));
+            __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0x1Bu));
+            serial_puts("[K64-IRQ] x2APIC disabled via IA32_APIC_BASE (now ");
+            serial_hex(lo);
+            serial_puts(")\n");
+        }
+    }
     uint32_t svr = lapic_rd(0xF0);
     lapic_wr(0xF0, (svr & 0xFFFFFF00u) | 0x100u | 0xFFu);
-    lapic_wr(0x80, 0);                        // TPR = 0
-    lapic_wr(0x350, 0x00000700u);             // LINT0: ExtINT, unmasked
+    lapic_wr(0x80, 0);                        // TPR = 0    lapic_wr(0x350, 0x00000700u);             // LINT0: ExtINT, unmasked
     lapic_wr(0x360, 0x00000400u);             // LINT1: NMI
     serial_puts("[K64-IRQ] local APIC in virtual-wire mode (SVR=");
     serial_hex(lapic_rd(0xF0));
@@ -1540,9 +1957,11 @@ static void irq_subsystem_init(void){
         // The BSP's APIC id comes from the LAPIC, which virtual-wire mode has
         // just enabled; the cascade entry targets it.
         g_bsp_apic_id = (uint8_t)(lapic_rd(0x20) >> 24);
-        // Carries the 8259's INT output.  Every ISA line stays masked at the
-        // 8259, so this delivers nothing until a driver asks for a line.
-        ioapic_open_pic_cascade();
+        // Do NOT unmask GSI2 here.  irq_delivery_selftest() owns that
+        // decision now: it tries LINT0 first (which is what virtual-wire mode
+        // set up), and only opens the ExtINT cascade if the CPU measurably
+        // receives nothing on LINT0.  Unmasking GSI2 unconditionally is what
+        // made every PIC line look dead on QEMU.        ioapic_pic_cascade(0);
         serial_puts("[K64-IRQ] I/O APIC ver=");
         serial_hex(g_ioapic_version);
         serial_puts(" entries=");
@@ -1567,6 +1986,34 @@ static void irq_subsystem_init(void){
     // Now that interrupts are actually enabled, find out whether they can be
     // delivered.  Everything above is configuration; this is measurement.
     irq_delivery_selftest();
+
+    // First real consumer of the interrupt path: a system clock.  Armed only
+    // when the probe above actually measured delivery -- arming a line that
+    // cannot deliver would leave the tick frozen at 0 and every timeout and
+    // scheduler quantum built on it silently dead.  When it cannot be armed
+    // the frame loop drives the same counter instead, and irqstat says which.
+    if (g_irq0_src != IRQ_SRC_NONE &&
+        nexos_irq_attach(0, k64_clock_tick, 0, "clock") == 0){
+        g_k64_tick_irq = 1;
+        serial_puts("[K64-IRQ] system clock armed on IRQ0 (hardware tick)\n");
+        // Prove the clock ADVANCES, not just that it was armed.  "Armed but
+        // frozen" is the failure mode that would otherwise show up much later
+        // as every timeout in the system hanging at once, far from its cause.
+        // ~100 ms at a plausible TSC rate is about ten PIT ticks.  The window
+        // runs to the end regardless of the first tick: exiting on the first
+        // one would only ever prove "at least one", which is exactly the
+        // weaker claim an EOI bug can still satisfy.
+        uint64_t t0 = g_k64_ticks, w0 = irq_rdtsc();
+        while ((irq_rdtsc() - w0) < 300000000ull)
+            __asm__ __volatile__("pause");
+        serial_puts("[K64-IRQ] clock check: ticks=");
+        serial_putdec((uint32_t)(g_k64_ticks - t0));
+        serial_puts(" in one window (~10 expected at 100 Hz)\n");
+    } else {
+        g_k64_tick_irq = 0;
+        serial_puts("[K64-IRQ] system clock is software-driven: no "
+                    "deliverable interrupt on this machine\n");
+    }
 }
 
 // ---- Task 3: PCB + context switch ----------------------------------
@@ -1704,6 +2151,7 @@ idt_self:
     // delta from that loader's real entry address, not from label arithmetic.
     uint64_t delta = 0;
     (void)actual_self; (void)link_self;
+    g_idt_delta = delta;
     serial_puts("[K64-IDT] delta=");
     serial_hex64(delta);
     serial_puts("\n");
@@ -1793,29 +2241,72 @@ idt_self:
         g_idt[32].rsv       = 0;
         serial_puts("[K64-IDT] vector 32 -> headless irq0_stub\n");
     }
+    // SMP IPI gates are installed last so they override the generic fault
+    // stubs generated for every one of the 256 vectors above.
+    k64_ipi_gate_install();
+
     g_idt_desc.limit = (uint16_t)(sizeof(g_idt) - 1);
     g_idt_desc.base  = (uint64_t)g_idt + delta;
     __asm__ __volatile__("lidt %0" :: "m"(g_idt_desc));
+}
+
+// Install vectors 0x50/0x51 from the IPI stub table in entry64.asm.
+// Called by build_idt() on the BSP; an AP only needs k64_ap_idt_load()
+// because the IDT contents themselves are shared in kernel memory.
+extern "C" void k64_ipi_gate_install(void){
+    for (int i = 0; i < 2; i++){
+        uint64_t a = k64_ipi_stub_table[i] + g_idt_delta;
+        int vec = 0x50 + i;
+        g_idt[vec].offlow    = (uint16_t)(a & 0xFFFF);
+        g_idt[vec].sel       = 0x08;
+        g_idt[vec].ist_flags = 0x8E00;   // interrupt gate, DPL0, IST=0
+        g_idt[vec].offmid    = (uint16_t)((a >> 16) & 0xFFFF);
+        g_idt[vec].offhigh   = (uint32_t)(a >> 32);
+        g_idt[vec].rsv       = 0;
+    }
+    serial_puts("[K64-IDT] vectors 0x50/0x51 -> SMP IPI gates (iretq)\n");
+}
+
+// APs arrive from the trampoline with their own IDTR still zero and IF=0.
+// The table is already built by the BSP before smp_init() runs.
+extern "C" void k64_ap_idt_load(void){
+    __asm__ __volatile__("lidt %0" :: "m"(g_idt_desc));
+    __asm__ __volatile__("sti");
 }
 
 // ---- IST: dedicated fault stack ------------------------------------
 // The TSS lives in entry64.asm's .data (gdt64_tss).  We patch ist[0] with
 // the address of this page and load the TSS, so IST=1 gates use it.
 extern "C" char gdt64_tss[];          // defined in .attic64/entry64.asm
-extern "C" char gdt64_tss_end[];       // end of the TSS, for the limit
-extern "C" uint8_t gdt64_tss_desc[16]; // the 6th GDT entry (written below)
+extern "C" char gdt64_tss_end[];      // end of the TSS array (diagnostics)
+extern "C" uint8_t gdt64_tss_desc[];  // TSS0 descriptor at selector 0x28
 extern "C" uint8_t gdt64[];           // the 64-bit GDT (entry64.asm .data)
 extern "C" uint8_t gdt64_end[];
 struct __attribute__((packed)) Gdtr64 { uint16_t limit; uint64_t base; };
 static uint64_t g_fault_stack[1024]; // 8 KiB, 16-byte aligned
 
-// Build the 64-bit TSS descriptor in the GDT at runtime.  NASM cannot
+#define K64_TSS_STRIDE 112            // matches TSS64_STRIDE in entry64.asm
+// TSS0 keeps its historical selector 0x28.  User code/data own 0x38/0x40,
+// so TSS1..TSS7 live at 0x48,0x58,... instead of a naive 0x28+cpu*0x10.
+static uint16_t k64_tss_selector(int cpu){
+    if (cpu <= 0 || cpu >= MAX_CPUS) return 0x28;
+    return (uint16_t)(0x48 + (cpu - 1) * 0x10);
+}
+static uint8_t* k64_tss_descriptor(int cpu){
+    // gdt64_tss_desc points at GDT byte 0x28.  TSS1 starts at 0x48, i.e.
+    // +0x20 from TSS0, then one 16-byte descriptor per CPU.
+    const uintptr_t off = (cpu <= 0) ? 0u
+                                     : (uintptr_t)(0x20 + (cpu - 1) * 0x10);
+    return gdt64_tss_desc + off;
+}
+
+// Build one 64-bit TSS descriptor in the GDT at runtime.  NASM cannot
 // encode the TSS base relocation (it spans the 16-byte descriptor), so we
 // do it in C exactly like build_idt() builds the IDT.
-static void gdt_install_tss(void){
-    uint64_t base = (uint64_t)(uintptr_t)gdt64_tss;
-    uint64_t lim  = (uint64_t)(gdt64_tss_end - gdt64_tss) - 1; // 107
-    uint8_t* d = gdt64_tss_desc;
+static void gdt_install_tss(int cpu){
+    uint64_t base = (uint64_t)(uintptr_t)(gdt64_tss + cpu * K64_TSS_STRIDE);
+    uint64_t lim  = 107;             // architectural TSS limit, per slot
+    uint8_t* d = k64_tss_descriptor(cpu);
     // IA-32e 16-byte SYSTEM descriptor layout (same byte order as the
     // static GDT entries above):
     //   +0..1 limit[15:0] | +2..3 base[15:0] | +4 base[23:16]
@@ -1849,8 +2340,10 @@ static void fault_ist_setup(){
     gdtr.limit = (uint16_t)((uint64_t)(uintptr_t)(gdt64_end - gdt64) - 1);
     gdtr.base  = (uint64_t)(uintptr_t)gdt64;
     __asm__ __volatile__("lgdt %0" :: "m"(gdtr) : "memory");
-    gdt_install_tss();
-    // The CPU reads IST1 at TSS byte offset 36.  entry64.asm opens the TSS
+    // Build ALL CPU TSS descriptors before any AP is released.  The AP
+    // arrives with the trampoline's 5-entry GDT and must reload this one
+    // before it can `ltr` its own selector (k64_ap_tss_load below).
+    // The CPU reads IST1 at TSS byte offset 36.  entry64.asm opens each TSS
     // with an 8-byte `dq 0` instead of the architectural 4-byte `dd 0`, so
     // its own "ist[0]" slot sits at 40 (4 bytes late).  Store a full 8-byte
     // pointer at 36: the CPU then sees the right value, and the reserved
@@ -1858,12 +2351,38 @@ static void fault_ist_setup(){
     // Stacks grow DOWN, so point at the END of the 8 KiB array -- pointing
     // at its base makes the first exception push into the preceding .bss.
     uint64_t ist1 = (uint64_t)(uintptr_t)(g_fault_stack + 1024);
-    *(uint64_t*)(gdt64_tss + 36) = ist1;
-    // Load the TSS: the 64-bit TSS descriptor sits at GDT selector 0x28.
+    for (int c = 0; c < MAX_CPUS; c++){
+        gdt_install_tss(c);
+        *(uint64_t*)(gdt64_tss + c * K64_TSS_STRIDE + 36) = ist1;
+    }
+    // BSP loads TSS0 here; each AP loads its own selector in ap_main().
     __asm__ __volatile__("ltr %%ax" :: "a"((uint16_t)0x28));
     serial_puts("[K64-IDT] IST1 fault stack at ");
     serial_hex((uint32_t)ist1);
+    serial_puts(", TSS selectors 0x28..0x");
+    serial_hex((uint32_t)k64_tss_selector(MAX_CPUS - 1));
     serial_puts("\n");
+}
+
+// Called on an AP right after it reaches C.  Its GDTR still points at the
+// trampoline's 5-entry table, so `ltr 0x48` would #GP without this lgdt.
+extern "C" void k64_ap_tss_load(int cpu){
+    // Do NOT call cpu_index() here: ap_main() runs before smp_init() has
+    // published g_ncpus, and cpu_index() would return 0 for every AP -- we
+    // would load BSP's already-busy TSS and #GP.  The trampoline passes the
+    // logical index explicitly for exactly this boot window.
+    struct Gdtr64 gdtr;
+    gdtr.limit = (uint16_t)((uint64_t)(uintptr_t)(gdt64_end - gdt64) - 1);
+    gdtr.base  = (uint64_t)(uintptr_t)gdt64;
+    __asm__ __volatile__("lgdt %0" :: "m"(gdtr) : "memory");
+    uint16_t sel = k64_tss_selector(cpu);
+    __asm__ __volatile__("ltr %%ax" :: "a"(sel));
+}
+
+extern "C" uint16_t k64_current_tr(void){
+    uint16_t tr = 0;
+    __asm__ __volatile__("str %0" : "=r"(tr));
+    return tr;
 }
 
 // =====================================================================
@@ -2237,6 +2756,9 @@ private:
 enum KbdType {
     K_NONE, K_CHAR, K_UP, K_DOWN, K_LEFT, K_RIGHT, K_TAB,
     K_CTRL_C, K_CTRL_V, K_CTRL_L, K_CTRL_UP, K_CTRL_DOWN,
+    // P2e: Ctrl+1..4 switch virtual desktops.  They used to be swallowed
+    // by the generic "other Ctrl combo" branch in Keyboard::process().
+    K_CTRL_1, K_CTRL_2, K_CTRL_3, K_CTRL_4,
     K_PAGEUP, K_PAGEDN, K_HOME, K_END,
     // Windows/Super key (scancode set 1: E0 5B / E0 5C).  K_WIN now means
     // "clean key-UP of the Win modifier", emitted by Keyboard::process() only
@@ -2341,6 +2863,11 @@ public:
             if(key==0x2E){ e.type=K_CTRL_C; return e; }   // Ctrl+C
             if(key==0x2F){ e.type=K_CTRL_V; return e; }   // Ctrl+V
             if(key==0x26){ e.type=K_CTRL_L; return e; }   // Ctrl+L
+            // P2e: digit row 2/3/4/5 is '1'/'2'/'3'/'4' in scancode set 1.
+            if(key>=0x02 && key<=0x05){
+                e.type=(KbdType)((int)K_CTRL_1 + (key - 0x02));
+                return e;
+            }
             return e;  // swallow other Ctrl combos
         }
 
@@ -2554,6 +3081,7 @@ extern "C" {
     void gui_toggle_start_menu(void);
     void gui_toggle_ime(void);            // Shift -> Chinese/English IME mode
     void gui_desktop_nav(int code);
+    void gui_desktop_switch(int idx);   // P2e: Ctrl+1..4 -> winsrv desktop
     // Send a non-character key to the focused managed window.
     // Returns 1 when that window consumed it, 0 when the desktop should handle it.
     int  gui_special_key_to_managed(int code);
@@ -4507,7 +5035,7 @@ static void cmd_help(){
     term.write("              rolling back if the new init() fails\n");
     term.write("  drvstat     Loader counters incl. live driver image bytes\n");
     term.write("  irqstat     Hardware IRQ lines: handler, deliveries, PIC mask\n");
-    term.write("  irqprobe    Raise vector 32 in software to test the gate chain\n");
+    term.write("  irqprobe [line]  Raise vector 32+line in software to test the gate chain\n");
     term.write("\nGUI:\n");
     term.write("  gui         Enter graphical desktop (VBE framebuffer)\n");
     term.write("  ESC         Exit GUI mode and return to text\n");
@@ -6508,8 +7036,21 @@ static void ser_tx(char c){
     outb(0x3F8, (uint8_t)c);
     g_ser_last = c;
 }
-static void ser_puts(const char* s){ while (*s) ser_tx(*s++); }
-static void ser_sink(const char* d, int n){ for (int i = 0; i < n; i++) ser_tx(d[i]); }
+static void ser_puts(const char* s){
+    // Same COM1 lock as serial_puts(): the console echo/done lines must not
+    // be shredded by an AP payload's SYS_WRITE.
+    serial_lock_acquire();
+    while (*s) ser_tx(*s++);
+    serial_lock_release();
+}
+static void ser_sink(const char* d, int n){
+    // Terminal writes also reach COM1 when the command console is active.
+    // Take the same lock so tokens like `pid=2` / `slot=2` cannot be split
+    // by an AP payload's SYS_WRITE.
+    serial_lock_acquire();
+    for (int i = 0; i < n; i++) ser_tx(d[i]);
+    serial_lock_release();
+}
 
 // UART bring-up for INPUT only.  The transmitter already works (everything
 // above writes 0x3F8), so the divisor is deliberately left alone -- changing
@@ -6637,7 +7178,7 @@ static const char* g_cmd_table[] = {
     // like non-commands.
     "winapp", "probe64", "ringspace", "pkgs",
     "drvlist", "drvload", "drvunload", "drvreload", "drvstat",
-    "irqstat", "irqprobe"
+    "irqstat", "irqprobe", "smpstat", "smpipi", "pkgcur"
 };
 static const int g_cmd_count = sizeof(g_cmd_table)/sizeof(g_cmd_table[0]);
 
@@ -7602,25 +8143,180 @@ static void cmd_drvstat(const char* args){
 // delivered.  This is the observable proof that a driver owns a line: an
 // attach shows up as a handler name + imr=0, delivery as a rising `fired`,
 // and a detach as handler=- with imr=1 and a frozen counter.
-// Software probe of the gate chain: raise vector 32 with `int`, which walks
-// exactly the same path a hardware IRQ does (IDT gate -> stub -> dispatcher ->
-// handler -> EOI) without needing any device to cooperate.  If this works and
-// a real IRQ does not, the fault is in delivery, not in the wiring.
+// Software probe of the gate chain: raise vector 32+line with `int`, which
+// walks exactly the same path a hardware IRQ does (IDT gate -> stub ->
+// dispatcher -> handler -> EOI) without needing any device to cooperate.
+// If this works and a real IRQ does not, the fault is in delivery, not in the
+// wiring.  The line is selectable because IRQ0 is the system clock on any
+// machine with working interrupt delivery; a test driver cannot claim it.
+static void raise_irq_vector(int line){
+    switch (line){
+    case 0:  __asm__ __volatile__("int $0x20" ::: "memory"); break;
+    case 1:  __asm__ __volatile__("int $0x21" ::: "memory"); break;
+    case 2:  __asm__ __volatile__("int $0x22" ::: "memory"); break;
+    case 3:  __asm__ __volatile__("int $0x23" ::: "memory"); break;
+    case 4:  __asm__ __volatile__("int $0x24" ::: "memory"); break;
+    case 5:  __asm__ __volatile__("int $0x25" ::: "memory"); break;
+    case 6:  __asm__ __volatile__("int $0x26" ::: "memory"); break;
+    case 7:  __asm__ __volatile__("int $0x27" ::: "memory"); break;
+    case 8:  __asm__ __volatile__("int $0x28" ::: "memory"); break;
+    case 9:  __asm__ __volatile__("int $0x29" ::: "memory"); break;
+    case 10: __asm__ __volatile__("int $0x2A" ::: "memory"); break;
+    case 11: __asm__ __volatile__("int $0x2B" ::: "memory"); break;
+    case 12: __asm__ __volatile__("int $0x2C" ::: "memory"); break;
+    case 13: __asm__ __volatile__("int $0x2D" ::: "memory"); break;
+    case 14: __asm__ __volatile__("int $0x2E" ::: "memory"); break;
+    case 15: __asm__ __volatile__("int $0x2F" ::: "memory"); break;
+    default: break;
+    }
+}
+
 static void cmd_irqprobe(const char* args){
-    (void)args;
+    int line = 0;
+    if (args){
+        while (*args == ' ') args++;
+        if (*args){
+            int v = 0;
+            while (*args >= '0' && *args <= '9'){ v = v * 10 + (*args - '0'); args++; }
+            line = v;
+        }
+    }
+    if (line < 0 || line >= 16){
+        drv_out("[irqprobe] line out of range (0..15)\n");
+        return;
+    }
     uint64_t e0 = k64_irq_dbg_entry;
-    uint32_t f0 = g_k64_irq[0].fired;
-    __asm__ __volatile__("int $0x20" ::: "memory");
+    uint32_t f0 = g_k64_irq[line].fired;
+    raise_irq_vector(line);
     uint64_t e1 = k64_irq_dbg_entry;
-    uint32_t f1 = g_k64_irq[0].fired;
-    drv_out("[irqprobe] gate_entry "); drv_out_dec((int)e0);
+    uint32_t f1 = g_k64_irq[line].fired;
+    drv_out("[irqprobe] line "); drv_out_dec(line);
+    drv_out(" vec="); drv_out_dec(32 + line);
+    drv_out(" gate_entry "); drv_out_dec((int)e0);
     drv_out(" -> "); drv_out_dec((int)e1);
     drv_out(", fired "); drv_out_dec((int)f0);
     drv_out(" -> "); drv_out_dec((int)f1);
     drv_out("\n[irqprobe] ");
-    if (e1 == e0 + 1 && f1 == f0 + 1) drv_out("RESULT: PASS (gate, stub, dispatch, EOI all work)\n");
-    else if (e1 == e0 + 1)            drv_out("RESULT: STUB ONLY (gate runs, dispatch does not)\n");
-    else                              drv_out("RESULT: GATE NOT TAKEN (IDT entry or IF problem)\n");
+    // f1 > f0, not f1 == f0+1: a real device may raise the same line in the
+    // middle of the probe, and that must not turn a working gate into FAIL.
+    if (e1 == e0 + 1 && f1 > f0) drv_out("RESULT: PASS (gate, stub, dispatch, EOI all work)\n");
+    else if (e1 == e0 + 1)       drv_out("RESULT: STUB ONLY (gate runs, dispatch does not)\n");
+    else                         drv_out("RESULT: GATE NOT TAKEN (IDT entry or IF problem)\n");
+}
+
+// Stage 5 per-CPU user64 diagnostics.  pkgcur is a console-only setter:
+// real syscalls set the CPU-local current row from the CPU in ring 3.
+extern "C" const char* pkgexec_current_id(int cpu);
+extern "C" int pkgexec_set_current(int cpu, const char* id);
+
+// SMP status: CPU presence, per-CPU progress, IPI counts, and the runqueue
+// occupancy that the scheduler uses for placement/load balancing.
+static void cmd_smpstat(const char* args){
+    (void)args;
+    drv_out("[smp] online=");   drv_out_dec(g_ncpus);
+    drv_out(" aps_done=");      drv_out_dec((int)g_aps_done);
+    drv_out(" my_cpu=");        drv_out_dec(cpu_index());
+    drv_out(" ipi_gates=");     drv_out_dec((int)k64_ipi_dbg_entry);
+    drv_out(" esr=");           drv_out_dec((int)g_smp_last_esr);
+    drv_out("\n");
+    for (int i = 0; i < MAX_CPUS; i++){
+        if (!g_cpu[i].present) continue;
+        drv_out("[smp] cpu");   drv_out_dec(i);
+        drv_out(" apic=");      drv_out_dec((int)g_cpu[i].apic_id);
+        drv_out(" ticks=");     drv_out_dec((int)g_cpu[i].ticks);
+        drv_out(" rq=");        drv_out_dec(smp_rq_len(i));
+        drv_out(" cur=");       drv_out_dec(g_rq[i].current);
+        drv_out(" push=");      drv_out_dec((int)g_rq[i].pushed);
+        drv_out(" pop=");       drv_out_dec((int)g_rq[i].popped);
+        drv_out(" steal=");     drv_out_dec((int)g_rq[i].stolen);
+        drv_out(" ipi_r=");     drv_out_dec((int)g_cpu[i].ipi_resched);
+        drv_out(" ipi_t=");     drv_out_dec((int)g_cpu[i].ipi_tlb);
+        drv_out(" flags=");     drv_out_hex((uint32_t)g_cpu[i].idle_halt);
+        // user64 per-CPU proof.  tr/u64cpu/u64sp/u64rsp0 are latched by
+        // k64_ipi_dispatch_c() while running ON the target CPU, so a
+        // global-variable alias cannot fake this result on the BSP.
+        drv_out(" u64cpu=");    drv_out_dec(g_cpu[i].u64_cpu);
+        drv_out(" u64sp=");     drv_out_dec(g_cpu[i].u64_ctxsp);
+        drv_out(" tr=");        drv_out_hex((uint32_t)g_cpu[i].tr_sel);
+        drv_out(" rsp0=");      drv_out_hex((uint32_t)user64_rsp0_of(i));
+        drv_out(" curid=");     drv_out(pkgexec_current_id(i));
+        // Direct per-CPU counters: they can only advance if THIS CPU
+        // executed the iretq-to-ring3 / SYS_EXIT path, not the BSP frame
+        // loop.  This is the AP-executes-userspace acceptance evidence.
+        drv_out(" u64run=");    drv_out_dec((int)user64_ring3_entries(i));
+        drv_out(" u64sys=");    drv_out_dec((int)user64_sys_exits(i));
+        drv_out("\n");
+    }
+}
+
+// `pkgcur <cpu> <id|-|>` sets ONLY that CPU's current package row.  It is a
+// diagnostic for the per-CPU g_current proof, not a scheduling operation:
+// real syscalls attribute themselves from the CPU executing user64_exec.
+static void cmd_pkgcur(const char* args){
+    int cpu = 0;
+    char id[64];
+    id[0] = 0;
+    if (args){
+        while (*args == ' ') args++;
+        int v = 0;
+        while (*args >= '0' && *args <= '9'){ v = v * 10 + (*args - '0'); args++; }
+        cpu = v;
+        while (*args == ' ') args++;
+        int i = 0;
+        for (; *args && i < (int)sizeof(id) - 1; i++, args++) id[i] = *args;
+        // Terminate at the ACTUAL end of the copy.  Setting only id[63]
+        // left stale stack bytes after a shorter id ("calc" inherited
+        // "pad" from the previous "notepad" command).
+        id[i] = 0;
+    }
+    int rc = pkgexec_set_current(cpu, id);
+    drv_out("[pkgcur] cpu");   drv_out_dec(cpu);
+    drv_out(" id=");           drv_out(id[0] ? id : "-");
+    drv_out(" rc=");           drv_out_dec(rc);
+    drv_out("\n");
+    // Snapshot in the SAME command: the shell tick clears CPU0's current
+    // row at the end of every frame, so reading it from a later smpstat
+    // would look like the setter failed.  CPU1 is never touched by that
+    // tick, which is itself proof the rows are CPU-local.
+    drv_out("[pkgcur] snapshot cpu0="); drv_out(pkgexec_current_id(0));
+    drv_out(" cpu1=");                  drv_out(pkgexec_current_id(1));
+    drv_out("\n");
+}
+
+// `smpipi [cpu]` sends a RESCHED IPI to one logical CPU.  With no argument
+// it broadcasts to every other CPU.  This is the headless proof that LAPIC
+// IPI delivery + the AP's local IDT actually work; check the counters with
+// `smpstat` immediately afterwards.
+static void cmd_smpipi(const char* args){
+    int target = -1;
+    if (args){
+        while (*args == ' ') args++;
+        if (*args){
+            int v = 0;
+            while (*args >= '0' && *args <= '9'){ v = v * 10 + (*args - '0'); args++; }
+            target = v;
+        }
+    }
+    int sent = 0;
+    if (target == 255){
+        // Software entry proves the gate/stub/C-dispatch chain without
+        // involving the LAPIC, so a failing IPI can be localized.
+        drv_out("[smpipi] software int 0x50\n");
+        __asm__ __volatile__("int $0x50");
+        return;
+    }
+    if (target >= 0 && target < g_ncpus && g_cpu[target].present){
+        sent = (smp_send_resched((uint8_t)g_cpu[target].apic_id) == 0) ? 1 : 0;
+        drv_out("[smpipi] target cpu"); drv_out_dec(target);
+    } else {
+        for (int i = 0; i < g_ncpus; i++){
+            if (i == cpu_index() || !g_cpu[i].present) continue;
+            if (smp_send_resched((uint8_t)g_cpu[i].apic_id) == 0) sent++;
+        }
+        drv_out("[smpipi] broadcast to other CPUs");
+    }
+    drv_out(" sent="); drv_out_dec(sent);
+    drv_out("\n");
 }
 
 static void cmd_irqstat(const char* args){
@@ -7667,12 +8363,18 @@ static void cmd_irqstat(const char* args){
         int     masked = (int)((bits >> (i & 7)) & 1u);
         const char* h  = g_k64_irq[i].owner ? g_k64_irq[i].owner : "-";
         if (g_k64_irq[i].fn) owned++;
-        // "armed" is the answer to the only question that matters -- may
-        // hardware deliver on this line right now? -- and it is asked of the
-        // path that is actually in use, not of the 8259 unconditionally.
-        // armed == "the 8259 will assert this line".  Delivery to the CPU is
-        // a separate hop (GSI2/ExtINT) that is up for the whole session.
-        int armed = !masked;
+        // "armed" answers the only question that matters: will the controller
+        // this line actually uses assert it?  Under IOAPIC fixed delivery the
+        // 8259 bit is masked ON PURPOSE (otherwise one event is delivered
+        // twice), so looking only at imr would call a working line deaf.
+        int armed = 0;
+        if (g_k64_irq[i].src == IRQ_SRC_IOAPIC){
+            uint32_t gsi = (uint32_t)i + (uint32_t)g_irq0_gsi;
+            if (g_ioapic_ok && gsi < (uint32_t)g_ioapic_entries)
+                armed = !(ioapic_read(0x10u + 2u * gsi) & (1u << 16));
+        } else {
+            armed = !masked;
+        }
         if (armed) unmasked++;
         total += g_k64_irq[i].fired;
         drv_out("[irq] ");   drv_out_dec(i);
@@ -7682,6 +8384,7 @@ static void cmd_irqstat(const char* args){
         drv_out(" spurious="); drv_out_dec((int)g_k64_irq[i].spurious);
         drv_out(" armed=");  drv_out_dec(armed);
         drv_out(" src=");    drv_out(g_k64_irq[i].src == IRQ_SRC_LAPIC ? "lapic" :
+                                      g_k64_irq[i].src == IRQ_SRC_IOAPIC ? "ioapic" :
                                       g_k64_irq[i].src == IRQ_SRC_NONE  ? "none"  : "pic");
         drv_out(" imr=");    drv_out_dec(masked);
         drv_out("\n");
@@ -7697,6 +8400,12 @@ static void cmd_irqstat(const char* args){
     drv_out(" if=");                   drv_out_dec((int)((flags >> 9) & 1u));
     drv_out(" ioapic=");               drv_out_dec(g_ioapic_ok);
     drv_out("\n");
+    // The clock gets its own line: "ticks=0 hw=1" is the signature of a line
+    // that was armed but never delivers, which is invisible from the per-line
+    // table alone (a masked line and a dead line look identical there).
+    drv_out("[irq] clock ticks=");     drv_out_dec((int)nexos_tick_count());
+    drv_out(" hw=");                   drv_out_dec((int)g_k64_tick_irq);
+    drv_out("\n");
 }
 
 // ring-3 probe command (user64.cpp): runs a flat 64-bit blob in ring 3
@@ -7709,11 +8418,19 @@ extern "C" int  winsrv_close_owned(const char* id);   // pkgs close
 extern "C" int  winsrv_window_count(void);
 extern "C" int  winsrv_owner_window_count(const char* id);
 extern "C" int  winsrv_drag_test(int handle, int x, int y);  // pkgs drag
+extern "C" void winsrv_mouse_button(int x, int y, int down, int right); // P2f
+extern "C" int  winsrv_minimize(int handle);            // P2g: taskbar
+extern "C" int  winsrv_restore(int handle);             // P2g: taskbar
+extern "C" int  winsrv_close_handle(int handle);        // P2g: taskbar CLOSE
 extern "C" long pkg_sched_launch(const char* id);            // pkgs launch
 extern "C" int  pkg_sched_count(void);
 extern "C" unsigned pkg_sched_ticks(void);
 extern "C" int  pkg_sched_ps(void* out, int max);            // pkgs ps
 extern "C" int  pkgexec_find(const char* id, void* out);
+extern "C" int  winsrv_desktop_get(void);       // P2e: test doors
+extern "C" void pkg_desktop_serial(const char* args);
+extern "C" void pkg_wifi_serial(const char* args);
+extern "C" void pkg_time_serial(void);
 // per-process address space selftest (user64.cpp): two spaces, one page
 extern "C" void cmd_ringspace(const char* args);
 
@@ -7731,12 +8448,16 @@ static void cmd_pkgs(const char* args){
         term.write("packages: "); term.write(num);
         term.write(" (from sfs_files/packages.man)\n");
         if (n > 0){
-            static unsigned char buf[8 * sizeof(long long)]; // >= 8 entries
-            n = pkgexec_list(buf, 8);
+            // PkgExecInfo is 64+64+32+12 = 172 bytes; the old 64-byte
+            // buffer overflowed on the FIRST list row.  Size it for the
+            // full registry and keep 8-byte alignment for the u32 tail.
+            static unsigned long long buf[16 * 22];  // 2816 B >= 16*172
+            unsigned char* bbase = (unsigned char*)buf;  // byte view for 172-B rows
+            n = pkgexec_list(bbase, 16);
             // PkgExecInfo layout: id[64] name[64] entry[32] u32 u32 u32
             const int STRIDE = 64 + 64 + 32 + 12;
             for (int i = 0; i < n; i++){
-                const char* id    = (const char*)(buf + i * STRIDE);
+                const char* id    = (const char*)(bbase + i * STRIDE);
                 const char* name  = id + 64;
                 const char* entry = name + 64;
                 unsigned int caps = *(const unsigned int*)(entry + 32);
@@ -7806,7 +8527,10 @@ static void cmd_pkgs(const char* args){
                 term.write("\n");
             }
         }
-        term.write("usage: pkgs list | pkgs run <id> | pkgs close <id> | pkgs drag <handle> <x> <y>\n");
+        term.write("desktop: ");
+        term.write_dec(winsrv_desktop_get() + 1);
+        term.write(" of 4\n");
+        term.write("usage: pkgs list | pkgs run <id> | pkgs close <id> | pkgs drag <handle> <x> <y> | pkgs click <x> <y> | pkgs rclick <x> <y> | pkgs minimize <handle> | pkgs restore <handle> | pkgs closewin <handle>\n");
         return;
     }
     if (args[0] == 'r' && args[1] == 'u' && args[2] == 'n' &&
@@ -7892,7 +8616,93 @@ static void cmd_pkgs(const char* args){
         term.write("\n");
         return;
     }
-    term.write("usage: pkgs list | pkgs run <id> | pkgs close <id> | pkgs launch <id> | pkgs drag <handle> <x> <y>\n");
+    // ---- P2f: synthetic pointer doors for the context menus ----------
+    //  -display none has no PS/2 pointer, so these walk the SAME winsrv
+    //  entry the real mouse uses: rclick = right DOWN with c=RIGHT,
+    //  click = left DOWN+UP (a complete press/release for the UI lib).
+    if ((args[0]=='r' && args[1]=='c' && args[2]=='l' && args[3]=='i' &&
+         args[4]=='c' && args[5]=='k' && (args[6]==' ' || args[6]==0)) ||
+        (args[0]=='c' && args[1]=='l' && args[2]=='i' && args[3]=='c' &&
+         args[4]=='k' && (args[5]==' ' || args[5]==0))){
+        int right = (args[0] == 'r') ? 1 : 0;
+        const char* p = args + (right ? 6 : 5);
+        while (*p == ' ') p++;
+        int x = 0, y = 0;
+        while (*p >= '0' && *p <= '9'){ x = x * 10 + (*p - '0'); p++; }
+        while (*p == ' ') p++;
+        while (*p >= '0' && *p <= '9'){ y = y * 10 + (*p - '0'); p++; }
+        term.write(right ? "pkgs rclick: " : "pkgs click: ");
+        term.write_dec(x);
+        term.write(",");
+        term.write_dec(y);
+        term.write("\n");
+        if (right) winsrv_mouse_button(x, y, 1, 1);
+        else {
+            winsrv_mouse_button(x, y, 1, 0);
+            winsrv_mouse_button(x, y, 0, 0);
+        }
+        return;
+    }
+    // ---- P2g: shell-side close of ONE window (headless test door) -----
+    //  `pkgs close <id>` is package-wide.  The taskbar CLOSE item closes a
+    //  single window belonging to ANOTHER package, which needs the SHELL
+    //  twin winsrv_close_handle(); this door exercises it without a mouse.
+    //  Verb is `closewin`, NOT `close ...`: the package-wide branch above
+    //  matches `close` only when followed by a space or NUL.
+    if (args[0]=='c' && args[1]=='l' && args[2]=='o' && args[3]=='s' &&
+        args[4]=='w' && args[5]=='i' && args[6]=='n' &&
+        (args[7]==' ' || args[7]==0)){
+        const char* p = args + 7;
+        while (*p == ' ') p++;
+        int handle = 0;
+        while (*p >= '0' && *p <= '9'){ handle = handle * 10 + (*p - '0'); p++; }
+        if (handle <= 0){ term.write("pkgs closewin: usage pkgs closewin <handle>\n"); return; }
+        int r = winsrv_close_handle(handle);
+        if (r < 0){ term.write("pkgs win: stale handle\n"); return; }
+        term.write("pkgs closewin: win ");
+        term.write_dec(handle);
+        term.write(" closed\n");
+        return;
+    }
+    // ---- P2g: taskbar minimize / restore (headless test doors) -------
+    if ((args[0]=='m' && args[1]=='i' && args[2]=='n' && args[3]=='i' &&
+         args[4]=='m' && args[5]=='i' && args[6]=='z' && args[7]=='e' &&
+         (args[8]==' ' || args[8]==0)) ||
+        (args[0]=='r' && args[1]=='e' && args[2]=='s' && args[3]=='t' &&
+         args[4]=='o' && args[5]=='r' && args[6]=='e' &&
+         (args[7]==' ' || args[7]==0))){
+        int minimize = (args[0] == 'm');
+        const char* p = args + (minimize ? 8 : 7);
+        while (*p == ' ') p++;
+        int handle = 0;
+        while (*p >= '0' && *p <= '9'){ handle = handle * 10 + (*p - '0'); p++; }
+        if (handle <= 0){
+            term.write(minimize ? "pkgs minimize: usage pkgs minimize <handle>\n"
+                                : "pkgs restore: usage pkgs restore <handle>\n");
+            return;
+        }
+        int r = minimize ? winsrv_minimize(handle) : winsrv_restore(handle);
+        if (r < 0){ term.write("pkgs win: stale handle\n"); return; }
+        term.write(minimize ? "pkgs minimize: win " : "pkgs restore: win ");
+        term.write_dec(handle);
+        term.write(" -> ");
+        term.write(minimize ? "hidden" : "visible");
+        term.write("\n");
+        return;
+    }
+    // ---- P2e: virtual desktop / WiFi / clock (headless test doors) ----
+    if (args[0]=='d' && args[1]=='e' && args[2]=='s' && args[3]=='k' &&
+        (args[4]==' ' || args[4]==0)){
+        pkg_desktop_serial(args + 4);
+        return;
+    }
+    if (args[0]=='w' && args[1]=='i' && args[2]=='f' && args[3]=='i' &&
+        (args[4]==' ' || args[4]==0)){
+        pkg_wifi_serial(args + 4);
+        return;
+    }
+    if (!strcmp_(args, "time")){ pkg_time_serial(); return; }
+    term.write("usage: pkgs list | pkgs run <id> | pkgs close <id> | pkgs launch <id> | pkgs drag <handle> <x> <y> | pkgs click <x> <y> | pkgs rclick <x> <y> | pkgs minimize <handle> | pkgs restore <handle> | pkgs closewin <handle> | pkgs desktop [0-3] | pkgs wifi [on|off] | pkgs time\n");
 }
 
 static void cmd_perm(const char* args){
@@ -8325,6 +9135,9 @@ static void run_command(const char* line){
     else if(!strcmp_(cmd,"drvstat"))   cmd_drvstat(args);
     else if(!strcmp_(cmd,"irqstat"))   cmd_irqstat(args);
     else if(!strcmp_(cmd,"irqprobe"))  cmd_irqprobe(args);
+    else if(!strcmp_(cmd,"smpstat"))   cmd_smpstat(args);
+    else if(!strcmp_(cmd,"pkgcur"))    cmd_pkgcur(args);
+    else if(!strcmp_(cmd,"smpipi"))    cmd_smpipi(args);
     else if(!strcmp_(cmd,"pkgs"))    cmd_pkgs(args);
     else if(!strcmp_(cmd,"perm"))    cmd_perm(args);
     else { term.write("Unknown command: "); term.write(cmd);
@@ -9639,6 +10452,47 @@ extern "C" const char* nexos_fs_drv_name(int idx){
         }
     }
     return 0;
+}
+
+// ---- P2h: full SFS directory enumeration for the FS_LIST syscall ------
+// Same flat-directory walk as the .drv variants above, but with no name
+// filter: every non-empty entry counts.  Returns the entry count.
+extern "C" int kern_fs_count(void){
+    if (!sfs.mounted) return 0;
+    int n = 0;
+    for (int sec = 0; sec < SFS_DIR_SECT; sec++){
+        sfs.rd(sfs.dir_lba(sec), (uint16_t*)g_fsbuf);
+        for (int e = 0; e < FS_ENTRY_PER_SEC; e++){
+            FileEntry* fe = (FileEntry*)(g_fsbuf + e * FS_ENTRY_SIZE);
+            if (fe->name[0]) n++;
+        }
+    }
+    return n;
+}
+
+// Name of entry #idx.  The char buffer is a STATIC caller-owned array
+// (the 0x0100 syscall layer copies out before returning), NOT a g_fsbuf
+// pointer: g_fsbuf is rewritten by every directory read, so a returned
+// view into it would dangle the moment the caller touched the FS again.
+extern "C" int kern_fs_name(int idx, char* out, int outlen){
+    if (!sfs.mounted || idx < 0 || !out || outlen <= 0) return -1;
+    int seen = 0;
+    for (int sec = 0; sec < SFS_DIR_SECT; sec++){
+        sfs.rd(sfs.dir_lba(sec), (uint16_t*)g_fsbuf);
+        for (int e = 0; e < FS_ENTRY_PER_SEC; e++){
+            FileEntry* fe = (FileEntry*)(g_fsbuf + e * FS_ENTRY_SIZE);
+            if (!fe->name[0]) continue;
+            if (seen == idx){
+                int k = 0;
+                for (; k < FS_NAME_LEN && fe->name[k] && k < outlen - 1; k++)
+                    out[k] = fe->name[k];
+                out[k] = 0;
+                return k;
+            }
+            seen++;
+        }
+    }
+    return -1;
 }
 
 // ---- font_vec compatibility API --------------------------------------
@@ -14410,6 +15264,19 @@ static void lx_build_boot_params(void){
     acpi_build_n((void*)(uintptr_t)(g_lx_ram_pa + ACPI_TABLE_GPA), ACPI_TABLE_GPA,
                  APIC_LAPIC_BASE, APIC_IOAPIC_BASE, g_lx_nvcpu, &g_lx_acpi);
 
+    /* ---- ACPI Power Management ------------------------------------
+     * The FADT built above already describes the PM1a event/control
+     * blocks (0x600/0x604) that make S3/S4/S5 and wake events work.
+     * It is sealed by acpi_seal(): do NOT edit its bytes here -- doing
+     * so would corrupt PM1_EVT_LEN and invalidate the checksum, which
+     * makes ACPICA reject the whole table.
+     *
+     * SCI enable / sleep-state entry are RUNTIME register writes to
+     * PM1a_CNT_BLK (0x604), not table fields.  The guest's own ACPICA
+     * driver owns that sequence; our job is only to describe valid
+     * hardware in the tables, which is already done above.
+     *----------------------------------------------------------------*/
+
     /* Command line: serial console only; no PCI, no SMP, no KASLR.
      *
      * `acpi=off` used to be here and is the reason the kernel never left
@@ -17321,10 +18188,6 @@ extern "C" void kmain64(){
     compat_attach_volume(compat_mkfs_read_hook, compat_mkfs_write_hook);
     serial_puts("[K64-COMPAT] armed\n");
 
-    // --- Stage 8.1: bring up Application Processors (SMP) ---
-    smp_init();
-    diag_step(1, "kmain64 post-smp_init");
-
     // --- Init IDE Bus Master DMA (for fast bulk model loading) ---
     g_bm_base = ata_bm_base();
     g_prdt_phys = (uint32_t)(uintptr_t)g_prdt;
@@ -17484,6 +18347,18 @@ extern "C" void kmain64(){
     vmm_init();
     heap_init();
     serial_puts("[K64-7] memory management init done\n");
+    // Preallocate ALL per-CPU user64 stacks on the BSP.  The earlier
+    // user64_init() near the PIC setup ran before the heap existed and
+    // therefore allocated nothing; leaving the first allocation to an AP
+    // would make it call kmalloc from the 4 KiB trampoline stack.
+    user64_init();
+    // --- Stage 8.1: bring up Application Processors (SMP) ---
+    // Must be AFTER heap_init(): each AP calls user64_init_cpu() on entry
+    // to install its own TSS.RSP0, and those stacks come from kmalloc.
+    // Before this move the AP hit an uninitialized heap, got zero stacks,
+    // and every ring-3 trap would have loaded a garbage RSP0.
+    smp_init();
+    diag_step(1, "kmain64 post-smp_init");
 
     // ---- Font Engine (FreeType + HarfBuzz) ----
     // Initialize after heap is ready (needs kmalloc for font files)
@@ -17930,6 +18805,12 @@ extern "C" void kmain64(){
                                     case K_TAB:    gui_desktop_nav(5); break;
                                     case K_WIN:    gui_toggle_start_menu(); break;
                                     case K_SHIFT:  gui_toggle_ime(); break;
+                                    // P2e: virtual desktops (kernel-owned,
+                                    // so they work even with a window focused)
+                                    case K_CTRL_1: gui_desktop_switch(0); break;
+                                    case K_CTRL_2: gui_desktop_switch(1); break;
+                                    case K_CTRL_3: gui_desktop_switch(2); break;
+                                    case K_CTRL_4: gui_desktop_switch(3); break;
                                     default: break;
                                 }
                             }
@@ -18046,6 +18927,11 @@ extern "C" void kmain64(){
                                 case K_WIN:    gui_toggle_start_menu(); break;
                                 // Shift rising edge toggles 中文/English.
                                 case K_SHIFT:  gui_toggle_ime(); break;
+                                // P2e: Ctrl+1..4 switch virtual desktops.
+                                case K_CTRL_1: gui_desktop_switch(0); break;
+                                case K_CTRL_2: gui_desktop_switch(1); break;
+                                case K_CTRL_3: gui_desktop_switch(2); break;
+                                case K_CTRL_4: gui_desktop_switch(3); break;
                                 default: break;
                             }
                         }

@@ -8,17 +8,23 @@
  *   needs an interrupt, at which point the line is silently dead.
  *
  *   This driver closes that gap in the only way worth trusting: it asks the
- *   kernel for real IRQ line 0 (the 8254 PIT, which the kernel programs to
- *   100 Hz), and its handler increments a counter.  Nothing else.  No port
- *   I/O, no memory allocation, no printing from interrupt context.
+ *   kernel for a real ISA IRQ line and its handler increments a counter.
+ *   Nothing else.  No port I/O, no memory allocation, no printing from
+ *   interrupt context.  It uses line 1, not the PIT's line 0: on accelerators
+ *   where hardware delivery works, the kernel claims IRQ0 at boot as the
+ *   system clock, so a test driver asking for it would only prove that the
+ *   no-steal rule works.  Line 1 has no device attached in our VM; the suite
+ *   raises its vector in software to exercise the real gate chain.
  *
  * WHAT IT PROVES WHEN IT RUNS
- *   irqstat shows the line moving from "handler=-" / "imr=1" (masked, deaf)
- *   to "handler=drvirq" / "imr=0" with a rising `fired` counter.  unload()
- *   then reports how many times its own handler actually ran -- a number the
- *   driver counted itself, in interrupt context, not the kernel's bookkeeping
- *   of how many times it *tried* to deliver.  Those two numbers agreeing is
- *   what "the driver owns the hardware" means.
+ *   irqstat shows the line moving from "handler=-" to "handler=drvirq" with a
+ *   concrete routing source (PIC or IOAPIC) and a rising `fired` counter.
+ *   When the boot probe selected IOAPIC fixed delivery, the 8259 bit stays
+ *   masked on purpose -- unmasking it too would deliver the same event twice.
+ *   unload() then reports how many times its own handler actually ran -- a
+ *   number the driver counted itself, in interrupt context, not the kernel's
+ *   bookkeeping of how many times it *tried* to deliver.  Those two numbers
+ *   agreeing is what "the driver owns the interrupt path" means.
  *
  * INTERRUPT-CONTEXT RULE
  *   The handler must never call printk: serial_puts() takes a test-and-set
@@ -28,8 +34,9 @@
  * ==========================================================================*/
 #include "driver_contract.h"
 
-/* IRQ line 0 = the PIT, the only line the kernel guarantees is ticking. */
-#define DRVIRQ_LINE   0u
+/* IRQ1 is free in the test VM.  IRQ0 is owned by the kernel clock on any
+ * machine where the boot self-test found a deliverable interrupt source. */
+#define DRVIRQ_LINE   1u
 
 static const DriverKernelAPI* g_api;
 static volatile uint32_t      g_ticks;
@@ -71,14 +78,14 @@ static int drvirq_init(const DriverKernelAPI* api, void* ctx)
      * the IDT gate and unmasks the PIC; on a build without one it degrades to
      * a booking, and the loader says so in its own log line. */
     if (api->request_irq((uint8_t)DRVIRQ_LINE, drvirq_handler, 0) != DRIVER_OK) {
-        api->printk("[drvirq] init failed: request_irq(0)\n");
+        api->printk("[drvirq] init failed: request_irq(1)\n");
         return DRIVER_ERR_INIT_FAILED;
     }
 
     (void)ctx;
     g_ticks  = 0;
     g_inited = 1;
-    api->printk("[drvirq] irq0 attached; counting PIT ticks in interrupt context\n");
+    api->printk("[drvirq] irq1 attached; counting probe entries in interrupt context\n");
     return DRIVER_OK;
 }
 
@@ -96,7 +103,7 @@ static void drvirq_unload(void* ctx)
     if (g_api->printk) {
         g_api->printk("[drvirq] served ");
         g_api->printk(u32_to_dec(g_ticks, buf + sizeof(buf)));
-        g_api->printk(" irq0 ticks\n");
+        g_api->printk(" irq1 entries\n");
     }
 }
 
@@ -111,7 +118,7 @@ DriverHeader nexos_driver_header = {
     0x00010000u,
     sizeof(DriverHeader),
     "drvirq",
-    "Hardware IRQ takeover test driver (claims PIC line 0)",
+    "Hardware IRQ takeover test driver (claims ISA line 1)",
     g_drvirq_deps,
     g_drvirq_symbols,
     0,

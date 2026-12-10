@@ -26,6 +26,7 @@
 //  directly through COM1 ports to avoid any signature coupling.
 // =====================================================================
 #include <stdint.h>
+#include "smp64.h"
 
 // ---------------------------------------------------------------------
 //  Constants
@@ -113,26 +114,49 @@ extern "C" void longjmp64_asm(UCtx* ctx, int val) __attribute__((noreturn));
 // the stale inner context.  Slots follow strict LIFO discipline (see
 // user64_exec); EXIT and faults always unwind the INNERMOST one.
 #define UCTX_MAX 4
-static UCtx      g_uctx[UCTX_MAX];       // unwind targets, one per exec level
-static int       g_uctx_sp = 0;          // next free slot
-static long      g_exit_code = -1;
-static int       g_u64_init  = 0;
+static inline int u64_cpu(void);    // defined below, used by the setters
+// Stage 5: every one of these used to be process-global.  With two CPUs in
+// ring 3, an AP's SYS_EXIT could unwind the BSP's setjmp stack and its
+// TSS.RSP0 could overwrite the BSP's kernel stack.  Index them all by the
+// logical CPU id, which cpu_index() derives from the LOCAL APIC id (never
+// from the racy global g_my_cpu).
+static UCtx      g_uctx[MAX_CPUS][UCTX_MAX]; // unwind targets per CPU
+static int       g_uctx_sp[MAX_CPUS];        // next free slot per CPU
+static long      g_exit_code[MAX_CPUS];
+static int       g_u64_init[MAX_CPUS];
+
+// Stage 5 AP execution: proof counters and a private kernel stack for the
+// AP's own scheduler loop.  RSP0 must stay free for ring3 -> ring0 traps,
+// so ap_main() cannot keep running on the stack the CPU loads on a syscall.
+// These are incremented on the CPU that actually executes the ring switch
+// / SYS_EXIT, which makes "AP ran the payload" observable from the BSP.
+static uint64_t  g_ring3_entries[MAX_CPUS];
+static uint64_t  g_sys_exits[MAX_CPUS];
+static uint64_t  g_ap_main_stack[MAX_CPUS];
 // P2c: the resident shell exits (rc=0) EVERY frame; the "[usys64] exit
 // code 0" line that a normal payload prints once would flood COM1 at
 // frame rate.  The shell tick glue toggles this around each tick.
-static int       g_exit_quiet = 0;
-extern "C" void user64_set_exit_quiet(int q){ g_exit_quiet = q; }
+static int       g_exit_quiet[MAX_CPUS];
+extern "C" void user64_set_exit_quiet(int q){ g_exit_quiet[u64_cpu()] = q; }
 
 // P2d (scheduler): exit MODE of the payload currently running.  0 = the
 // SYS_EXIT is a REAL exit (probe / foreground `pkgs run` / the shell's
 // per-frame tick).  1 = the payload is a SCHEDULER process: SYS_EXIT
 // means "tick done, keep me resident" and unwinds with the YIELD context
-// value (2) instead of recording an exit code.  The scheduler glue
-// (pkg_sched_tick) toggles this around each resident tick; a foreground
-// run can never interleave with one (the console path blocks the frame
-// loop), so a single flag is enough.
-static int       g_exit_mode = 0;
-extern "C" void user64_set_exit_mode(int m){ g_exit_mode = m ? 1 : 0; }
+// value (2) instead of recording an exit code.  Per CPU so an AP tick can
+// never change the semantics of a syscall running on the BSP.
+static int       g_exit_mode[MAX_CPUS];
+extern "C" void user64_set_exit_mode(int m){ g_exit_mode[u64_cpu()] = m ? 1 : 0; }
+
+// Local CPU index, validated before it indexes any of the arrays above.
+// cpu_index() already falls back to 0 when SMP is off; keep the guard here
+// so a bogus LAPIC id can never turn into an out-of-bounds store.
+static inline int u64_cpu(void){
+    int c = cpu_index();
+    return (c >= 0 && c < MAX_CPUS) ? c : 0;
+}
+
+#define USER64_TSS_STRIDE 112       // matches TSS64_STRIDE in entry64.asm
 
 // ---------------------------------------------------------------------
 //  Page-table walking: map/unmap one 4 KiB page inside the user subtree
@@ -287,9 +311,16 @@ static int space_create(USpace* s){
     uint64_t pa = alloc_low_frame();
     if (!pa) return -1;
     uint64_t* p = (uint64_t*)pa;
-    for (int i = 0; i < 512; i++) p[i] = 0;
-    p[0] = g_kroot[0];                 // kernel identity subtree, shared
-    p[1] = 0;                          // private user subtree
+    // Copy the ENTIRE kernel PML4 so that the process, when it runs in ring 3
+    // and traps into ring 0 (syscall, fault, interrupt), can still reach the
+    // kernel's high-half mappings (kernel text, data, stacks, device MMIO).
+    // Previously only index 0 was copied (the identity map), so a process's
+    // CR3 had no valid high-half entries → the first interrupt taken while the
+    // process was current would page-fault on the kernel stack address.
+    for (int i = 0; i < 512; i++) p[i] = g_kroot[i];
+    // But the user subtree (PML4[1]) must be PRIVATE per process, not shared.
+    // Clear it here; user64_res_map() will build a fresh one for this slot.
+    p[1] = 0;
     s->pml4 = p;
     s->cr3  = pa;
     return 0;
@@ -332,22 +363,98 @@ static void space_destroy(USpace* s){
 }
 
 // ---------------------------------------------------------------------
-//  Lazy init: TSS.RSP0 (the ring-transition kernel stack)
+//  Lazy init: TSS.RSP0 (the ring-transition kernel stack), now PER CPU.
 // ---------------------------------------------------------------------
-extern "C" void user64_init(void){
-    if (g_u64_init) return;
-    g_u64_init = 1;
+static uint64_t g_kstack_top[MAX_CPUS];       // default RSP0 stack per CPU
+static uint64_t g_shell_kstack_top[MAX_CPUS]; // shell tick stack per CPU
+
+static uint64_t u64_alloc_kstack(void){
     uint8_t* st = (uint8_t*)kmalloc(16384);
-    if (st){
-        uint64_t top = ((uint64_t)(uintptr_t)st + 16384) & ~15ull;
-        // 64-bit TSS layout: +0 reserved, +4 RSP0 (the CPU loads RSP from
-        // here on every CPL3 -> CPL0 transition through a gate with IST=0).
-        *(uint64_t*)(gdt64_tss + 4) = top;
-        u64_serial("[user64] TSS.RSP0 = "); u64_hex(top);
+    return st ? (((uint64_t)(uintptr_t)st + 16384) & ~15ull) : 0;
+}
+
+extern "C" void user64_init_cpu(int cpu){
+    if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+    // Only latch success.  An early call before heap_init() must not burn
+    // the flag: a later call has to be able to allocate the stacks.
+    if (g_u64_init[cpu] && g_kstack_top[cpu]) return;
+
+    // Allocate every CPU's stacks on the FIRST call that has a heap.  An AP arrives
+    // on a 4 KiB trampoline stack with interrupts already enabled; making
+    // it enter kmalloc would put a second allocator caller on a stack that
+    // was never sized for it.  Heap, not .bss: 8 CPUs x 2 x 16 KiB would
+    // push .bss over HEAP_START (a real failure from the IPI-stack work).
+    if (!g_kstack_top[0]){
+        int allocated = 0;
+        for (int c = 0; c < MAX_CPUS; c++){
+            g_kstack_top[c]       = u64_alloc_kstack();
+            g_shell_kstack_top[c] = u64_alloc_kstack();
+            g_ap_main_stack[c]    = u64_alloc_kstack();
+            if (g_kstack_top[c]) allocated++;
+        }
+        u64_serial("[user64] per-CPU RSP0 stacks=");
+        u64_dec((uint64_t)allocated);
+        u64_serial("/"); u64_dec(MAX_CPUS); u64_serial("\n");
+        if (!allocated) return;         // heap still not up; retry later
+    }
+
+    if (g_kstack_top[cpu]){
+        g_u64_init[cpu] = 1;
+        // Architectural RSP0 lives at TSS base + 4 (see the layout note in
+        // entry64.asm and the IST1 note in kernel64.cpp::fault_ist_setup).
+        *(uint64_t*)(gdt64_tss + cpu * USER64_TSS_STRIDE + 4) = g_kstack_top[cpu];
+        u64_serial("[user64] cpu"); u64_dec((uint64_t)cpu);
+        u64_serial(" TSS.RSP0 = "); u64_hex(g_kstack_top[cpu]);
         u64_serial(" (ring3 kernel stack)\n");
     } else {
-        u64_serial("[user64] WARN: no memory for RSP0 stack\n");
+        u64_serial("[user64] WARN: no RSP0 stack for cpu");
+        u64_dec((uint64_t)cpu); u64_serial("\n");
     }
+}
+
+extern "C" void user64_init(void){ user64_init_cpu(u64_cpu()); }
+
+// Stack the AP switches to BEFORE it starts ticking processes.  RSP0 stays
+// the per-CPU trap stack; reusing it here would let the next syscall from
+// ring3 overwrite ap_sched_loop's own frames.
+extern "C" uint64_t user64_ap_stack_top(int cpu){
+    if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+    return g_ap_main_stack[cpu];
+}
+
+extern "C" uint64_t user64_ring3_entries(int cpu){
+    if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+    return g_ring3_entries[cpu];
+}
+extern "C" uint64_t user64_sys_exits(int cpu){
+    if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+    return g_sys_exits[cpu];
+}
+
+extern "C" void user64_shell_set_tss_rsp0(void){
+    const int cpu = u64_cpu();
+    if (!g_shell_kstack_top[cpu]) user64_init();
+    if (!g_shell_kstack_top[cpu]) return;
+    *(uint64_t*)(gdt64_tss + cpu * USER64_TSS_STRIDE + 4) =
+        g_shell_kstack_top[cpu];
+}
+
+extern "C" void user64_set_tss_rsp0(uint64_t kstack_top){
+    const int cpu = u64_cpu();
+    *(uint64_t*)(gdt64_tss + cpu * USER64_TSS_STRIDE + 4) = kstack_top;
+}
+
+// Diagnostics consumed by the IPI dispatcher / smpstat.  Reading the TSS
+// itself (rather than the cached top) shows the CURRENT RSP0, including a
+// scheduled process's stack installed by user64_set_tss_rsp0().
+extern "C" int user64_debug_cpu(void){ return u64_cpu(); }
+extern "C" int user64_debug_ctxsp(void){
+    const int cpu = u64_cpu();
+    return g_uctx_sp[cpu];
+}
+extern "C" uint64_t user64_rsp0_of(int cpu){
+    if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+    return *(uint64_t*)(gdt64_tss + cpu * USER64_TSS_STRIDE + 4);
 }
 
 // Package syscall segment handler (src/pkg/pkgexec.cpp).  Borrowed
@@ -357,6 +464,10 @@ extern "C" void user64_init(void){
 // core numbers and every other line in this file remain untouched.
 extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
                                uint64_t a2);
+// COM1 is shared with the BSP console.  A payload on an AP must take the
+// same lock as serial_puts(), otherwise its bytes interleave with `[sh] done`.
+extern "C" void serial_lock_acquire(void);
+extern "C" void serial_lock_release(void);
 
 // ---------------------------------------------------------------------
 //  sys64_dispatch -- C side of the int 0x80 stub
@@ -375,24 +486,28 @@ struct Sys64Regs {                    // built by sys64_entry (entry64.asm)
 };
 
 extern "C" void sys64_dispatch(Sys64Regs* r){
+    const int cpu = u64_cpu();   // syscall unwinds THIS CPU's exec stack
     switch (r->rax){
     case SYS64_EXIT:
+        // Proof that a payload reached a syscall ON THIS CPU.  A CPU that
+        // never ran ring3 stays at zero even if the BSP ticks everything.
+        g_sys_exits[cpu]++;
         // Scheduled process (P2d): SYS_EXIT is a YIELD -- the tick is
         // over, the process stays resident.  Unwind with context value 2
         // and leave g_exit_code untouched (the scheduler distinguishes
         // yield (rc == -2) from a real exit by exactly this sentinel).
-        if (g_exit_mode){
-            longjmp64_asm(&g_uctx[g_uctx_sp - 1], 2);
+        if (g_exit_mode[cpu]){
+            longjmp64_asm(&g_uctx[cpu][g_uctx_sp[cpu] - 1], 2);
             /* not reached */
         }
-        g_exit_code = (long)r->rdi;
-        if (!g_exit_quiet){
+        g_exit_code[cpu] = (long)r->rdi;
+        if (!g_exit_quiet[cpu]){
             u64_serial("\n[usys64] exit code ");
-            u64_dec((uint64_t)g_exit_code);
+            u64_dec((uint64_t)g_exit_code[cpu]);
             u64_serial("\n");
         }
         // unwind the innermost exec level (shell tick nesting, P2c)
-        longjmp64_asm(&g_uctx[g_uctx_sp - 1], 1);
+        longjmp64_asm(&g_uctx[cpu][g_uctx_sp[cpu] - 1], 1);
         /* not reached */
 
     case SYS64_WRITE: {
@@ -429,6 +544,7 @@ extern "C" void sys64_dispatch(Sys64Regs* r){
             return;
         }
         const char* p = (const char*)ubuf;
+        serial_lock_acquire();
         for (uint64_t i = 0; i < cnt; i++){
             uint8_t ls;
             for (int w = 0; w < 20000; w++){
@@ -437,6 +553,7 @@ extern "C" void sys64_dispatch(Sys64Regs* r){
             }
             u64_outb(0x3F8, (uint8_t)p[i]);
         }
+        serial_lock_release();
         r->rax = cnt;
         return;
     }
@@ -465,13 +582,14 @@ extern "C" void sys64_dispatch(Sys64Regs* r){
 //  (called from fault_common when the saved CS has RPL == 3)
 // ---------------------------------------------------------------------
 extern "C" void user64_fault_exit(uint32_t vec){
-    g_exit_code = 0xF000 + (long)vec;
+    const int cpu = u64_cpu();
+    g_exit_code[cpu] = 0xF000 + (long)vec;
     u64_serial("[usys64] user fault vec=");
     u64_dec(vec);
     u64_serial(" -> exit code ");
-    u64_hex((uint64_t)g_exit_code);
+    u64_hex((uint64_t)g_exit_code[cpu]);
     u64_serial("\n");
-    longjmp64_asm(&g_uctx[g_uctx_sp - 1], 1);   // innermost exec level (P2c)
+    longjmp64_asm(&g_uctx[cpu][g_uctx_sp[cpu] - 1], 1); // this CPU's innermost
     /* not reached */
 }
 
@@ -480,8 +598,9 @@ extern "C" void user64_fault_exit(uint32_t vec){
 // reaps the slot when the tick returns anything but the yield sentinel.
 __attribute__((noreturn))
 extern "C" void user64_exit_request(long code){
-    g_exit_code = code;
-    longjmp64_asm(&g_uctx[g_uctx_sp - 1], 1);
+    const int cpu = u64_cpu();
+    g_exit_code[cpu] = code;
+    longjmp64_asm(&g_uctx[cpu][g_uctx_sp[cpu] - 1], 1);
     /* not reached */
 }
 
@@ -489,14 +608,19 @@ extern "C" void user64_exit_request(long code){
 //  Ring switch
 // ---------------------------------------------------------------------
 extern "C" long user64_exec(uint64_t entry, uint64_t stack_top){
-    if (g_uctx_sp >= UCTX_MAX){
+    const int cpu = u64_cpu();
+    if (g_uctx_sp[cpu] >= UCTX_MAX){
         u64_serial("[usys64] exec nesting overflow\n");
         return -1;
     }
-    const int my = g_uctx_sp++;         // LIFO slot (PKG_RUN nesting, P2c)
-    g_exit_code = -1;
-    const int v = setjmp64_asm(&g_uctx[my]);
+    const int my = g_uctx_sp[cpu]++;    // LIFO slot (PKG_RUN nesting, P2c)
+    g_exit_code[cpu] = -1;
+    const int v = setjmp64_asm(&g_uctx[cpu][my]);
     if (v == 0){
+        // Count the real ring switch on THIS CPU, immediately before iretq.
+        // Read by `smpstat`; the AP's value can only grow if an AP-owned
+        // process was executed by ap_sched_loop(), not by the BSP frame loop.
+        g_ring3_entries[cpu]++;
         // Build the iretq frame and drop to ring 3.  In 64-bit mode
         // DS/ES are ignored for data accesses, so only SS/CS need user
         // selectors.  IF stays 0 (the kernel is fully polled).
@@ -516,9 +640,9 @@ extern "C" long user64_exec(uint64_t entry, uint64_t stack_top){
         __builtin_unreachable();
     }
     // Unwound via SYS_EXIT / a scheduled YIELD (P2d) / a user fault.
-    g_uctx_sp--;                        // my slot is dead, pop it
+    g_uctx_sp[cpu]--;                   // my slot is dead, pop it
     if (v == 2) return -2;              // yield sentinel: process stays resident
-    return g_exit_code;
+    return g_exit_code[cpu];
 }
 
 // ---------------------------------------------------------------------

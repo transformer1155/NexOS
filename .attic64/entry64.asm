@@ -127,27 +127,36 @@ section .data
 align 16
 
 ; ---------------------------------------------------------------------
-;  64-bit TSS
+;  64-bit TSS, ONE PER CPU (MAX_CPUS = 8)
 ;  Layout (IA-32e):  reserved(8) rsp0 rsp1 rsp2 reserved(8) ist[7]
-;  reserved(8) reserved(2) iomap(2).  Total 108 bytes.
+;  reserved(8) reserved(2) iomap(2).  Total 108 bytes; each slot is padded
+;  to 112 bytes so every TSS base is 8-byte aligned.  The descriptor's
+;  limit stays 107 (the architectural 104-byte TSS starts 4 bytes into
+;  each slot -- see the historical note in kernel64.cpp::fault_ist_setup).
 ;
-;  ist[0] is the stack the CPU uses for exception vector 1 (IST=1).  The
-;  kernel patches it at boot with the address of a dedicated fault stack,
-;  so a fault taken while a PE's own stack is exhausted still lands on a
-;  known-good stack instead of double-faulting.
+;  Stage 5: user64 used to patch a single global TSS.RSP0.  With two CPUs
+;  in ring 3 that let the AP's syscall land on the BSP's kernel stack.
+;  Each CPU now loads its own TSS selector and its own RSP0.
 ; ---------------------------------------------------------------------
-align 16
-gdt64_tss:
-    dq 0                   ; reserved0
-    dq 0                   ; rsp0
+%define TSS64_STRIDE 112
+%macro TSS64_BODY 0
+    dq 0                   ; reserved0 (architectural bytes 0..7)
+    dq 0                   ; rsp0      (architectural bytes 8..15 -> +4)
     dq 0                   ; rsp1
     dq 0                   ; rsp2
     dq 0                   ; reserved1
-    dq 0                   ; ist[0]  <- fault stack (patched by the kernel)
+    dq 0                   ; ist[0]    (architectural +36, patched by kernel)
     dq 0, 0, 0, 0, 0, 0    ; ist[1..6]
     dq 0                   ; reserved2
     dw 0                   ; reserved3
     dw 0                   ; iomap base
+    dq 0                   ; pad to TSS64_STRIDE (8-byte base alignment)
+%endmacro
+align 16
+gdt64_tss:
+    %rep 8
+    TSS64_BODY
+    %endrep
 gdt64_tss_end:
 global gdt64_tss
 global gdt64_tss_end
@@ -159,16 +168,22 @@ gdt64:
     dq 0x00CF92000000FFFF       ; 0x10: 64-bit data (flat, G=1, D=1)
     dq 0x00CF9A000000FFFF       ; 0x18: 32-bit compat code (L=0, D=1)
     dq 0x00CF92000000FFFF       ; 0x20: 32-bit data (flat)
-    ; 0x28: 64-bit TSS descriptor (16 bytes).  Needed for IST.  The bytes
-    ;       are a zero placeholder; kernel64.cpp::gdt_install_tss() fills
-    ;       them at boot because NASM cannot encode the TSS base relocation
-    ;       (which spans the whole 16-byte descriptor).
+    ; 0x28: TSS0 (CPU0).  kernel64.cpp::gdt_install_tss() patches all
+    ;       descriptors at boot; NASM cannot encode the 64-bit base split
+    ;       across a 16-byte system descriptor.
 gdt64_tss_desc:
     dq 0
     dq 0
     ; --- ring-3 user segments (user64.cpp switches to these via iretq) ---
     dq 0x00AFFA000000FFFF       ; 0x38: user 64-bit code (L=1, DPL=3, exec/read)
     dq 0x00CFF2000000FFFF       ; 0x40: user data (DPL=3, RW)
+    ; 0x48..: TSS1..TSS7.  They MUST come after the user segments: the
+    ;         original 0x28 selector is ABI-fixed, and 0x38/0x40 are user
+    ;         code/data.  k64_tss_selector(cpu) mirrors this layout.
+    %rep 7
+    dq 0
+    dq 0
+    %endrep
 gdt64_end:
 global gdt64
 global gdt64_tss_desc
@@ -390,11 +405,19 @@ k64_irq_common:
     push rax                    ; [rsp+8]  = interrupted frame
     push rax                    ; [rsp]    = padding (keeps the 16 alignment)
     cld
-    call k64_irq_dispatch_c     ; handler + EOI live on the C side
+    call k64_irq_dispatch_c     ; handler + EOI live on the C side; returns alternate frame or 0
 
+    test rax, rax               ; non-zero = preempt to another process's frame
+    jz .no_preempt
+    ; rax holds the alternate frame pointer (points to that process's saved r15)
+    mov rsp, rax
+    jmp .restore_and_iret
+
+.no_preempt:
     add rsp, 8
     mov rsp, [rsp]              ; back onto the interrupted stack
 
+.restore_and_iret:
     pop r15
     pop r14
     pop r13
@@ -423,6 +446,113 @@ global irq_stub_spurious
 irq_stub_spurious:
     iretq
 
+; =====================================================================
+;  SMP IPI gates: vector 0x50 (reschedule) and 0x51 (TLB shootdown).
+; ---------------------------------------------------------------------
+;  These are LAPIC-generated interrupts, so they NEVER go through the
+;  8259A EOI path.  k64_ipi_dispatch_c() sends the LAPIC EOI itself.
+;
+;  Each CPU needs its own stack.  g_my_cpu is the logical index written by
+;  smp_impl64.cpp; the BSP is 0.  A per-CPU top table keeps the switch to
+;  two instructions and, unlike a shared stack, cannot be corrupted when
+;  both CPUs take an IPI at the same time.
+; =====================================================================
+%define SMP_MAX_CPUS 8
+%define SMP_IPI_STACK_SZ 4096
+
+extern k64_ipi_dispatch_c
+
+section .bss
+align 16
+k64_ipi_stacks:    resb SMP_MAX_CPUS * SMP_IPI_STACK_SZ
+
+section .data
+align 8
+global k64_ipi_stack_top
+k64_ipi_stack_top:
+%assign s 0
+%rep SMP_MAX_CPUS
+    dq k64_ipi_stacks + (s + 1) * SMP_IPI_STACK_SZ
+    %assign s s + 1
+%endrep
+
+%macro K64_IPI_STUB 1
+global ipi_stub_%1
+ipi_stub_%1:
+    push qword 0                ; dummy error code: uniform iret frame
+    push qword %1               ; vector number
+    jmp k64_ipi_common
+%endmacro
+
+section .text
+K64_IPI_STUB 80                 ; 0x50 SMP_RESCHED_IPI
+K64_IPI_STUB 81                 ; 0x51 SMP_TLB_IPI
+
+k64_ipi_common:
+    ; Same frame shape as k64_irq_common: r15..rax (120 bytes) were pushed,
+    ; then vector + dummy error code sit above them.
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov rbx, rsp                ; callee-saved across the C call
+    mov rdi, [rsp + 120]        ; vector -> arg0
+    inc qword [k64_ipi_dbg_entry]  ; gate-entry proof, independent of C dispatch
+
+    ; Select the stack by the LOCAL APIC id, which is per-CPU.  A single
+    ; shared g_my_cpu global is racy: the AP writes it and the BSP then
+    ; starts using the AP's stack too.
+    ; A bare [0xFEE00020] is a sign-extended 32-bit displacement in 64-bit
+    ; mode (0xFFFFFFFFFEE00020 -> #PF).  Materialize the full 64-bit address
+    ; in a register first.
+    mov rax, 0xFEE00020
+    mov eax, [rax]              ; LAPIC ID register (identity-mapped MMIO)
+    shr eax, 24
+    xor edx, edx
+    cmp eax, SMP_MAX_CPUS - 1
+    ja .ipi_stack0
+    mov edx, eax
+.ipi_stack0:
+    ; RIP-relative cannot carry an index register; identity mapping makes
+    ; the absolute table address safe here.
+    mov rax, k64_ipi_stack_top
+    mov rsp, [rax + rdx * 8]
+    and rsp, -16
+    mov rsi, rbx                ; frame pointer -> arg1
+    cld
+    call k64_ipi_dispatch_c     ; returns 0: resume interrupted context
+
+    mov rsp, rbx
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16                 ; drop pushed vector + dummy error code
+    iretq
+
 ; Gate addresses for kernel64.cpp::build_idt().  Index i == vector 32+i.
 section .data
 align 8
@@ -434,6 +564,13 @@ k64_irq_stub_table:
     %assign k64iv k64iv+1
 %endrep
 
+; IPI gates, indexed by (vector - 0x50).
+align 8
+global k64_ipi_stub_table
+k64_ipi_stub_table:
+    dq ipi_stub_80
+    dq ipi_stub_81
+
 extern k64_irq_dispatch_c
 
 section .bss
@@ -444,6 +581,8 @@ global k64_irq_dbg_entry
 global k64_irq_dbg_vec
 k64_irq_dbg_entry:  resq 1
 k64_irq_dbg_vec:    resq 1
+global k64_ipi_dbg_entry
+k64_ipi_dbg_entry:  resq 1
 
 section .text
 
@@ -529,3 +668,23 @@ longjmp64_asm:
     mov r15, [rdi+48]
     mov rax, rsi
     jmp [rdi+56]
+
+; ---------------------------------------------------------------------
+;  k64_ap_enter(rdi=stack_top, rsi=target, edx=cpu_index)
+;  Move an AP off the 4 KiB trampoline stack and onto its own kernel
+;  stack before it starts calling the scheduler / user64_exec.  RSP0 is
+;  deliberately NOT used here: the CPU loads RSP0 on every ring3 trap, so
+;  a scheduler loop living there would be overwritten by the next syscall.
+;  The target never returns; the hlt is only a tripwire.
+; ---------------------------------------------------------------------
+global k64_ap_enter
+k64_ap_enter:
+    ; rdi=stack top, rsi=target, edx=cpu idx.  The target is a normal C
+    ; function, so it expects its FIRST argument in rdi -- move idx there
+    ; before clobbering rdi with the stack pointer.
+    mov rcx, rdi
+    mov rdi, rdx
+    mov rsp, rcx
+    and rsp, -16
+    call rsi
+    hlt

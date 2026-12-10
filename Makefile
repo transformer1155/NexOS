@@ -474,7 +474,7 @@ $(BUILD)/drvirq_driver.o: drivers/drvirq_driver.c drivers/driver_contract.h | $(
 
 $(DRVIRQ_DRV): $(BUILD)/drvirq_driver.o | $(BUILD)
 	$(LD64) -m elf_x86_64 -r -o $@ $<
-	@echo "    drvirq.drv -> $@ (ELF64 ET_REL, claims IRQ0)"
+	@echo "    drvirq.drv -> $@ (ELF64 ET_REL, claims ISA IRQ1)"
 
 $(DRVIRQ_STAGED): $(DRVIRQ_DRV)
 	cp $(DRVIRQ_DRV) $@
@@ -796,7 +796,7 @@ $(SFS_DIR)/badptr: tools/badptr.S | $(SFS_DIR)
 	$(AS) $(ASFLAGS_ELF) tools/badptr.S -o $(BUILD)/badptr.o
 	$(LD) -m elf_i386 -static -Ttext=$(USERDEMO_TEXT) -o $(BUILD)/badptr.elf $(BUILD)/badptr.o
 	$(OBJCOPY) -O binary $(BUILD)/badptr.elf $@
-$(SFS_IMG): $(SFS_WILD) $(STUB_STAGED) $(FONTVEC_STAGED) $(DRVTEST_V1_STAGED) $(DRVTEST_V2_STAGED) $(DRVIRQ_STAGED) $(DOS_COM_STAGED) tools/sfs_gen.py tools/tex_pack.py $(SKILL_BCS) $(SFS_DIR)/userdemo $(BADPTR_BLOBS:%=$(SFS_DIR)/%) $(BADPTR64_BLOBS:%=$(SFS_DIR)/%) $(SFS_DIR)/hello.nex $(SFS_DIR)/apps.man $(SFS_DIR)/hello_win $(SFS_DIR)/hello_ring3 $(SFS_DIR)/monitor $(SFS_DIR)/about $(SFS_DIR)/desktop $(SFS_EXTRA_MEX) | $(BUILD)
+$(SFS_IMG): $(SFS_WILD) $(STUB_STAGED) $(FONTVEC_STAGED) $(DRVTEST_V1_STAGED) $(DRVTEST_V2_STAGED) $(DRVIRQ_STAGED) $(DOS_COM_STAGED) tools/sfs_gen.py tools/tex_pack.py $(SKILL_BCS) $(SFS_DIR)/userdemo $(BADPTR_BLOBS:%=$(SFS_DIR)/%) $(BADPTR64_BLOBS:%=$(SFS_DIR)/%) $(SFS_DIR)/hello.nex $(SFS_DIR)/apps.man $(SFS_DIR)/hello_win $(SFS_DIR)/hello_ring3 $(SFS_DIR)/monitor $(SFS_DIR)/about $(SFS_DIR)/desktop $(SFS_DIR)/calc $(SFS_DIR)/notepad $(SFS_DIR)/wifi $(SFS_DIR)/settings $(SFS_DIR)/files $(SFS_EXTRA_MEX) | $(BUILD)
 	$(PYTHON) tools/tex_pack.py
 	$(PYTHON) tools/sfs_gen.py $(SFS_DIR) $@
 
@@ -971,7 +971,7 @@ MON_CFLAGS64 := -x c -m64 -ffreestanding -fno-pic -fno-pie \
                 -fno-builtin -mcmodel=large -O2 -Wall -Wextra \
                 -I packages/payload_common
 define PKG_PAYLOAD_RULE
-$(SFS_DIR)/$(1): packages/apps/$(2)/payload/crt0.S packages/apps/$(2)/payload/$(3).c packages/payload_common/nexgfx.h | $(SFS_DIR)
+$(SFS_DIR)/$(1): packages/apps/$(2)/payload/crt0.S packages/apps/$(2)/payload/$(3).c packages/payload_common/nexgfx.h packages/payload_common/nexui.h | $(SFS_DIR)
 	$$(AS) $$(AS64FLAGS) $$< -o $$(BUILD)/$(3)_crt0.o
 	$$(CC) $$(MON_CFLAGS64) -c packages/apps/$(2)/payload/$(3).c -o $$(BUILD)/$(3).o
 	$$(LD) -m elf_x86_64 -static -nostdlib -Ttext=0x8000000000 \
@@ -984,6 +984,13 @@ endef
 $(eval $(call PKG_PAYLOAD_RULE,monitor,monitor,monitor))
 $(eval $(call PKG_PAYLOAD_RULE,about,about,about))
 $(eval $(call PKG_PAYLOAD_RULE,desktop,desktop,desktop))
+# P2e ordinary applications (same native ring-3 payload shape).
+$(eval $(call PKG_PAYLOAD_RULE,calc,calc,calc))
+$(eval $(call PKG_PAYLOAD_RULE,notepad,notepad,notepad))
+$(eval $(call PKG_PAYLOAD_RULE,wifi,wifi,wifi))
+# P2h system applications (file manager + settings panel).
+$(eval $(call PKG_PAYLOAD_RULE,files,files,files))
+$(eval $(call PKG_PAYLOAD_RULE,settings,settings,settings))
 
 $(SFS_DIR)/ring64ok: tools/ring64ok.S | $(SFS_DIR)
 	$(AS) $(AS64FLAGS) tools/ring64ok.S -o $(BUILD)/ring64ok.o
@@ -1764,8 +1771,13 @@ uefi-run: $(UEFI_IMG)
 		-drive format=raw,file=$(UEFI_IMG) -m 64M
 
 # ----- UEFI: automated headless test -----
+# Runs the Python driver rather than test_uefi.sh: the shell script hard-codes
+# /usr/share/OVMF/OVMF_CODE.fd, which does not exist on distributions that ship
+# only the 4 MiB split pair (OVMF_CODE_4M.fd + OVMF_VARS_4M.fd).  The driver
+# probes both layouts, and it asserts the kernel ANSWERS commands instead of
+# only checking that some boot log appeared.
 uefi-test: $(UEFI_IMG)
-	./test_uefi.sh $(UEFI_IMG)
+	$(PYTHON) tools/verify/test_uefi_boot.py $(UEFI_IMG)
 
 # ----- ISO: run in QEMU (BIOS mode, x86_64 for switch support) -----
 iso-run: $(ISO)
@@ -1923,6 +1935,9 @@ $(BUILD)/switch32to64.o: .attic64/switch32to64.asm $(BUILD)/kernel64.bin | $(BUI
 $(BUILD)/kernel64.o: .attic64/kernel64.cpp drivers/driver_contract.h font_vec.h Makefile | $(BUILD)
 	$(CC64) $(CXX64FLAGS) -Isrc/gui -DNEX_HEADLESS_STAGE=$(HEADLESS_STAGE) -DNEX_MODEL_LAZY=$(NEX_MODEL_LAZY) -Idrivers -DSFS_LBA_FROM_MAKEFILE=$(SFS_LBA) -c .attic64/kernel64.cpp -o $@
 
+$(BUILD)/kernel64_threads.o: .attic64/kernel64_threads.cpp .attic64/kernel64_threads.h | $(BUILD)
+	$(CC64) $(CXX64FLAGS) -c .attic64/kernel64_threads.cpp -o $@
+
 $(BUILD)/smp64.o: .attic64/smp64.cpp .attic64/smp64.h | $(BUILD)
 	$(CC64) $(CXX64FLAGS) -c .attic64/smp64.cpp -o $@
 
@@ -1934,8 +1949,8 @@ $(BUILD)/hda64.o: .attic64/hda64.cpp | $(BUILD)
 	$(CC64) $(CXX64FLAGS) -c .attic64/hda64.cpp -o $@
 
 # ring-3 (user mode) subsystem for the 64-bit kernel (user64.cpp)
-$(BUILD)/user64.o: .attic64/user64.cpp | $(BUILD)
-	$(CC64) $(CXX64FLAGS) -c .attic64/user64.cpp -o $@
+$(BUILD)/user64.o: .attic64/user64.cpp .attic64/smp64.h | $(BUILD)
+	$(CC64) $(CXX64FLAGS) -I.attic64 -c .attic64/user64.cpp -o $@
 
 # ---- AI modules (64-bit only; the 32-bit image has 420 B spare) ----------
 $(BUILD)/ai_config64.o: ai_config.cpp ai_config.h | $(BUILD)
@@ -2164,7 +2179,7 @@ plugin-core-breach: plugins/loader/plugin_core.cpp plugins/loader/plugin_core.h 
 # The 64-bit object list lives in ONE variable: the real link and the
 # strict re-link used by tools/check_k64_undefined.sh must never diverge,
 # otherwise the gate would validate a different binary than we ship.
-KERNEL64_OBJS := $(BUILD)/entry64.o $(BUILD)/switch64to32.o $(BUILD)/kernel64.o $(BUILD)/silent_telemetry64.o $(BUILD)/ai_engine64.o $(BUILD)/ai_plugin64.o $(BUILD)/kb64.o $(BUILD)/gguf64.o $(BUILD)/gguf_infer64.o $(BUILD)/memory_adapter64.o $(BUILD)/file_adapter64.o $(BUILD)/gguf_loader64.o $(BUILD)/knowledge_base64.o $(BUILD)/net64.o $(BUILD)/net_tls64.o $(BUILD)/tls_crypto64.o $(BUILD)/tls1364.o $(BUILD)/tls_x50964.o $(BUILD)/ai_config64.o $(BUILD)/ai_tooluse64.o $(BUILD)/ai_context64.o $(BUILD)/ai_usage64.o $(BUILD)/ai_kb64.o $(BUILD)/ai_redact64.o $(BUILD)/ai_coop64.o $(BUILD)/ai_market64.o $(BUILD)/distnet64.o $(BUILD)/gui64.o $(BUILD)/driver_loader64.o $(BUILD)/driver_elf64.o $(BUILD)/addrman64.o $(BUILD)/winloader64.o $(BUILD)/win32_64.o $(BUILD)/gdt64.o $(BUILD)/proc64.o $(BUILD)/vfs64.o $(BUILD)/perm64.o $(BUILD)/clr64.o $(BUILD)/osapi64.o $(BUILD)/nexos_compat64.o $(BUILD)/nexos_compat_asm64.o $(BUILD)/mforms64.o $(BUILD)/smp_impl64.o $(BUILD)/ap_trampoline.o $(BUILD)/systemalgo64.o $(BUILD)/hda64.o \
+KERNEL64_OBJS := $(BUILD)/entry64.o $(BUILD)/switch64to32.o $(BUILD)/kernel64.o $(BUILD)/kernel64_threads.o $(BUILD)/silent_telemetry64.o $(BUILD)/ai_engine64.o $(BUILD)/ai_plugin64.o $(BUILD)/kb64.o $(BUILD)/gguf64.o $(BUILD)/gguf_infer64.o $(BUILD)/memory_adapter64.o $(BUILD)/file_adapter64.o $(BUILD)/gguf_loader64.o $(BUILD)/knowledge_base64.o $(BUILD)/net64.o $(BUILD)/net_tls64.o $(BUILD)/tls_crypto64.o $(BUILD)/tls1364.o $(BUILD)/tls_x50964.o $(BUILD)/ai_config64.o $(BUILD)/ai_tooluse64.o $(BUILD)/ai_context64.o $(BUILD)/ai_usage64.o $(BUILD)/ai_kb64.o $(BUILD)/ai_redact64.o $(BUILD)/ai_coop64.o $(BUILD)/ai_market64.o $(BUILD)/distnet64.o $(BUILD)/gui64.o $(BUILD)/driver_loader64.o $(BUILD)/driver_elf64.o $(BUILD)/addrman64.o $(BUILD)/winloader64.o $(BUILD)/win32_64.o $(BUILD)/gdt64.o $(BUILD)/proc64.o $(BUILD)/vfs64.o $(BUILD)/perm64.o $(BUILD)/clr64.o $(BUILD)/osapi64.o $(BUILD)/nexos_compat64.o $(BUILD)/nexos_compat_asm64.o $(BUILD)/mforms64.o $(BUILD)/smp_impl64.o $(BUILD)/ap_trampoline.o $(BUILD)/systemalgo64.o $(BUILD)/hda64.o \
 	$(BUILD)/vmm64.o $(BUILD)/vnc_client64.o $(BUILD)/linux_manager64.o $(BUILD)/linux_guest_backend64.o $(BUILD)/svga64.o $(BUILD)/nexos_ai64.o $(BUILD)/gfx_engine64.o $(BUILD)/gfx_ime64.o $(BUILD)/ttf_render64.o $(BUILD)/user64.o \
 	$(BUILD)/font_engine.o $(BUILD)/font_config.o $(BUILD)/pkgmgr.o \
 	$(BUILD)/font_kernel_shim.o $(BUILD)/hb-ft.o
@@ -2192,10 +2207,16 @@ endif
 #  handlers + the synchronous package lifecycle.  It CONSUMES the
 #  Stage 22 ring-3 assets (gate / Sys64Regs / spaces) and owns none of
 #  them.  See include/nexos/abi_v1.h and docs/PACKAGE_REFACTOR_PLAN.md.
-KERNEL64_OBJS += $(BUILD)/pkgexec64.o
+KERNEL64_OBJS += $(BUILD)/pkgexec64.o $(BUILD)/sched_mlfq64.o $(BUILD)/sched_priority64.o
 
 $(BUILD)/pkgexec64.o: src/pkg/pkgexec.cpp src/pkg/pkgexec.h include/nexos/abi_v1.h ttf_render.h | $(BUILD)
-	$(CC64) $(CXX64FLAGS) -I src/pkg -I include -I . -c src/pkg/pkgexec.cpp -o $@
+	$(CC64) $(CXX64FLAGS) -I src -I src/pkg -I .attic64 -I include -I . -c src/pkg/pkgexec.cpp -o $@
+
+$(BUILD)/sched_mlfq64.o: src/sched_mlfq.cpp src/sched_mlfq.h | $(BUILD)
+	$(CC64) $(CXX64FLAGS) -I src -I src/pkg -I include -I . -c src/sched_mlfq.cpp -o $@
+
+$(BUILD)/sched_priority64.o: src/sched_priority.cpp src/sched_priority.h | $(BUILD)
+	$(CC64) $(CXX64FLAGS) -I src -I src/pkg -I include -I . -c src/sched_priority.cpp -o $@
 
 $(BUILD)/kernel64.elf: $(KERNEL64_OBJS) $(BUILD)/libfreetype.a $(BUILD)/libharfbuzz.a .attic64/linker64.ld | $(BUILD)
 	$(LD64) $(LDFLAGS64) -o $@ $(KERNEL64_OBJS) $(KERNEL64_LIBS)
@@ -2291,6 +2312,15 @@ $(BUILD)/hb-ft.o: $(VENDOR_DIR)/harfbuzz-$(HARFBUZZ_VER)/src/hb-ft.cc | $(BUILD)
 OBJCOPY64 ?= $(OBJCOPY)
 $(BUILD)/kernel64.bin: $(BUILD)/kernel64.elf check-k64 | $(BUILD)
 	$(OBJCOPY64) -O binary $< $@
+
+# ----- ZIP compression/decompression of kernel binary -----
+ZIP_TOOL := tools/zip_kernel.py
+
+$(BUILD)/kernel64.zip: $(BUILD)/kernel64.bin | $(BUILD)
+	$(PYTHON) $(ZIP_TOOL) compress $< $@
+
+$(BUILD)/kernel64.unzip: $(BUILD)/kernel64.zip | $(BUILD)
+	$(PYTHON) $(ZIP_TOOL) decompress $< $@
 
 
 

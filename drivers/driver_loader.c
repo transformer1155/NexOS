@@ -22,6 +22,9 @@
  * ==========================================================================*/
 #include "driver_contract.h"
 
+/* ---- external: driver signature verification (from proc.cpp) ------------ */
+extern int driver_verify_signature(const char* path);   /* C file: plain extern */
+
 /* ---- kernel services this file itself needs ------------------------------ */
 extern void* kmalloc(unsigned int size);
 extern void  kfree(void* ptr);
@@ -847,6 +850,14 @@ static DriverStatus load_staged(const char* path, DriverRec** out)
     DriverHeader* h = (DriverHeader*)base;
     st = validate_header(h, size);
     if (st != DRIVER_OK) { image_release(img, size); return st; }
+
+    /* ---- verify driver signature/magic ---- */
+    int sig_st = driver_verify_signature(path);
+    if (sig_st != DRIVER_OK) {
+        serial_puts("[DRIVER] signature verification failed\n");
+        image_release(img, size);
+        return sig_st;
+    }
 
     DriverRec* d = alloc_rec();
     if (!d) { image_release(img, size); return DRIVER_ERR_NO_SPACE; }

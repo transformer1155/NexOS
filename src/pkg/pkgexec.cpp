@@ -19,6 +19,9 @@
 //    source of truth (docs/PACKAGE_REFACTOR_PLAN.md section 3).
 // =====================================================================
 #include "pkgexec.h"
+#include "sched_mlfq.h"
+#include "sched_priority.h"
+#include "smp64.h"          // Stage 5: per-CPU runqueue placement
 #include "nexos/abi_v1.h"
 #include "ttf_render.h"   // open-source engine (stb_truetype) for title-bar text
 
@@ -29,6 +32,13 @@ extern "C" long user64_run_blob(const char* name);  // Stage 22 probe path, with
 extern "C" void* bigbuf_alloc(uint32_t size);    // PMM-backed large buffers
 extern "C" void  bigbuf_free(void* ptr);
 extern "C" void  bigbuf_stats(uint32_t* spans, uint32_t* pages);
+extern "C" const char* net_ip_str(void);   // net.cpp: real guest IPv4 string
+extern "C" int  kern_fs_size(const char* name);   // kernel64.cpp: SFS entry size
+extern "C" int  kern_fs_count(void);              // P2h: SFS entry count
+extern "C" int  kern_fs_name(int idx, char* out, int outlen);  // P2h: name
+// Per-process kernel stacks: kmalloc/kfree for 16 KiB stacks.
+extern "C" void* kmalloc(uint32_t size);
+extern "C" void  kfree(void* ptr);
 
 // ---------------------------------------------------------------------
 //  Local helpers (no libc in the kernel)
@@ -48,6 +58,56 @@ inline int px_eq(const char* a, const char* b){
 
 void px_puts(const char* s){ serial_puts(s); }
 void px_putdec(unsigned long v){ serial_puts_dec(v); }
+
+// ---- P2e: minimal CMOS RTC access (no libc / no io.h in this TU) ------
+inline uint8_t px_inb(uint16_t port){
+    uint8_t v;
+    __asm__ __volatile__("inb %%dx,%%al" : "=a"(v) : "d"((uint32_t)port));
+    return v;
+}
+inline void px_outb(uint16_t port, uint8_t val){
+    __asm__ __volatile__("outb %%al,%%dx" :: "a"(val), "d"((uint32_t)port));
+}
+static uint8_t cmos_bcd(uint8_t reg){
+    px_outb(0x70, reg);
+    uint8_t v = px_inb(0x71);
+    return (uint8_t)((v & 0x0F) + ((v >> 4) & 0x0F) * 10);
+}
+
+// ---- P2e: kernel-owned VIRTUAL WiFi link ------------------------------
+// There is no 802.11 adapter in QEMU/VBox.  These APs and the connect
+// handshake are an EMULATED service owned by the kernel, exactly like the
+// window server owns its decorations; `ip` is the real net.cpp address.
+// The UI labels it "WIFI EMU" so the emulation is never misrepresented.
+struct WifiState {
+    int      state;
+    int      rssi;
+    uint32_t channel;
+    uint32_t flags;
+    char     ssid[32];
+    int      connect_ticks;
+};
+static WifiState g_wifi = { NEX_WIFI_OFF, -45, 6, NEX_WIFI_AP_EMULATED, "", 0 };
+static const char* const WIFI_AP_SSID[2] = { "NEXOS-WIFI", "GUEST-NET" };
+static const int         WIFI_AP_RSSI[2] = { -42, -65 };
+
+static int wifi_known(const char* s, int n){
+    for (int k = 0; k < 2; k++){
+        const char* ap = WIFI_AP_SSID[k];
+        int i = 0;
+        while (i < n && ap[i] && ap[i] == s[i]) i++;
+        if (i == n && ap[i] == 0) return k;
+    }
+    return -1;
+}
+static void wifi_tick(void){
+    if (g_wifi.state != NEX_WIFI_CONNECTING) return;
+    if (++g_wifi.connect_ticks < 2) return;   // ~2 compositor frames
+    g_wifi.state = NEX_WIFI_CONNECTED;
+    px_puts("[K64-WIFI] linked ");
+    px_puts(g_wifi.ssid);
+    px_puts("\n");
+}
 
 // Capability NAME -> NEX_CAP_* bit (single table; manifest lists names).
 struct CapName { const char* name; uint32_t bit; };
@@ -105,7 +165,17 @@ struct PkgRow {
 PkgRow  g_reg[PKGEXEC_MAX_PACKAGES];
 int     g_reg_n     = 0;
 int     g_reg_ready = 0;
-PkgRow* g_current   = nullptr;   // synchronous model: at most one package runs
+// Stage 5: pkg_syscall runs on whichever CPU executes the ring-3 payload.
+// A single g_current let an AP's syscall attribute itself to the BSP's
+// package (or steal its caps).  Keep one current row per logical CPU; the
+// macro below makes every existing read/write CPU-local without touching
+// the dozens of syscall handlers that use the old name.
+static PkgRow* g_current_cpu[MAX_CPUS];
+static inline int pkg_current_cpu(void){
+    int c = cpu_index();
+    return (c >= 0 && c < MAX_CPUS) ? c : 0;
+}
+#define g_current (g_current_cpu[pkg_current_cpu()])
 
 // ---- P2d scheduler state (read by pkg_syscall's PROC_MODE/PROC_EXIT and
 //  pkgexec_run; the tick + launch live below, next to user64_res_*) -------
@@ -115,14 +185,38 @@ struct SchedProc {
     int       slot;                        // user64 resident slot
     PkgRow*   row;                         // registry row (caps/id)
     uint32_t  ticks;                       // diagnostics
+    // Per-process kernel stack for preemption.  When a process is running,
+    // TSS.RSP0 points to its stack top.  The IRQ entry stub (entry64.asm)
+    // saves the interrupted context on THAT stack; a preemptive tick returns
+    // a different frame pointer, causing the asm to iretq into the new process.
+    uint64_t  kstack_base;                 // allocated base (for free)
+    uint64_t  kstack_top;                  // 16-byte aligned top (RSP0 value)
+    // Preemptive context: saved by the IRQ entry stub when this process is
+    // interrupted.  Points to the PreemptCtx on this process's kernel stack.
+    uint64_t  preempt_ctx_ptr;             // valid after first interrupt
+    int       cpu;                         // Stage 5: owning runqueue, -1 = none
 };
 static SchedProc g_sched[SCHED_MAX];
+
+// Preemptive scheduler state (P3a)
+static int g_preempt_current = -1;        // index in g_sched of running process, -1 = none
+static int g_preempt_next_idx = -1;       // next process to run (round-robin)
 
 static SchedProc* sched_of_current(void){
     if (!g_current) return nullptr;
     for (int i = 0; i < SCHED_MAX; i++)
         if (g_sched[i].used && g_sched[i].row == g_current) return &g_sched[i];
     return nullptr;
+}
+
+// Select the next runnable process in round-robin order, starting after 'after_idx'.
+// Returns index in g_sched, or -1 if none runnable.
+static int sched_pick_next(int after_idx){
+    for (int offset = 1; offset <= SCHED_MAX; offset++) {
+        int idx = (after_idx + offset) % SCHED_MAX;
+        if (g_sched[idx].used) return idx;
+    }
+    return -1;
 }
 
 // pkgexec_run() (below) launches through the scheduler; the definition
@@ -269,6 +363,8 @@ struct WinsrvWin {
     int       w, h, pitch;
     int       x, y;               // position on screen (cascade placement)
     int       visible;
+    int       minimized;          // P2g: hidden by the taskbar, still alive
+    int       desktop;            // P2e: virtual desktop 0..NEX_DESKTOP_COUNT-1
     int       dirty;              // surface changed since the last blit
                                   // (informational: the composite is
                                   // unconditional, see winsrv_composite)
@@ -291,6 +387,12 @@ WinsrvWin g_win[WINSRV_MAX_WINDOWS];
 int       g_win_n   = 0;        // windows are compacted; index = z-order
 int       g_focus   = -1;       // index into g_win, or -1
 int       g_next_handle = 1;    // handles are ids, not slots
+
+// P2e: a window belongs to ONE virtual desktop.  Only the active desktop
+// is composited and hit-tested; a switch remembers each desktop's focus
+// as a STABLE handle (indices move when windows are compacted).
+static int g_active_desktop = 0;
+static int g_desktop_focus[NEX_DESKTOP_COUNT] = { -1, -1, -1, -1 };
 
 // Handles must survive compaction.  w_destroy() shifts the record array
 // down, so a handle that was "index + 1" silently starts naming a
@@ -358,6 +460,12 @@ void w_ev_push(WinsrvWin& w, uint32_t type, int a, int b, int c){
     e.seq++; e.pad = 0; e.ts_ms = 0;
     w.ev_tail = next;
 }
+
+// P2e/P2g cross-TU winsrv functions (desktop get/set, window desktop
+// move, taskbar minimize/restore) live at GLOBAL scope right after
+// w_raise() below: gui_legacy.cpp and kernel64.cpp reference them through
+// extern "C", so anonymous-namespace (internal) linkage would break the
+// kernel link.
 
 void w_destroy(int idx){
     if (idx < 0 || idx >= g_win_n) return;
@@ -490,6 +598,137 @@ void w_raise(int idx){
     // the record's index changed; the caller must re-derive it
 }
 
+// ---- P2e: virtual desktops (GLOBAL: cross-TU extern "C" targets) ------
+extern "C" int winsrv_desktop_get(void){ return g_active_desktop; }
+
+extern "C" int winsrv_desktop_set(int d){
+    if (d < 0 || d >= NEX_DESKTOP_COUNT) return -(int)NEX_ERANGE;
+    if (d == g_active_desktop) return d;
+    if (g_focus >= 0 && g_focus < g_win_n)
+        g_desktop_focus[g_active_desktop] = g_win[g_focus].handle;
+    g_active_desktop = d;
+    g_focus = -1;
+    WinsrvWin* back = w_by_handle(g_desktop_focus[d]);
+    if (back) g_focus = (int)(back - g_win);
+    // Force a full root repaint on the next composite so pixels from the
+    // desktop we just left cannot survive underneath the new one.
+    if (g_root.live){
+        g_root.dx0 = 0; g_root.dy0 = 0;
+        g_root.dx1 = g_root.w; g_root.dy1 = g_root.h;
+    }
+    px_puts("[K64-WINSRV] desktop -> ");
+    px_putdec((unsigned long)d);
+    px_puts("\n");
+    return d;
+}
+
+// Move one of the caller's windows to another desktop (0..3).
+extern "C" int winsrv_set_window_desktop(int handle, int d){
+    if (d < 0 || d >= NEX_DESKTOP_COUNT) return -(int)NEX_ERANGE;
+    WinsrvWin* wp = w_by_handle(handle);
+    if (!wp) return -(int)NEX_ESTALE;
+    wp->desktop = d;
+    if (d != g_active_desktop && w_by_handle(g_desktop_focus[d]) == 0)
+        g_desktop_focus[d] = 0;
+    if (g_focus >= 0 && g_focus < g_win_n && &g_win[g_focus] == wp &&
+        d != g_active_desktop) g_focus = -1;
+    px_puts("[K64-WINSRV] win ");
+    px_putdec((unsigned long)wp->handle);
+    px_puts(" -> desktop ");
+    px_putdec((unsigned long)d);
+    px_puts("\n");
+    return 0;
+}
+
+// ---- P2g: taskbar minimize / restore (GLOBAL: kernel64 + gui_legacy) --
+// A minimized window stays fully alive (surface, event ring, owner) and
+// keeps its taskbar button.  Only `visible` is cleared, which is the
+// single flag the compositor and hit-test already honour.  This avoids
+// a second "hidden" concept leaking into those paths.
+extern "C" int winsrv_minimize(int handle){
+    WinsrvWin* wp = w_by_handle(handle);
+    if (!wp) return -(int)NEX_ESTALE;
+    if (!wp->minimized){
+        wp->minimized = 1;
+        wp->visible   = 0;
+        int idx = (int)(wp - g_win);
+        if (g_focus == idx){
+            // Hand focus to the topmost other visible window on the same
+            // desktop; remember it by STABLE handle for desktop switches.
+            g_focus = -1;
+            for (int i = g_win_n - 1; i >= 0; i--){
+                if (i != idx && g_win[i].visible && !g_win[i].minimized &&
+                    g_win[i].desktop == wp->desktop){ g_focus = i; break; }
+            }
+            g_desktop_focus[wp->desktop] =
+                (g_focus >= 0) ? g_win[g_focus].handle : -1;
+        }
+        px_puts("[K64-WINSRV] minimize win ");
+        px_putdec((unsigned long)wp->handle);
+        px_puts("\n");
+    }
+    return 0;
+}
+
+extern "C" int winsrv_restore(int handle){
+    WinsrvWin* wp = w_by_handle(handle);
+    if (!wp) return -(int)NEX_ESTALE;
+    int was_min = wp->minimized;
+    wp->minimized = 0;
+    wp->visible   = 1;
+    int target = wp->desktop;
+    if (target != g_active_desktop){
+        int r = winsrv_desktop_set(target);
+        if (r < 0) return r;
+        wp = w_by_handle(handle);            // desktop switch may re-sort
+        if (!wp) return -(int)NEX_ESTALE;
+    }
+    int idx = (int)(wp - g_win);
+    int handle_saved = wp->handle;           // w_raise shifts records: save it
+    w_raise(idx);                            // compaction: idx moves to top
+    g_focus = g_win_n - 1;
+    g_desktop_focus[target] = handle_saved;
+    if (was_min){
+        px_puts("[K64-WINSRV] restore win ");
+        px_putdec((unsigned long)handle_saved);
+        px_puts(" desktop ");
+        px_putdec((unsigned long)target);
+        px_puts("\n");
+    }
+    return 0;
+}
+
+// SHELL-side close (taskbar CLOSE item).  `winsrv_close_owned` is the
+// package-wide reclaim `pkgs close` uses; this is the single-window twin
+// the shell needs, and it deliberately works on ANY owner because a
+// taskbar button must be able to close the app it names.
+//
+// Focus bookkeeping is the subtle part: w_destroy() compacts the record
+// array (so it fixes the g_focus INDEX), but g_desktop_focus stores a
+// STABLE handle.  If the closed window was a desktop's remembered focus,
+// that handle would dangle and winsrv_desktop_set() would later look it
+// up, find nothing, and leave the desktop focusless.  Re-derive it here.
+extern "C" int winsrv_close_handle(int handle){
+    WinsrvWin* wp = w_by_handle(handle);
+    if (!wp) return -(int)NEX_ESTALE;
+    int desktop = wp->desktop;
+    px_puts("[K64-WINSRV] close win ");
+    px_putdec((unsigned long)handle);
+    px_puts(" (");
+    px_puts(wp->title);
+    px_puts(")\n");
+    w_destroy((int)(wp - g_win));
+    if (g_desktop_focus[desktop] == handle){
+        g_desktop_focus[desktop] = -1;
+        for (int i = g_win_n - 1; i >= 0; i--)
+            if (g_win[i].desktop == desktop && g_win[i].visible){
+                g_desktop_focus[desktop] = g_win[i].handle;
+                break;
+            }
+    }
+    return 0;
+}
+
 // Close every window a package owns and report how many went away.  Used by
 // `pkgs close <id>`; the package-side path is WIN_DESTROY.  Without this the
 // only way to get rid of a window was to run the same package again, because
@@ -546,7 +785,10 @@ extern "C" int winsrv_composite(uint32_t* backbuffer, int fbw, int fbh,
         // returned, package painted, screen clean).  One row copy of a
         // 420x280 surface is cheap next to the full-screen repaint that
         // just wiped it.
-        if (!w.visible || !w.px) continue;
+        // P2e: a window on another virtual desktop is not composited at
+        // all -- the root surface repaints the full screen first, so
+        // hiding it here hides it for good (no stale pixels).
+        if (!w.visible || !w.px || w.desktop != g_active_desktop) continue;
         int focused = (i == g_focus);
         // ---- frame: border + title bar (drawn by the kernel, P2) -------
         int fx0 = fr_x0(w), fy0 = fr_y0(w);
@@ -602,11 +844,53 @@ extern "C" int winsrv_composite(uint32_t* backbuffer, int fbw, int fbh,
 extern "C" int winsrv_hit(int x, int y){
     for (int i = g_win_n - 1; i >= 0; i--){    // topmost first (newest)
         WinsrvWin& w = g_win[i];
-        if (!w.visible) continue;
+        if (!w.visible || w.desktop != g_active_desktop) continue;
         if (in_rect(x, y, fr_x0(w), fr_y0(w), fr_x1(w), fr_y1(w))) return i;
     }
     return -1;
 }
+
+// P2g: the bottom 40 px of the screen is SHELL chrome (TASKBAR_H in
+// packages/apps/desktop: start button, task buttons, minimize keys, tray).
+// A package window parked there would swallow every press on those buttons,
+// so presses inside the strip are routed to the shell's root queue.
+#define WINSRV_TASKBAR_H 40
+extern "C" int winsrv_taskbar_hit(int x, int y){
+    if (!g_root.live || g_root.h <= 0) return 0;
+    if (y < 0 || x < 0) return 0;
+    return y >= g_root.h - WINSRV_TASKBAR_H;
+}
+
+// ...EXCEPT a window's own title bar and close button.  Those are the only
+// ways to grab or kill a window, and window placement is NOT clamped above
+// the strip, so a window dragged into the last 40 rows is reachable there.
+// If the strip also claimed chrome, such a window could never be moved or
+// closed again -- a worse trap than the button click it was preventing.
+static int winsrv_chrome_hit(int x, int y){
+    int i = winsrv_hit(x, y);
+    if (i < 0) return 0;
+    WinsrvWin& w = g_win[i];
+    if (y >= w.y) return 0;                       // content / bottom border
+    if (in_rect(x, y, cb_x0(w), cb_y0(w), cb_x0(w) + 14, cb_y0(w) + 14))
+        return 1;                                 // close button
+    return 1;                                     // title bar
+}
+
+// Route one INPUT point: a window index, or -1 when the SHELL owns it.
+// winsrv_hit() stays pure geometry for the compositor, focus and drag.
+static int winsrv_hit_for_input(int x, int y){
+    if (winsrv_taskbar_hit(x, y) && !winsrv_chrome_hit(x, y)) return -1;
+    return winsrv_hit(x, y);
+}
+
+// NOT YET APPLIED: PLACEMENT is deliberately left unclamped.  Keeping the
+// strip reserved for input is what makes the taskbar buttons work, and it
+// is reversible; clamping content_y to root.h - WINSRV_TASKBAR_H -
+// WINSRV_BW - w.h (in winsrv_motion, WIN_MOVE and the WIN_CREATE cascade)
+// would move every existing placement, and tools/pkg/test_winsrv.py anchors
+// its drag assertion (700,420) plus its decoration pixel regions to today's
+// free-for-all.  Re-anchoring that suite is its own reviewed change --
+// see channel M-031.
 
 // ---- P2d: title-bar drag ------------------------------------------------
 //  A press on a window's title bar (not the close button) arms a drag:
@@ -663,7 +947,9 @@ extern "C" int winsrv_motion(int x, int y, int left){
     // Not dragging: pointer motion over a visible window is delivered to
     // that window's queue as NEX_EV_MOUSE_MOVE (window coordinates, same
     // convention as the button events); a miss goes to the root queue.
-    int idx = winsrv_hit(x, y);
+    // P2g: motion in the taskbar strip is a hover over SHELL chrome, so it
+    // takes the root route even when a window is parked there.
+    int idx = winsrv_hit_for_input(x, y);
     if (idx >= 0){
         WinsrvWin& w = g_win[idx];
         w_ev_push(w, NEX_EV_MOUSE_MOVE, x - w.x, y - w.y, 0);
@@ -673,7 +959,33 @@ extern "C" int winsrv_motion(int x, int y, int left){
     return 0;
 }
 
+// P2f: right-button presses are delivered with c=NEX_MOUSE_RIGHT and do
+// NOT raise/focus/drag -- a context menu must open under the pointer the
+// user actually clicked, not under a window that jumped to the top.
+// Left-button behavior is untouched: winsrv_mouse() stays 3-arg and is
+// the wrapper every older caller and the drag test door use.
+extern "C" void winsrv_mouse_button(int x, int y, int down, int right);
+
 extern "C" void winsrv_mouse(int x, int y, int down){
+    winsrv_mouse_button(x, y, down, 0);
+}
+
+extern "C" void winsrv_mouse_button(int x, int y, int down, int right){
+    // P2g: the taskbar strip is shell chrome, so a press there goes to the
+    // SHELL's root queue even if a package window is parked there -- the
+    // minimize keys and the task menu must stay reachable.
+    //
+    // WINDOW CHROME IS EXEMPT.  The title bar and close button are the only
+    // ways to move or kill a window; if the strip swallowed them, a window
+    // dragged down into the last 40 rows could never be grabbed or closed
+    // again (placement is not clamped, so that is reachable).  Reserving
+    // chrome would be a worse trap than the click it prevents.
+    if (down && winsrv_taskbar_hit(x, y) && !winsrv_chrome_hit(x, y)){
+        if (g_root.live)
+            root_ev_push(NEX_EV_MOUSE_DOWN, x, y,
+                         right ? NEX_MOUSE_RIGHT : NEX_MOUSE_LEFT);
+        return;
+    }
     int idx = winsrv_hit(x, y);
     if (idx < 0){
         // Missed every window frame: the event belongs to the desktop.
@@ -682,11 +994,23 @@ extern "C" void winsrv_mouse(int x, int y, int down){
         // raw event through their own path).
         if (g_root.live){
             root_ev_push(down ? NEX_EV_MOUSE_DOWN : NEX_EV_MOUSE_UP,
-                         x, y, 0);
+                         x, y, right ? NEX_MOUSE_RIGHT : NEX_MOUSE_LEFT);
         }
         return;
     }
     WinsrvWin& w = g_win[idx];
+    if (right){
+        if (!down) return;               // menus dismiss on the DOWN
+        w_ev_push(w, NEX_EV_MOUSE_DOWN, x - w.x, y - w.y, NEX_MOUSE_RIGHT);
+        px_puts("[K64-WINSRV] rclick win ");
+        px_putdec((unsigned long)w.handle);
+        px_puts(" at ");
+        px_putdec((unsigned long)x);
+        px_puts(",");
+        px_putdec((unsigned long)y);
+        px_puts("\n");
+        return;
+    }
     if (down){
         // close button: highest priority inside the frame; works even
         // after the payload exited (a window outlives its package)
@@ -720,7 +1044,8 @@ extern "C" void winsrv_mouse(int x, int y, int down){
         // An active drag owns the release even outside the window frame
         // (the window can be under the cursor when the gesture ends).
         if (g_drag.active){ drag_finish(w_by_handle(g_drag.handle)); return; }
-        if (g_focus < 0 || g_focus >= g_win_n) return;
+        if (g_focus < 0 || g_focus >= g_win_n ||
+            g_win[g_focus].desktop != g_active_desktop) return;
         WinsrvWin& w2 = g_win[g_focus];
         if (!in_rect(x, y, w2.x, w2.y, w2.x + w2.w, w2.y + w2.h)) return;
         w_ev_push(w2, NEX_EV_MOUSE_UP, x - w2.x, y - w2.y, 0);
@@ -748,7 +1073,8 @@ extern "C" int winsrv_drag_test(int handle, int x, int y){
 }
 
 extern "C" int winsrv_key(char ch){
-    if (g_focus < 0 || g_focus >= g_win_n){
+    if (g_focus < 0 || g_focus >= g_win_n ||
+        g_win[g_focus].desktop != g_active_desktop){
         // No focused window: with the ring-3 shell the keyboard goes to
         // the desktop (hotkeys like the package launcher digits).
         if (g_root.live){
@@ -836,6 +1162,26 @@ extern "C" void pkgexec_init(void){
 }
 
 int pkgexec_count(void){ return g_reg_n; }
+
+// Diagnostics for the Stage 5 per-CPU proof.  `pkgcur <cpu> <id>` on the
+// serial console sets one CPU's current row without running a payload; the
+// smpstat line then shows that CPU0 and CPU1 hold different rows.  Real
+// syscalls still set g_current from the CPU that executes user64_exec --
+// this setter only makes the isolation observable from a headless console.
+extern "C" const char* pkgexec_current_id(int cpu){
+    if (cpu < 0 || cpu >= MAX_CPUS) return "-";
+    PkgRow* r = g_current_cpu[cpu];
+    return (r && r->id[0]) ? r->id : "-";
+}
+extern "C" int pkgexec_set_current(int cpu, const char* id){
+    if (cpu < 0 || cpu >= MAX_CPUS || !id) return -1;
+    if (!g_reg_ready) pkgexec_init();
+    if (!id[0] || id[0] == '-'){ g_current_cpu[cpu] = nullptr; return 0; }
+    for (int i = 0; i < g_reg_n; i++){
+        if (px_eq(id, g_reg[i].id)){ g_current_cpu[cpu] = &g_reg[i]; return 0; }
+    }
+    return -1;
+}
 
 int pkgexec_list(PkgExecInfo* out, int max){
     if (!out || max <= 0) return 0;
@@ -973,12 +1319,73 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
 
     switch (nr){
 
+    case NEX_SYS_FS_READ: {                   // 0x0141, P2h
+        // Flat-name read from the SFS volume.  NOT fd-based: the v1 ABI
+        // sketch promised fd semantics, but the kernel's only volume is a
+        // read-only flat directory and every caller (file manager, text
+        // viewer) wants "read this whole file".  Cap at 8 KiB per call.
+        if (a0 < USER_BASE64 || a0 >= USER_LIMIT64) return -(int64_t)NEX_EFAULT;
+        if (a1 < USER_BASE64 || a1 >= USER_LIMIT64) return -(int64_t)NEX_EFAULT;
+        const char* name = (const char*)(uintptr_t)a0;
+        int len = 0;
+        while (len < 64 && name[len]) len++;       // SFS names are <= 20
+        if (len <= 0 || len >= 64) return -(int64_t)NEX_EINVAL;
+        if ((int)a2 <= 0 || (int)a2 > 8192) return -(int64_t)NEX_EINVAL;
+        // copy the name into kernel memory first: kern_fs_read walks the
+        // directory with the SAME user window mapped, but a plain copy is
+        // cheaper to reason about than cross-space reads
+        char kname[64];
+        for (int i = 0; i <= len; i++) kname[i] = name[i];
+        static unsigned char kbuf[8192];
+        int r = kern_fs_read(kname, kbuf, (int)a2);
+        if (r <= 0) return r;                      // 0 = not found / empty
+        unsigned char* ub = (unsigned char*)(uintptr_t)a1;
+        for (int i = 0; i < r; i++) ub[i] = kbuf[i];
+        return r;
+    }
+
+    case NEX_SYS_FS_LIST: {                   // 0x0145, P2h
+        // a0 = user NexFileInfo*, a1 = max rows -> entry count.  The SFS
+        // volume is one flat directory, so no path argument and no
+        // recursion: every non-empty entry is a row.  SHELL cap only --
+        // the file manager is a system tool, not a sandbox escape hatch
+        // (it exposes NAMES and SIZES, and FS_READ stays available to any
+        // FS_READ-capable package).
+        if (!(g_current->caps & NEX_CAP_SHELL)) return -(int64_t)NEX_EPERM;
+        int max = (int)a1;
+        if (max < 0) return -(int64_t)NEX_EINVAL;
+        // max == 0 is a COUNT-ONLY probe (the Settings panel shows the
+        // volume file count without copying rows): return the unclamped
+        // total, touch no user memory.
+        if (max == 0) return kern_fs_count();
+        if (max > 64) max = 64;
+        const uint64_t bytes = (uint64_t)max * sizeof(NexFileInfo);
+        if (a0 < USER_BASE64 || a0 + bytes > USER_LIMIT64)
+            return -(int64_t)NEX_EFAULT;
+        NexFileInfo* out = (NexFileInfo*)(uintptr_t)a0;
+        int total = kern_fs_count();
+        if (total > max) total = max;
+        for (int i = 0; i < total; i++){
+            char kname[24];
+            if (kern_fs_name(i, kname, (int)sizeof(kname)) < 0) break;
+            NexFileInfo& d = out[i];
+            int k = 0;
+            for (; k < 23 && kname[k]; k++) d.name[k] = kname[k];
+            for (; k < 24; k++) d.name[k] = 0;
+            d.size = (uint32_t)kern_fs_size(kname);
+            d.pad  = 0;
+        }
+        return total;
+    }
+
     case NEX_SYS_PKG_LIST: {                  // 0x0170
         // a0 = user array of NexPkgInfo, a1 = max entries.
         if (!(g_current->caps & NEX_CAP_PKG_LIST)) return -(int64_t)NEX_EPERM;
         int max = (int)a1;
         if (max <= 0) return 0;
-        if (max > 8) max = 8;                 //失控保护: one page of structs
+        // P2e: 16 * 176 B = 2816 B, still under one page.  The old cap of
+        // 8 hid the new desktop applications from the shell's icon grid.
+        if (max > 16) max = 16;
         uint64_t lo = a0;
         uint64_t span = (uint64_t)max * sizeof(NexPkgInfo);
         if (lo < USER_BASE64 || span > 4096 || lo + span > USER_LIMIT64){
@@ -1010,19 +1417,56 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
     // ---- windows / surfaces / events (winsrv, P1b) --------------------
     case NEX_SYS_WIN_CREATE: {                // 0x0120
         // a0 = title (user ptr), a1 = (h<<16)|w.  Capability: GUI_WINDOW.
-        if (!(g_current->caps & NEX_CAP_GUI_WINDOW))
+        px_puts("[K64-WINSRV] WIN_CREATE entry\n");
+        if (!g_current){
+            px_puts("[K64-WINSRV] WIN_CREATE: g_current is NULL\n");
             return -(int64_t)NEX_EPERM;
+        }
+        px_puts("[K64-WINSRV] WIN_CREATE: caps=0x");
+        // Print caps as hex digits
+        uint32_t c = g_current->caps;
+        for (int j = 7; j >= 0; j--){
+            unsigned nib = (c >> (j * 4)) & 0xF;
+            char ch = (nib < 10) ? '0' + nib : 'A' + (nib - 10);
+            char s[2] = {ch, 0};
+            px_puts(s);
+        }
+        px_puts("\n");
+        if (!(g_current->caps & NEX_CAP_GUI_WINDOW)){
+            px_puts("[K64-WINSRV] WIN_CREATE: no GUI_WINDOW\n");
+            return -(int64_t)NEX_EPERM;
+        }
         int w = (int)(a1 & 0xFFFF);
         int h = (int)((a1 >> 16) & 0xFFFF);
-        if (w <= 0 || h <= 0 || w > 4096 || h > 4096)
+        if (w <= 0 || h <= 0 || w > 4096 || h > 4096){
+            px_puts("[K64-WINSRV] WIN_CREATE: bad size w=");
+            px_putdec((unsigned long)w); px_puts(" h="); px_putdec((unsigned long)h);
+            px_puts("\n");
             return -(int64_t)NEX_EINVAL;
+        }
         uint64_t len = (uint64_t)w * (uint64_t)h * 4u;
-        if (len > (1u << 20)) return -(int64_t)NEX_ERANGE;  // 1 MiB cap
+        if (len > (1u << 20)){
+            px_puts("[K64-WINSRV] WIN_CREATE: size too large\n");
+            return -(int64_t)NEX_ERANGE;  // 1 MiB cap
+        }
         uint64_t tlo = a0;
+        px_puts("[K64-WINSRV] WIN_CREATE: tlo="); px_putdec((unsigned long)tlo);
+        px_puts(" BASE="); px_putdec((unsigned long)USER_BASE64);
+        px_puts(" LIMIT="); px_putdec((unsigned long)USER_LIMIT64);
+        px_puts(" TITLE_MAX="); px_putdec((unsigned long)WINSRV_TITLE_MAX);
+        px_puts("\n");
         if (tlo < USER_BASE64 ||
-            tlo + WINSRV_TITLE_MAX > USER_LIMIT64)
+            tlo + WINSRV_TITLE_MAX > USER_LIMIT64){
+            px_puts("[K64-WINSRV] WIN_CREATE: bad title ptr tlo=");
+            px_putdec((unsigned long)tlo);
+            px_puts(" limit="); px_putdec((unsigned long)USER_LIMIT64);
+            px_puts("\n");
             return -(int64_t)NEX_EFAULT;
-        if (g_win_n >= WINSRV_MAX_WINDOWS) return -(int64_t)NEX_EAGAIN;
+        }
+        if (g_win_n >= WINSRV_MAX_WINDOWS){
+            px_puts("[K64-WINSRV] WIN_CREATE: too many windows\n");
+            return -(int64_t)NEX_EAGAIN;
+        }
         uint32_t* px = (uint32_t*)bigbuf_alloc((uint32_t)len);
         if (!px) return -(int64_t)NEX_ENOMEM;
         for (uint64_t i = 0; i < len / 4; i++) px[i] = 0x002A2A2Au;
@@ -1039,7 +1483,8 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         // close button
         if (nw.y < WINSRV_TB + 2) nw.y = WINSRV_TB + 2;
         if (nw.x < WINSRV_BW) nw.x = WINSRV_BW;
-        nw.visible = 1; nw.dirty = 1;
+        nw.visible = 1; nw.minimized = 0; nw.dirty = 1;
+        nw.desktop = g_active_desktop;   // P2e: born on the active desktop
         nw.ev_head = nw.ev_tail = 0;
         px_copy(nw.title, (const char*)(uintptr_t)tlo, sizeof(nw.title));
         px_copy(nw.owner, g_current->id, sizeof(nw.owner));
@@ -1316,9 +1761,248 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         return 0;
     }
 
+    // ---- P2e: clock / virtual desktops / virtual WiFi -----------------
+    case NEX_SYS_TIME: {                      // 0x0131
+        if (a0 < USER_BASE64 || a0 + sizeof(NexTime) > USER_LIMIT64)
+            return -(int64_t)NEX_EFAULT;
+        NexTime* t = (NexTime*)(uintptr_t)a0;
+        unsigned c = cmos_bcd(0x32);                // century, if implemented
+        if (c < 20 || c > 30) c = 20;               // QEMU leaves this at 0
+        t->year    = 1900u + c * 100u + cmos_bcd(0x09);
+        t->month   = cmos_bcd(0x08);
+        t->day     = cmos_bcd(0x07);
+        t->hour    = cmos_bcd(0x04);
+        t->minute  = cmos_bcd(0x02);
+        t->second  = cmos_bcd(0x00);
+        t->weekday = cmos_bcd(0x06);
+        t->pad     = 0;
+        return 0;
+    }
+
+    case NEX_SYS_DESKTOP_GET:                 // 0x0132
+        return (int64_t)winsrv_desktop_get();
+
+    case NEX_SYS_DESKTOP_SET:                 // 0x0133, shell only
+        if (!(g_current->caps & NEX_CAP_SHELL)) return -(int64_t)NEX_EPERM;
+        return (int64_t)winsrv_desktop_set((int)a0);
+
+    case NEX_SYS_WIN_SET_DESKTOP: {           // 0x0135
+        if (!(g_current->caps & NEX_CAP_GUI_WINDOW)) return -(int64_t)NEX_EPERM;
+        WinsrvWin* wp = w_by_handle((int)a0);
+        if (!wp) return -(int64_t)NEX_ESTALE;
+        if (!px_eq(wp->owner, g_current->id)) return -(int64_t)NEX_EPERM;
+        return (int64_t)winsrv_set_window_desktop((int)a0, (int)a1);
+    }
+
+    case NEX_SYS_WIN_LIST: {                  // 0x0136, shell only
+        // a0 = user NexWinInfo*, a1 = max rows -> live window count.
+        // The shell uses this to draw taskbar buttons; only the shell
+        // (the one package with NEX_CAP_SHELL) may enumerate windows.
+        if (!(g_current->caps & NEX_CAP_SHELL)) return -(int64_t)NEX_EPERM;
+        int max = (int)a1;
+        if (max <= 0) return 0;
+        if (max > WINSRV_MAX_WINDOWS) max = WINSRV_MAX_WINDOWS;
+        const uint64_t bytes = (uint64_t)max * sizeof(NexWinInfo);
+        if (a0 < USER_BASE64 || a0 + bytes > USER_LIMIT64)
+            return -(int64_t)NEX_EFAULT;
+        NexWinInfo* out = (NexWinInfo*)(uintptr_t)a0;
+        int n = 0;
+        for (int i = 0; i < g_win_n && n < max; i++){
+            WinsrvWin& w = g_win[i];
+            // P2g: minimized windows ARE listed so the taskbar can offer a
+            // restore button; only other desktops are filtered out.
+            if (w.desktop != g_active_desktop) continue;
+            NexWinInfo& d = out[n];
+            d.handle  = w.handle;
+            d.desktop = (uint32_t)w.desktop;
+            d.x = w.x; d.y = w.y; d.w = w.w; d.h = w.h;
+            px_copy(d.owner, w.owner, sizeof(d.owner));
+            px_copy(d.title, w.title, sizeof(d.title));
+            d.flags = 0;
+            if (w.minimized) d.flags |= NEX_WINF_MINIMIZED;
+            else if (i == g_focus) d.flags |= NEX_WINF_FOCUSED;
+            d.pad = 0;
+            n++;
+        }
+        return n;
+    }
+
+    case NEX_SYS_WIN_ACTIVATE: {              // 0x0137, shell only
+        // a0 = handle.  Taskbar buttons must raise any package's window,
+        // so this is deliberately SHELL-only (WIN_FOCUS stays owner-only).
+        if (!(g_current->caps & NEX_CAP_SHELL)) return -(int64_t)NEX_EPERM;
+        WinsrvWin* wp = w_by_handle((int)a0);
+        if (!wp) return -(int64_t)NEX_ESTALE;
+        // P2g: a minimized taskbar button restores instead of just
+        // focusing an invisible window.
+        if (wp->minimized) return (int64_t)winsrv_restore((int)a0);
+        int target = wp->desktop;
+        if (target != g_active_desktop){
+            int r = winsrv_desktop_set(target);
+            if (r < 0) return r;
+        }
+        wp = w_by_handle((int)a0);            // desktop switch may re-sort
+        if (!wp) return -(int64_t)NEX_ESTALE;
+        int idx = (int)(wp - g_win);
+        int handle_saved = wp->handle;        // w_raise shifts the record
+        w_raise(idx);
+        g_focus = g_win_n - 1;
+        px_puts("[K64-WINSRV] activate win ");
+        px_putdec((unsigned long)handle_saved);
+        px_puts(" desktop ");
+        px_putdec((unsigned long)target);
+        px_puts("\n");
+        return 0;
+    }
+
+    case NEX_SYS_WIN_MINIMIZE:                // 0x0138, shell only
+        if (!(g_current->caps & NEX_CAP_SHELL)) return -(int64_t)NEX_EPERM;
+        return (int64_t)winsrv_minimize((int)a0);
+
+    case NEX_SYS_WIN_RESTORE:                 // 0x0139, shell only
+        if (!(g_current->caps & NEX_CAP_SHELL)) return -(int64_t)NEX_EPERM;
+        return (int64_t)winsrv_restore((int)a0);
+
+    case NEX_SYS_WIN_CLOSE:                   // 0x013A, shell only
+        // The owner-only twin (WIN_DESTROY) is not enough for a taskbar:
+        // the shell must close the window whose button the user pressed.
+        if (!(g_current->caps & NEX_CAP_SHELL)) return -(int64_t)NEX_EPERM;
+        return (int64_t)winsrv_close_handle((int)a0);
+
+    case NEX_SYS_WIFI: {                      // 0x0134
+        switch ((int)a0){
+        case NEX_WIFI_CMD_GET: {
+            if (a1 < USER_BASE64 || a1 + sizeof(NexWifiInfo) > USER_LIMIT64)
+                return -(int64_t)NEX_EFAULT;
+            NexWifiInfo* o = (NexWifiInfo*)(uintptr_t)a1;
+            o->state = (uint32_t)g_wifi.state;
+            o->rssi  = g_wifi.rssi;
+            px_copy(o->ssid, g_wifi.ssid, sizeof(o->ssid));
+            const char* ip = net_ip_str();
+            px_copy(o->ip, ip ? ip : "0.0.0.0", sizeof(o->ip));
+            o->channel = g_wifi.channel;
+            o->flags   = g_wifi.flags;
+            return 0;
+        }
+        case NEX_WIFI_CMD_SCAN: {
+            int max = (int)a2;
+            if (max <= 0) return 0;
+            if (max > 4) max = 4;
+            uint64_t span = (uint64_t)max * sizeof(NexWifiAp);
+            if (a1 < USER_BASE64 || span > 4096 || a1 + span > USER_LIMIT64)
+                return -(int64_t)NEX_EFAULT;
+            NexWifiAp* out = (NexWifiAp*)(uintptr_t)a1;
+            int k = 0;
+            for (; k < max && k < 2; k++){
+                px_copy(out[k].ssid, WIFI_AP_SSID[k], sizeof(out[k].ssid));
+                out[k].rssi  = WIFI_AP_RSSI[k];
+                out[k].flags = NEX_WIFI_AP_EMULATED;
+                out[k].pad   = 0;
+            }
+            return k;
+        }
+        case NEX_WIFI_CMD_CONNECT: {
+            if (!(g_current->caps & NEX_CAP_NET_TCP)) return -(int64_t)NEX_EPERM;
+            int n = (int)a2;
+            if (n <= 0 || n >= 32) return -(int64_t)NEX_EINVAL;
+            if (a1 < USER_BASE64 || a1 + (uint64_t)n > USER_LIMIT64)
+                return -(int64_t)NEX_EFAULT;
+            char tmp[32];
+            for (int i = 0; i < n; i++) tmp[i] = ((const char*)(uintptr_t)a1)[i];
+            tmp[n] = 0;
+            int ap = wifi_known(tmp, n);
+            if (ap < 0) return -(int64_t)NEX_ENOENT;
+            for (int i = 0; i < 32; i++) g_wifi.ssid[i] = 0;
+            for (int i = 0; i <= n; i++) g_wifi.ssid[i] = tmp[i];
+            g_wifi.state = NEX_WIFI_CONNECTING;
+            g_wifi.connect_ticks = 0;
+            g_wifi.rssi = WIFI_AP_RSSI[ap];
+            px_puts("[K64-WIFI] connecting ");
+            px_puts(g_wifi.ssid);
+            px_puts("\n");
+            return 0;
+        }
+        case NEX_WIFI_CMD_DISCONNECT:
+            g_wifi.state = NEX_WIFI_OFF;
+            g_wifi.ssid[0] = 0;
+            px_puts("[K64-WIFI] disconnected\n");
+            return 0;
+        default:
+            return -(int64_t)NEX_EINVAL;
+        }
+    }
+
     default:
         return -(int64_t)NEX_ENOSYS;
     }
+}
+
+// ---- P2e: serial-console doors for the headless harness ---------------
+//  Mirrors `pkgs drag`: headless QEMU has no PS/2 keyboard/mouse, so the
+//  same kernel state the GUI hotkeys drive is reachable from COM1.
+static int px_atoi(const char* s){
+    int sign = 1, v = 0;
+    if (*s == '-'){ sign = -1; s++; }
+    while (*s >= '0' && *s <= '9'){ v = v * 10 + (*s - '0'); s++; }
+    return v * sign;
+}
+
+extern "C" void pkg_desktop_serial(const char* args){
+    if (!args || !args[0]){
+        px_puts("[K64-DESKTOP] active=");
+        px_putdec((unsigned long)g_active_desktop);
+        px_puts(" count=");
+        px_putdec((unsigned long)NEX_DESKTOP_COUNT);
+        px_puts("\n");
+        return;
+    }
+    int r = winsrv_desktop_set(px_atoi(args));
+    px_puts("[K64-DESKTOP] set rc=");
+    px_putdec((unsigned long)(r < 0 ? -r : r));
+    px_puts("\n");
+}
+
+extern "C" void pkg_wifi_serial(const char* args){
+    if (args && args[0] == 'o' && args[1] == 'n'){
+        for (int i = 0; i < 32; i++) g_wifi.ssid[i] = 0;
+        for (int i = 0; WIFI_AP_SSID[0][i] && i < 31; i++)
+            g_wifi.ssid[i] = WIFI_AP_SSID[0][i];
+        g_wifi.rssi = WIFI_AP_RSSI[0];
+        g_wifi.state = NEX_WIFI_CONNECTING;
+        g_wifi.connect_ticks = 0;
+        px_puts("[K64-WIFI] connecting ");
+        px_puts(g_wifi.ssid);
+        px_puts("\n");
+        return;
+    }
+    if (args && args[0] == 'o' && args[1] == 'f'){
+        g_wifi.state = NEX_WIFI_OFF;
+        g_wifi.ssid[0] = 0;
+        px_puts("[K64-WIFI] disconnected\n");
+        return;
+    }
+    px_puts("[K64-WIFI] state=");
+    px_putdec((unsigned long)g_wifi.state);
+    px_puts(" ssid=");
+    px_puts(g_wifi.ssid[0] ? g_wifi.ssid : "(none)");
+    px_puts(" ip=");
+    px_puts(net_ip_str());
+    px_puts(" rssi=");
+    px_putdec((unsigned long)(g_wifi.rssi < 0 ? -g_wifi.rssi : g_wifi.rssi));
+    px_puts("\n");
+}
+
+extern "C" void pkg_time_serial(void){
+    unsigned c = cmos_bcd(0x32);
+    if (c < 20 || c > 30) c = 20;
+    px_puts("[K64-TIME] ");
+    px_putdec((unsigned long)(1900u + c * 100u + cmos_bcd(0x09)));
+    px_puts("-"); px_putdec(cmos_bcd(0x08));
+    px_puts("-"); px_putdec(cmos_bcd(0x07));
+    px_puts(" "); px_putdec(cmos_bcd(0x04));
+    px_puts(":"); px_putdec(cmos_bcd(0x02));
+    px_puts(":"); px_putdec(cmos_bcd(0x00));
+    px_puts("\n");
 }
 
 // ---------------------------------------------------------------------
@@ -1338,6 +2022,15 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
 extern "C" int  user64_res_alloc(void);
 extern "C" int  user64_res_map(int slot, const char* name);
 extern "C" long user64_res_tick(int slot);
+// Kernel clock (kernel64.cpp): one monotonic counter, hardware-driven when the
+// boot probe measured deliverable interrupts, frame-driven otherwise.
+extern "C" uint64_t nexos_tick_count(void);
+extern "C" uint32_t nexos_tick_is_hardware(void);
+extern "C" void     nexos_tick_software(void);
+// Per-process kernel stack: update TSS.RSP0 to the given process's stack top.
+// The IRQ entry stub uses this to know where to push the interrupted frame.
+extern "C" void user64_set_tss_rsp0(uint64_t kstack_top);
+extern "C" void user64_shell_set_tss_rsp0(void);
 extern "C" void user64_res_free(int slot);
 extern "C" int  user64_res_live(int slot);
 extern "C" int  user64_shell_boot(const char* entry);
@@ -1399,10 +2092,38 @@ extern "C" long pkg_sched_launch(const char* id){
         user64_res_free(slot);
         return -(long)NEX_ENOMEM;
     }
-    g_sched[free_idx].used  = 1;
-    g_sched[free_idx].slot  = slot;
-    g_sched[free_idx].row   = p;
-    g_sched[free_idx].ticks = 0;
+    // Allocate a private kernel stack for this process.  The IRQ entry stub
+    // (k64_irq_common) saves the interrupted context on the TSS.RSP0 stack.
+    // If multiple processes share the same RSP0, a preempted process's kernel
+    // frame gets clobbered by the next process's interrupt.
+    uint8_t* kstk = (uint8_t*)kmalloc(16384);
+    if (!kstk){
+        user64_res_free(slot);
+        return -(long)NEX_ENOMEM;
+    }
+    uint64_t kstk_top = ((uint64_t)(uintptr_t)kstk + 16384) & ~15ull;
+    g_sched[free_idx].used            = 1;
+    g_sched[free_idx].slot            = slot;
+    g_sched[free_idx].row             = p;
+    g_sched[free_idx].ticks           = 0;
+    g_sched[free_idx].kstack_base     = (uint64_t)(uintptr_t)kstk;
+    g_sched[free_idx].kstack_top      = kstk_top;
+    g_sched[free_idx].preempt_ctx_ptr = 0;
+
+    // Stage 5: place the new process on the least-loaded CPU's runqueue and
+    // wake that CPU with a RESCHED IPI.  Single-core boots stay on rq0 and
+    // never send an IPI, so the known-good path is unchanged.
+    int target_cpu = smp_rq_pick_target(free_idx);
+    if (target_cpu < 0 || target_cpu >= MAX_CPUS) target_cpu = 0;
+    g_sched[free_idx].cpu = target_cpu;
+    if (smp_rq_push(target_cpu, free_idx) != 0){
+        target_cpu = 0;
+        g_sched[free_idx].cpu = target_cpu;
+        smp_rq_push(target_cpu, free_idx);
+    }
+    if (g_ncpus > 1 && target_cpu > 0 && g_cpu[target_cpu].present)
+        smp_send_resched((uint8_t)g_cpu[target_cpu].apic_id);
+
     px_puts("[K64-SCHED] launch ");
     px_puts(p->id);
     px_puts(" pid=");
@@ -1422,48 +2143,177 @@ extern "C" long pkg_sched_launch(const char* id){
 // the payload may never poll again, so waiting for it to notice would
 // leak the slot forever.
 extern "C" int winsrv_owner_window_count(const char* id);
+extern "C" void k64_set_preempt_target(uint64_t frame_ptr);
 
-static void pkg_sched_tick_impl(void){
+// After the first interrupt hits a process, its kernel stack looks like:
+// [top] -> saved r15 (16-byte aligned) -> ... -> saved ss -> [iret frame -> user code]
+// We need to capture the address of the saved r15 to return on the NEXT tick.
+static void pkg_sched_capture_preempt_ctx(SchedProc& pr){
+    // The interrupted frame was saved at (kstack_top - sizeof(PreemptCtx))
+    // because the stub pushes 15 GPRs + vector + error_code + iret frame.
+    // The stub's rsp when it calls k64_irq_dispatch_c points to the saved r15.
+    pr.preempt_ctx_ptr = pr.kstack_top - sizeof(PreemptCtx);
+}
+
+// Stage 5: one CPU's share of the round-robin.  Before this change the
+// BSP's frame loop ticked EVERY slot, so an AP-owned runqueue was only
+// bookkeeping -- no ring3 instruction ever executed on the AP.  Now each
+// CPU calls this with its own index and only touches slots it owns.
+// MLFQ/preemption globals stay BSP-only until they are per-CPU too.
+extern "C" void pkg_sched_tick_cpu(int cpu){
+    if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+
+    int any = 0;
+    for (int i = 0; i < SCHED_MAX; i++)
+        if (g_sched[i].used && g_sched[i].cpu == cpu){ any = 1; break; }
+    if (!any) return;
+
+    if (cpu == 0){
+        static bool mlfq_init_done = false;
+        if (!mlfq_init_done){
+            mlfq_init();
+            mlfq_init_done = true;
+        }
+    }
+
+    int live_count = 0;
+    for (int i = 0; i < SCHED_MAX; i++) if (g_sched[i].used) live_count++;
+    bool preemptive = (cpu == 0 && live_count > 1);
+
+    if (cpu == 0 && mlfq_get_global_tick() % 16 == 0)
+        mlfq_priority_boost();
+
     for (int i = 0; i < SCHED_MAX; i++){
-        if (!g_sched[i].used) continue;
+        if (!g_sched[i].used || g_sched[i].cpu != cpu) continue;
         SchedProc& pr = g_sched[i];
+
+        // Ownership is updated in pkg_sched_on_move() when smp_rq_steal()
+        // actually migrates a slot.  Do NOT re-derive it here: an IPI may
+        // have popped this slot into g_rq[].current, which makes the lookup
+        // report a different owner than the one already executing it.
+
         // GUI process with no window left: the user closed it.  Reap.
         // ticks > 0 guard: a freshly launched process has not had a
         // chance to create its window yet -- reaping it here would kill
         // every GUI package before its first tick.
         if (pr.ticks > 0 && (pr.row->caps & NEX_CAP_GUI_WINDOW) &&
             winsrv_owner_window_count(pr.row->id) == 0){
-            px_puts("[K64-SCHED] reap pid=");
-            px_putdec((unsigned long)(i + 1));
-            px_puts(" ");
-            px_puts(pr.row->id);
-            px_puts(" rc=0 (window closed)\n");
+            if (cpu == 0){
+                px_puts("[K64-SCHED] reap pid=");
+                px_putdec((unsigned long)(i + 1));
+                px_puts(" ");
+                px_puts(pr.row->id);
+                px_puts(" rc=0 (window closed)\n");
+            }
+            smp_rq_remove(pr.cpu, i);
             user64_res_free(pr.slot);
+            if (pr.kstack_base) kfree((void*)(uintptr_t)pr.kstack_base);
             pr.used = 0;
+            pr.cpu = -1;
+            pr.kstack_base = 0;
+            pr.kstack_top = 0;
+            pr.preempt_ctx_ptr = 0;
+            live_count--;
             continue;
         }
+
+        // If this is the first time running this process (ticks == 0),
+        // we don't have a preempt context yet. It will be captured on first interrupt.
+        // If preemptive and we have a preempt context from a previous interrupt,
+        // set up the NEXT process as the preemption target.
+
+        // Switch TSS.RSP0 to this process's kernel stack so that interrupts
+        // arriving while it runs push the interrupted frame on ITS stack.
+        user64_set_tss_rsp0(pr.kstack_top);
+
+        // If preemptive and this is the current running process, pick the next one
+        // using MLFQ
+        if (preemptive && g_preempt_current == i && pr.preempt_ctx_ptr != 0) {
+            int next_idx = mlfq_pick_next();
+            if (next_idx >= 0 && next_idx != i) {
+                SchedProc& next = g_sched[next_idx];
+                if (next.preempt_ctx_ptr != 0) {
+                    // Next process has a saved context - preempt to it on next IRQ0
+                    k64_set_preempt_target(next.preempt_ctx_ptr);
+                    g_preempt_next_idx = next_idx;
+                }
+            }
+        }
+
         g_current = pr.row;
+        if (cpu == 0) g_preempt_current = i;
+
         // NOTE: exit_mode is NOT armed here.  A payload adopts the
         // resident contract by calling PROC_MODE (which arms SYS_EXIT ==
         // yield for its own context); one-shot payloads keep the normal
         // SYS_EXIT semantics and are reaped on their real exit.
         long rc = user64_res_tick(pr.slot);
+
         user64_set_exit_mode(0);
         g_current = nullptr;
+        // MLFQ state is still global; only the BSP updates it.
+        if (cpu == 0) mlfq_on_tick(i);
         pr.ticks++;
+
+        // If this process just got its first interrupt during this tick,
+        // capture its preempt context for next time.
+        // The interrupt would have saved the context at the top of its stack.
+        if (pr.preempt_ctx_ptr == 0) {
+            pkg_sched_capture_preempt_ctx(pr);
+        }
+
         if (rc == -2) continue;             // yielded: next frame
         // Real exit, cooperative PROC_EXIT, or a fault: reap.
-        px_puts("[K64-SCHED] reap pid=");
-        px_putdec((unsigned long)(i + 1));
-        px_puts(" ");
-        px_puts(pr.row->id);
-        px_puts(" rc=");
-        px_putdec((unsigned long)(rc < 0 ? (unsigned long)(-rc) : (unsigned long)rc));
-        px_puts("\n");
+        if (cpu == 0){
+            px_puts("[K64-SCHED] reap pid=");
+            px_putdec((unsigned long)(i + 1));
+            px_puts(" ");
+            px_puts(pr.row->id);
+            px_puts(" rc=");
+            px_putdec((unsigned long)(rc < 0 ? (unsigned long)(-rc) : (unsigned long)rc));
+            px_puts("\n");
+        }
         w_close_owned(pr.row->id);
+        smp_rq_remove(pr.cpu, i);
         user64_res_free(pr.slot);
+        if (pr.kstack_base) kfree((void*)(uintptr_t)pr.kstack_base);
         pr.used = 0;
+        pr.cpu = -1;
+        pr.kstack_base = 0;
+        pr.kstack_top = 0;
+        pr.preempt_ctx_ptr = 0;
+        if (cpu == 0 && g_preempt_current == i) g_preempt_current = -1;
     }
+
+    // If we preempted to a next process, update current (BSP only).
+    if (cpu == 0 && g_preempt_next_idx >= 0) {
+        g_preempt_current = g_preempt_next_idx;
+        g_preempt_next_idx = -1;
+    }
+}
+
+static void pkg_sched_tick_impl(void){ pkg_sched_tick_cpu(0); }
+
+// AP idle predicate: if no slot is owned by this CPU it can halt instead of
+// spinning at 100%, and a RESCHED IPI (sent at launch / load-balance time)
+// wakes it.  Keeps the BSP console from being starved on a 2-vCPU host.
+extern "C" int pkg_sched_has_work(int cpu){
+    if (cpu < 0 || cpu >= MAX_CPUS) return 0;
+    for (int i = 0; i < SCHED_MAX; i++)
+        if (g_sched[i].used && g_sched[i].cpu == cpu) return 1;
+    return 0;
+}
+
+// Called by the runqueue when a slot migrates.  g_sched[].cpu is the
+// ownership truth the per-CPU ticks read; without this a stolen slot would
+// be ticked by both its old and new CPU.
+extern "C" void pkg_sched_on_move(int slot, int cpu){
+    if (slot >= 0 && slot < SCHED_MAX && cpu >= 0 && cpu < MAX_CPUS)
+        g_sched[slot].cpu = cpu;
+}
+
+extern "C" int pkgexec_sched_used(int idx){
+    return (idx >= 0 && idx < SCHED_MAX && g_sched[idx].used) ? 1 : 0;
 }
 
 extern "C" int  pkg_sched_count(void){
@@ -1503,9 +2353,11 @@ extern "C" void pkg_shell_reset(void){
     g_root.ev_head = g_root.ev_tail = 0;
     for (int i = 0; i < SCHED_MAX; i++){
         if (g_sched[i].used){
+            smp_rq_remove(g_sched[i].cpu, i);
             w_close_owned(g_sched[i].row->id);
             user64_res_free(g_sched[i].slot);
             g_sched[i].used = 0;
+            g_sched[i].cpu = -1;
         }
     }
 }
@@ -1542,6 +2394,18 @@ extern "C" void pkg_shell_tick(void){
     user64_shell_tick();
     user64_set_exit_quiet(0);
     g_current = nullptr;
+
+    // Clock: when no hardware interrupt is deliverable, the frame loop is the
+    // only timebase this machine has, so it advances the same counter the IRQ0
+    // handler would.  Never both -- double counting would make every timeout
+    // and every scheduler quantum expire at twice the intended rate.
+    if (!nexos_tick_is_hardware()) nexos_tick_software();
+
+    // Switch TSS.RSP0 to the shell's kernel stack for the shell tick.
+    user64_shell_set_tss_rsp0();
+
+    // P2e: advance the emulated WiFi handshake once per compositor frame.
+    wifi_tick();
 
     // P2d: one round-robin pass over the resident scheduler processes.
     pkg_sched_tick_impl();

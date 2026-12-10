@@ -133,12 +133,18 @@ ap_long_entry:
     mov edi, [tramp_cpu]
 
     ; Jump to the C ap_main() whose address the BSP patched into tramp_ap_entry.
-    mov rax, [tramp_ap_entry]
+    ; CRITICAL: keep the target in rbx, NOT rax.  The DEBUG marker below writes
+    ; al ('Z') -- if the target lived in rax that would clobber its low byte
+    ; (ap_main 0x...10 -> 0x...5A) and `jmp rax` would land in the MIDDLE of an
+    ; instruction at ap_main+0x4A.  With no IDT on the AP that #UD becomes a
+    ; triple fault and hangs the whole machine.  This was the SMP blocker.
+    ; (rbx is unused by the trampoline; ap_main saves/reloads it itself.)
+    mov rbx, [tramp_ap_entry]
     ; DEBUG marker 'Z' just before the jump into C ap_main
     mov dx, 0x3F8
     mov al, 'Z'
     out dx, al
-    jmp rax
+    jmp rbx
 
 .halt:
     cli

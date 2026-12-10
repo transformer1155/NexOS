@@ -89,10 +89,19 @@ int  winsrv_composite(uint32_t* backbuffer, int fbw, int fbh,
  * caller must composite. */
 int  winsrv_hit(int x, int y);
 void winsrv_mouse(int x, int y, int down);
+/* P2f: right-button down (right=1) is queued as NEX_EV_MOUSE_DOWN with
+ * c=NEX_MOUSE_RIGHT and never starts a title-bar drag. */
+void winsrv_mouse_button(int x, int y, int down, int right);
 int  winsrv_motion(int x, int y, int left);
 int  winsrv_key(char ch);
 int  winsrv_focused(void);
 int  winsrv_drag_active(void);
+int  winsrv_desktop_get(void);                     // P2e: active desktop
+int  winsrv_desktop_set(int d);                    // P2e: switch desktop
+int  winsrv_set_window_desktop(int handle, int d); // P2e: move window
+int  winsrv_minimize(int handle);                  // P2g: taskbar min key
+int  winsrv_restore(int handle);                   // P2g: unhide + raise
+int  winsrv_close_handle(int handle);              // P2g: taskbar CLOSE item
 
 /* Close every window a package owns; returns how many went away.
  * `pkgs close <id>` is the shell side of this -- with no scheduler it is
@@ -111,6 +120,34 @@ long pkg_sched_launch(const char* id);
 int  pkg_sched_count(void);
 unsigned pkg_sched_ticks(void);
 int  pkg_sched_ps(void* out, int max);   /* 72 bytes per row: id+ticks+slot */
+
+/* ---- scheduler diagnostics (shared with sched_mlfq/sched_priority) --- */
+#define PKG_SCHED_MAX 3
+/* 1 when g_sched[idx] owns a live resident process, 0 otherwise. */
+int  pkgexec_sched_used(int idx);
+
+/* Stage 5: the "current package" is per logical CPU (0..7).  These two
+ * helpers are diagnostics -- real syscalls set the CPU-local row from the
+ * CPU that executes user64_exec; pkgcur only makes the isolation visible
+ * on the headless serial console. */
+const char* pkgexec_current_id(int cpu);
+int         pkgexec_set_current(int cpu, const char* id); /* "-" clears */
+
+/* ---- P3a: preemptive scheduler support ----------------------------- */
+/* Called from kernel64.cpp when IRQ0 (vector 32) fires and the scheduler
+ * has selected the next process.  frame_ptr points to the saved r15 of the
+ * target process's PreemptCtx on its kernel stack. */
+void k64_set_preempt_target(uint64_t frame_ptr);
+
+/* Preemptive context: the full register state saved by the IRQ entry stub
+ * (entry64.asm k64_irq_common).  15 GPRs (r15..r8, rdi, rsi, rbp, rbx, rdx,
+ * rcx, rax) + vector + error_code + iret frame (rip, cs, rflags, rsp, ss). */
+typedef struct PreemptCtx {
+    uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
+    uint64_t rdi, rsi, rbp, rbx, rdx, rcx, rax;
+    uint64_t vector, error_code;
+    uint64_t rip, cs, rflags, rsp, ss;
+} PreemptCtx;
 
 #ifdef __cplusplus
 }
