@@ -23,6 +23,13 @@
 #include <stdint.h>
 #include <stddef.h>          // size_t (freestanding; used by SHA1 ctx / crypto)
 #include "remote_desktop.h"  // remote-desktop ABI (nexos_fb_query / nexos_input_inject)
+// NOTE: the net/ modular stack headers are deliberately NOT included here.
+// net.cpp is the self-contained Stage-21 stack (its own TcpConn, handle_ip,
+// handle_icmp/tcp/udp, tcp_init/poll).  Including net/*.h at this TU caused a
+// TcpConn redefinition, clashing TCP_CLOSED..TCP_LAST_ACK enum/macro names,
+// and calls into net_integration.cpp's new_handle_*/net_stack_init which are
+// not part of KERNEL64_OBJS.  The net/ rewrite is preserved in-tree but is not
+// wired into this build until that stack is complete.  See AGENT_CHANNEL M-045.
 #ifndef NULL
 #define NULL 0
 #endif
