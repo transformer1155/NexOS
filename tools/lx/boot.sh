@@ -16,6 +16,11 @@ busybox mount -t sysfs sys /sys
 busybox mount -t devtmpfs dev /dev
 
 echo "[boot] kernel $(busybox uname -r)"
+# NMI delivery baseline.  Printed right after procfs is mounted so even the
+# no-data-disk early-exit path emits it; the nxsh `nmi <vcpu>` builtin prints
+# a matching line after the VMM injects, and the two counts are compared.
+echo "[boot] NMI baseline:"
+busybox cat /proc/interrupts | busybox grep -i "NMI" || echo "[boot] no NMI row"
 
 echo "[boot] insmod virtio_mmio"
 busybox insmod $M/virtio_mmio.ko || echo "[boot] virtio_mmio: $?"

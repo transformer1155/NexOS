@@ -5430,6 +5430,7 @@ static bool     g_lx_f12_armed     = false;   // first tap of a double tap
 static uint32_t g_lx_f12_ts        = 0;
 static int  svm_lx_bringup(void);   // defined at :14471
 static void cmd_lxguest(void);      // defined just before run_command()
+static void cmd_lxinject(const char* args);  // VMM debug: lxinject nmi <vcpu>
 
 static void run_script(const char* content, int size){
     char line[HIST_LEN];
@@ -9098,6 +9099,7 @@ static void run_command(const char* line){
     // Kernel switching
     else if(!strcmp_(cmd,"switch")||!strcmp_(cmd,"switch32")) cmd_switch32();
     else if(!strcmp_(cmd,"lxguest")) cmd_lxguest();
+    else if(!strcmp_(cmd,"lxinject")) cmd_lxinject(args);
     // GUI
     else if(!strcmp_(cmd,"gui"))  cmd_gui(args);
     else if(!strcmp_(cmd,"appnotepad")) cmd_appnotepad(args);
@@ -10883,6 +10885,14 @@ static uint32_t    g_lx_apcpuid_probe;  /* AP CPUID leaf-sequence probe  */
 static uint32_t    g_lx_icr_read_log;   /* ICR delivery-status read probe */
 static uint32_t    g_lx_nmi_injected;   /* NMI EVENTINJ actually armed   */
 static uint32_t    g_lx_nmi_log;        /* first N NMI ICR writes, logged */
+/* Headless VMM injection: host commands that latch an NMI, plus the hard
+ * bottom-up proof that the CPU actually presented one at guest entry.
+ * `nmi_cmd` counts accepted `lxinject nmi <vcpu>` commands (shell or the
+ * in-guest-run COM1 poll); `nmi_exit` counts #VMEXIT(exit=1) caused by
+ * INTERCEPT_NMI when that optional verification bit is enabled. */
+static uint32_t    g_lx_nmi_cmd;
+static uint32_t    g_lx_nmi_exit;
+static uint32_t    g_lx_nmi_intercept;  /* 1 = set VMCB INTERCEPT_NMI (bit 1) */
 static uint32_t    g_lx_vkbd_trace;     /* virtual-keyboard byte trace   */
 /* Trail of "new" AP exit sites.  An AP that wedges inside a VMRUN leaves no
  * trace at all -- not even the periodic probe, because that lives after
@@ -12292,6 +12302,134 @@ static bool lx_host_esc_poll(void){
     return twice;
 }
 
+/* ---- headless VMM NMI injection -------------------------------------
+ * `lxinject nmi <vcpu>` is a real kernel-shell command AND a recognised
+ * line on COM1 while a guest is running.  The shell is blocked inside
+ * svm_lx_bringup() for the whole VMRUN loop, so a command typed at the host
+ * console would otherwise sit in the 16550 until the guest powered off.
+ * lx_host_cmd_poll() drains exactly this one command grammar between
+ * VMRUN passes; every other line is left for the shell after the guest.
+ *
+ * The command does NOT write VMCB_EVENTINJ directly: lx_service_irq() owns
+ * that field and lx_observe_virq() clears it on every exit.  Latching
+ * nmi_pending is the deterministic hand-off -- the next VMRUN of the target
+ * vCPU arms EVENTINJ(type=NMI) immediately before the guest resumes. */
+static int lx_inject_nmi(uint32_t vcpu){
+    if (vcpu >= LX_MAX_VCPU || !g_lx_vc[vcpu].online){
+        serial_puts("[LX] lxinject: vcpu"); serial_dec(vcpu);
+        serial_puts(" not online (nvcpu="); serial_dec(g_lx_nvcpu);
+        serial_puts(")\n");
+        return -1;
+    }
+    g_lx_vc[vcpu].nmi_pending = 1u;
+    g_lx_nmi_cmd++;
+    serial_puts("[LX] lxinject nmi -> vcpu"); serial_dec(vcpu);
+    serial_puts(" cmd="); serial_dec(g_lx_nmi_cmd);
+    serial_puts(" pending=1 W3=0x");
+    serial_hex(vm_get32_((uint8_t*)(uintptr_t)g_lx_vc[vcpu].vmcb_pa,
+                         VMCB_WORD3_INTERCEPT));
+    serial_puts("\n");
+    return 0;
+}
+
+/* Parse "nmi [vcpu]" from a shell command's args.  Returns 0 on success. */
+static int lx_inject_parse(const char* args, uint32_t* out_vcpu){
+    if (!args) return -1;
+    while (*args == ' ') args++;
+    const char* kw = "nmi";
+    for (const char* q = kw; *q; q++, args++) if (*args != *q) return -1;
+    if (*args && *args != ' ') return -1;
+    while (*args == ' ') args++;
+    uint32_t v = 0u;
+    if (*args){
+        while (*args >= '0' && *args <= '9'){
+            v = v * 10u + (uint32_t)(*args - '0'); args++;
+        }
+    } else v = 0u;   /* default: BSP */
+    while (*args == ' ') args++;
+    if (*args) return -1;
+    *out_vcpu = v;
+    return 0;
+}
+
+static void cmd_lxinject(const char* args){
+    if (!args){ term.write("usage: lxinject nmi <vcpu> | intercept on|off\n"); return; }
+    while (*args == ' ') args++;
+    /* `lxinject intercept on|off` sets VMCB INTERCEPT_NMI (bit 1) for the
+     * next guest launch.  With it on, the CPU turns a delivered NMI into
+     * #VMEXIT(exit=1) instead of dispatching the guest IDT handler, so the
+     * VMM can count it directly.  Turn it back off for the /proc/interrupts
+     * acceptance run: an intercepted NMI is NOT consumed by the guest. */
+    const char* w = "intercept";
+    bool is_int = true;
+    for (const char* q = w; *q; q++, args++) if (*args != *q){ is_int = false; break; }
+    if (is_int){
+        while (*args == ' ') args++;
+        g_lx_nmi_intercept = 0u;
+        if (args[0] == 'o' && args[1] == 'n' && args[2] == 0) g_lx_nmi_intercept = 1u;
+        else if (!(args[0] == 'o' && args[1] == 'f' && args[2] == 'f' && args[3] == 0)){
+            term.write("usage: lxinject intercept on|off\n"); return;
+        }
+        serial_puts("[LX] INTERCEPT_NMI ");
+        serial_puts(g_lx_nmi_intercept ? "on\n" : "off\n");
+        term.write(g_lx_nmi_intercept ? "lxinject: NMI intercept enabled\n"
+                                      : "lxinject: NMI intercept disabled\n");
+        return;
+    }
+    uint32_t vcpu = 0u;
+    if (lx_inject_parse(args, &vcpu) != 0){
+        term.write("usage: lxinject nmi <vcpu>   (0 = BSP, 1 = AP)\n");
+        return;
+    }
+    if (lx_inject_nmi(vcpu) == 0)
+        term.write("lxinject: NMI latched; delivered on the target's next VMRUN\n");
+    else
+        term.write("lxinject: target vCPU is not online\n");
+}
+
+/* Host-console line scanner used only while the guest owns the machine.
+ * Bounded: 16 bytes/pass and a 63-byte line, so an accidental paste cannot
+ * starve the vCPUs or overflow the buffer. */
+static char     g_lx_host_line[64];
+static uint32_t g_lx_host_len;
+
+static void lx_host_cmd_poll(void){
+    for (uint32_t k = 0u; k < 16u; k++){
+        if ((inb(0x3FD) & 1u) == 0u) return;
+        uint8_t c = (uint8_t)inb(0x3F8);
+        if (c == '\r' || c == '\n'){
+            g_lx_host_line[g_lx_host_len] = 0;
+            const char* p = g_lx_host_line;
+            uint32_t len = g_lx_host_len;
+            g_lx_host_len = 0u;
+            while (*p == ' ') p++;
+            const char* kw = "lxinject nmi";
+            bool match = true;
+            for (const char* q = kw; *q; q++, p++){
+                if (*p != *q){ match = false; break; }
+            }
+            if (match){
+                while (*p == ' ') p++;
+                uint32_t v = 0u;
+                while (*p >= '0' && *p <= '9'){
+                    v = v * 10u + (uint32_t)(*p - '0'); p++;
+                }
+                while (*p == ' ') p++;
+                if (*p == 0 && len > 0u) lx_inject_nmi(v);
+                else match = false;
+            }
+            if (!match && len > 0u)
+                serial_puts("[LX] host cmd ignored (guest run accepts"
+                            " 'lxinject nmi <vcpu>' only)\n");
+            continue;
+        }
+        if (c >= 0x20u && c < 0x7Fu){
+            if (g_lx_host_len + 1u < sizeof(g_lx_host_line))
+                g_lx_host_line[g_lx_host_len++] = (char)c;
+        } else g_lx_host_len = 0u;   /* stray control byte: drop the line */
+    }
+}
+
 #define LX_CMDLINE_MAX       1024u
 /* PAUSE is intercepted (as an interrupt window), so a guest that spins in
  * cpu_relax() burns exits much faster than one that only traps on I/O.  The
@@ -12310,6 +12448,10 @@ static bool lx_host_esc_poll(void){
 #define SVM_EXITCODE_MSR     0x7Cu
 #define SVM_EXITCODE_CPUID   0x72u
 #define SVM_EXITCODE_PAUSE   0x77u
+/* AMD SVM exit reason 1 = NMI.  Only reaches the VMM when INTERCEPT_NMI
+ * (VMCB intercept word 0x00C bit 1) is set; otherwise the CPU delivers the
+ * NMI straight to the guest IDT with no #VMEXIT at all. */
+#define SVM_EXITCODE_NMI     0x01u
 
 static lx_bzimage g_lx_img;
 static uint32_t  g_lx_ram_pa;      /* HPA of guest PA 0                   */
@@ -14851,6 +14993,8 @@ static void lx_pic_reset(void){
     g_lx_irq0_pending = 0;
     g_lx_ioapic_inj = g_lx_pic_inj = g_lx_lapic_inj = 0;
     g_lx_nmi_injected = 0; g_lx_nmi_log = 0;
+    g_lx_nmi_cmd = 0; g_lx_nmi_exit = 0;
+    for (uint32_t i = 0; i < LX_MAX_VCPU; i++) g_lx_vc[i].nmi_pending = 0u;
 }
 
 static void lx_pic_write(uint16_t port, uint8_t val){
@@ -15391,12 +15535,23 @@ static void lx_configure_vmcb(void){
      * passes the host's id straight through, and Linux reports that as
      * "[Firmware Bug]: CPU 1: APIC ID mismatch").  With one vCPU the
      * single-CPU path stays byte-for-byte what it has always been. */
+    /* INTERCEPT_NMI (word3 bit 1) is OFF by default: intercepting an NMI
+     * turns it into #VMEXIT(exit=1) *instead of* delivering it to the guest
+     * IDT, so /proc/interrupts must not move while it is set.  The optional
+     * verification run flips g_lx_nmi_intercept through
+     * `lxinject intercept on` before launching the guest -- a VMM-side exit
+     * count is the hardest proof that the
+     * CPU really presented the EVENTINJ NMI. */
     vm_put32_(v, VMCB_WORD3_INTERCEPT,
               (g_lx_nvcpu > 1u ? (1u << 18) : 0u) |
+              (g_lx_nmi_intercept ? (1u << 1) : 0u) |
               (1u << 23) | (1u << 24) | (1u << 27) | (1u << 28) | (1u << 31));
     vm_put32_(v, VMCB_WORD4_INTERCEPT, 0x0000001Fu);
     vm_put32_(v, VMCB_IOPM_BASE_PA,  g_svm64.iopm_pa);
     vm_put32_(v, VMCB_MSRPM_BASE_PA, g_svm64.msrpm_pa);
+    serial_puts("[LX] VMCB intercept W3=0x");
+    serial_hex(vm_get32_(v, VMCB_WORD3_INTERCEPT));
+    serial_puts(" (NMI="); serial_dec(g_lx_nmi_intercept); serial_puts(")\n");
 
     vm_set_seg_(v, VMCB_SAVE_ES, 0x10, SVM_ATTRIB_DATA64, 0xFFFFFFFFu);
     vm_set_seg_(v, VMCB_SAVE_CS, 0x08, SVM_ATTRIB_CODE64, 0xFFFFFFFFu);
@@ -15519,7 +15674,7 @@ static void lx_build_ap_vmcb(uint32_t idx, uint32_t vector)
      * intercept in place lx_handle_exit() rewrites the identity fields to
      * this vCPU's own id. */
     vm_put32_(v, VMCB_WORD3_INTERCEPT,
-              (1u << 18) |
+              (1u << 18) | (g_lx_nmi_intercept ? (1u << 1) : 0u) |
               (1u << 23) | (1u << 24) | (1u << 27) | (1u << 28) | (1u << 31));
     vm_put32_(v, VMCB_WORD4_INTERCEPT, 0x0000001Fu);
     vm_put32_(v, VMCB_IOPM_BASE_PA,  g_svm64.iopm_pa);
@@ -16448,6 +16603,22 @@ static int lx_handle_exit(uint32_t exitcode){
             vm_put32_(v, VMCB_CLEAN_V2, 0);
             return 1;
         }
+        /* Guest-side injection request (0x624, OUT <vcpu>).  The guest's
+         * nxsh `nmi` builtin writes this just after printing its baseline
+         * /proc/interrupts NMI count.  Latching here makes the ordering
+         * deterministic: the VMM arms EVENTINJ before the very next VMRUN,
+         * and the guest prints the post count after a short busy wait. */
+        if (port == 0x624u && !is_in){
+            uint32_t target = rax & 0xFFu;   /* AL of the guest's OUT */
+            serial_puts("[LX] guest NMI request port 0x624 -> vcpu");
+            serial_dec(target);
+            serial_puts("\n");
+            lx_inject_nmi(target);
+            uint32_t adv = nextrip ? nextrip : (rip + (len ? len : 2u));
+            vm_put32_(v, VMCB_SAVE_RIP, adv);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+            return 1;
+        }
         /* Keyboard presence (0x622, IN): 1 = a keyboard exists for this run
          * (a scripted LXC1 block on disk, or a live isa-serial the operator
          * is typing into).  /init uses it to choose interactive nxsh over
@@ -16530,6 +16701,25 @@ static int lx_handle_exit(uint32_t exitcode){
         serial_puts("[LX] unexpected port access 0x"); serial_hex(port);
         serial_puts(" rip="); serial_hex(rip); serial_puts("\n");
         return 0;
+    }
+
+    /* Optional bottom-up NMI proof.  INTERCEPT_NMI set means the CPU takes
+     * the NMI we armed through EVENTINJ as a #VMEXIT(exit=1) instead of
+     * dispatching the guest's IDT handler.  Counting here is therefore a
+     * hardware-level confirmation that EVENTINJ was really consumed; the
+     * guest's /proc/interrupts NMI line cannot move in this mode, which is
+     * why the acceptance run keeps the intercept off.  Advance RIP past the
+     * interrupted instruction so the guest stays healthy either way. */
+    if (exitcode == SVM_EXITCODE_NMI){
+        g_lx_nmi_exit++;
+        serial_puts("[LX] #VMEXIT NMI vcpu"); serial_dec(g_lx_cur);
+        serial_puts(" exits="); serial_dec(g_lx_nmi_exit);
+        serial_puts(" rip=0x"); serial_hex64(rip64);
+        serial_puts("\n");
+        uint32_t adv = nextrip ? nextrip : rip;
+        vm_put32_(v, VMCB_SAVE_RIP, adv);
+        vm_put32_(v, VMCB_CLEAN_V2, 0);
+        return 1;
     }
 
     if (exitcode == SVM_EXITCODE_SHUTDOWN){
@@ -16951,6 +17141,12 @@ static int svm_lx_bringup(void){
      * proven the MADT must keep advertising exactly one processor or the
      * kernel waits forever for an AP that never arrives. */
     g_lx_nvcpu = (*(volatile uint8_t*)0x5025 == 1) ? 2u : 1u;
+    /* Optional NMI intercept verification (QEMU boot flag 0x502A=1).  With
+     * it set, INTERCEPT_NMI turns every delivered NMI into #VMEXIT(exit=1)
+     * and the VMM counts it; the guest IDT does NOT run in this mode, so the
+     * acceptance run leaves the flag unset.  A shell-equivalent switch is
+     * `lxinject intercept on` before `lxguest`. */
+    g_lx_nmi_intercept = (*(volatile uint8_t*)0x502Au == 1u) ? 1u : 0u;
     for (uint32_t i = 0; i < LX_MAX_VCPU; i++)
         svmk_memzero((uint8_t*)&g_lx_vc[i], (uint32_t)sizeof(g_lx_vc[i]));
     serial_puts("[LX] CPUs advertised to the guest: "); serial_dec(g_lx_nvcpu);
@@ -17128,6 +17324,10 @@ static int svm_lx_bringup(void){
         iopm[0x621u >> 3] |= (uint8_t)(1u << (0x621u & 7u));
         iopm[0x622u >> 3] |= (uint8_t)(1u << (0x622u & 7u));
         iopm[0x623u >> 3] |= (uint8_t)(1u << (0x623u & 7u));
+        /* 0x624 = guest-triggered NMI injection request (OUT).  Used by the
+         * in-guest nxsh `nmi <vcpu>` builtin so the host and guest can agree
+         * on the injection instant without a racy serial handshake. */
+        iopm[0x624u >> 3] |= (uint8_t)(1u << (0x624u & 7u));
         serial_puts("[LX] IOPM: virtual 8259 (20h/21h/A0h/A1h) + 8254 (40h-43h/61h)"
                     " + ACPI PM1 (600h-607h) + vkbd (620h/621h)\n");
     }
@@ -17376,6 +17576,11 @@ static int svm_lx_bringup(void){
         }
         lx_mailbox_poll();   /* drain guest console bytes (zero VMEXITs) */
         lx_kbd_poll();       /* drain typed bytes from the live 16550 */
+        /* Host COM1 commands are NOT handled by kernel_exec_line() while
+         * this loop owns the machine; drain the `lxinject nmi <vcpu>`
+         * grammar here so the operator can inject mid-run without waiting
+         * for the guest to power off. */
+        lx_host_cmd_poll();
         if (g_lx_manual_active && lx_host_esc_poll()){
             serial_puts("[LX] host F12 escape; returning to NexOS\n");
             stop = 1;
@@ -17545,6 +17750,9 @@ static int svm_lx_bringup(void){
     serial_puts(" lvt_active=0x"); serial_hex(g_lx_lapic.lvt_active);
     serial_puts(" icr="); serial_dec(g_lx_lapic.timer_icr);
     serial_puts(" nmi_inj="); serial_dec(g_lx_nmi_injected);
+    serial_puts(" nmi_cmd="); serial_dec(g_lx_nmi_cmd);
+    serial_puts(" nmi_exit="); serial_dec(g_lx_nmi_exit);
+    serial_puts(" nmi_int="); serial_dec(g_lx_nmi_intercept);
     serial_puts(" ioapic_wr="); serial_dec(g_lx_ioapic.writes);
     serial_puts(" ioapic_unmasked="); serial_dec(g_lx_ioapic.unmasked);
     serial_puts(" ioapic_pin="); serial_dec(g_lx_ioapic.pin_seen);

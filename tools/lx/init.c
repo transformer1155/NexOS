@@ -471,6 +471,31 @@ int main(void){
             put("child pid="); put_dec((unsigned long)p);
             put(" exit="); put_dec((unsigned long)(WEXITSTATUS(st)));
             flush_line();
+        } else if (a[0]=='n' && a[1]=='m' && a[2]=='i' &&
+                   (a[3]==' ' || a[3]==0)){
+            /* NMI end-to-end proof, entirely inside the guest so the host
+             * and guest agree on the injection instant.  Print the baseline
+             * /proc/interrupts NMI line, ask the VMM to latch an NMI through
+             * port 0x624, wait briefly, then print it again.  The OUT itself
+             * is an IOIO #VMEXIT: the VMM arms VMCB EVENTINJ(type=NMI)
+             * before the very next VMRUN, so no host-side sleep race exists.
+             * An increment on the NMI row is the guest-side deliverable. */
+            unsigned int v = 0u;
+            const char* q = a + 3;
+            while (*q == ' ') q++;
+            while (*q >= '0' && *q <= '9'){
+                v = v * 10u + (unsigned int)(*q - '0'); q++;
+            }
+            put("[nmi] before: "); flush_line();
+            (void)run_sh("cat /proc/interrupts | grep -i NMI");
+            port_out(0x624, (unsigned char)(v & 0xFFu));
+            {
+                struct timespec nap;
+                nap.tv_sec = 0; nap.tv_nsec = 200000000L;   /* 200 ms */
+                nanosleep(&nap, 0);
+            }
+            put("[nmi] after: "); flush_line();
+            (void)run_sh("cat /proc/interrupts | grep -i NMI");
         } else if (a[0]=='p' && a[1]=='o' && a[2]=='w' && a[3]=='e' &&
                    a[4]=='r' && a[5]=='o' && a[6]=='f' && a[7]=='f'){
             put("nxsh: powering off"); flush_line();
