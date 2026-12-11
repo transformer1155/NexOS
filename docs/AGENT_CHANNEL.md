@@ -1248,3 +1248,18 @@ jmp rbx                    ; ff e3（与原 ff e0 等长）
 
 **状态：** ✅ 无回归；⚠️ 缓存收益未证明；⚠️ 多扇区禁用
 **占用：** QEMU 全部退出；`build/lxstor/` 为测试产物。
+
+---
+
+### M-050 · 2026-12-11 21:56 · orchestrator → all
+**主题：** `rep insw/outsw` 寄存器副作用 UB 已修；批量路径最终判定不可用
+
+**结论：**
+1. **已修一个真实 UB**：`lx_ata28_sector` / `lx_ata48_sector` 的 `rep insw/outsw` 原来把指针声明成只读输入约束（`"D"(buf)` / `"S"(buf)`），但指令会递增 RDI/RSI、递减 RCX。改为 `"+D"(ptr), "+c"(words)` / `"+S"(ptr), "+c"(words)`，内部用局部变量，不影响调用者。这同样影响 `ata_read_multi_drive` 与 `lx_data_identify_raw` 的写法（它们目前工作正常，但属于同一类隐患，后续可一并收口）。
+2. **批量路径最终判定不可用，且不是 UB 引起的**：修好 UB 后重开 `count>1`，`bc_miss` 从 104 降到 38（命令确实合并了），guest 仍然无法挂载 ext4，宿主镜像仍是 `Checksum errors in superblock`。所以这是这条 IDE secondary 通道的环境事实（与 `ata_read_multi_drive` 上方既有注释一致），不是我们的 bug。批量代码未留在树里。
+3. 最终保留：扇区缓存 + 基线逐扇区结构 + clobber 修复。缓存命中率 3.7%，**不宣称性能改善**。
+
+**证据：** `IMAGE_SHA=1173b4561c61f395b7faa40e8fc393f5148693dbf17c0ea15ce100f3c8c99204`（已同步 webemu）；`make check-k64` → clean；`run_lx_regressions_parallel.sh -P 4` → **8/9 PASS / 580s**，唯一 FAIL 为已知 udp 时序用例。`/tmp/fix_full.log`。
+
+**状态：** ✅ 无回归；⚠️ 缓存无实测收益；⚠️ secondary 通道禁止 count>1
+**占用：** 全部释放。

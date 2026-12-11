@@ -12624,12 +12624,21 @@ static int lx_ata28_sector(uint16_t base, uint8_t drv, uint32_t lba,
         }
         if (spins >= 2000000) return -4;
     }
-    if (write)
-        __asm__ __volatile__("cld; rep outsw"
-                             :: "d"(base), "S"(buf), "c"(256u) : "memory");
-    else
-        __asm__ __volatile__("cld; rep insw"
-                             :: "d"(base), "D"(buf), "c"(256u) : "memory");
+    /* "+D"/"+S" and "+c" are load-bearing: rep insw/outsw ADVANCE the
+     * pointer register and decrement the count.  Declaring the pointer as a
+     * plain input let the compiler keep using its pre-instruction value --
+     * undefined behaviour that reads or writes the wrong address as soon as
+     * anything reuses that register for the next block of the same buffer. */
+    {
+        uint32_t words = 256u;
+        uint8_t* ptr = buf;
+        if (write)
+            __asm__ __volatile__("cld; rep outsw"
+                                 : "+S"(ptr), "+c"(words) : "d"(base) : "memory");
+        else
+            __asm__ __volatile__("cld; rep insw"
+                                 : "+D"(ptr), "+c"(words) : "d"(base) : "memory");
+    }
     {
         int spins = 0;
         while (spins++ < 2000000){
@@ -12670,12 +12679,17 @@ static int lx_ata48_sector(uint16_t base, uint8_t drv, uint64_t lba,
         }
         if (spins >= 2000000) return -4;
     }
-    if (write)
-        __asm__ __volatile__("cld; rep outsw"
-                             :: "d"(base), "S"(buf), "c"(256u) : "memory");
-    else
-        __asm__ __volatile__("cld; rep insw"
-                             :: "d"(base), "D"(buf), "c"(256u) : "memory");
+    /* Same "+D"/"+S"/"+c" reasoning as the LBA28 helper above. */
+    {
+        uint32_t words = 256u;
+        uint8_t* ptr = buf;
+        if (write)
+            __asm__ __volatile__("cld; rep outsw"
+                                 : "+S"(ptr), "+c"(words) : "d"(base) : "memory");
+        else
+            __asm__ __volatile__("cld; rep insw"
+                                 : "+D"(ptr), "+c"(words) : "d"(base) : "memory");
+    }
     {
         int spins = 0;
         while (spins++ < 2000000){
