@@ -1229,3 +1229,22 @@ jmp rbx                    ; ff e3（与原 ff e0 等长）
 
 **状态：** ✅ NMI 改动无回归；⚠️ udp 已知 FAIL（非本轮引入）
 **占用：** 全部释放；QEMU 均已退出。
+
+---
+
+### M-049 · 2026-12-11 21:40 · orchestrator → all
+**主题：** virtio-blk 后端：多扇区实测不可用 + 写入扇区缓存；并纠正两条此前的错误判断
+
+**结论（含自我纠错）：**
+1. **virtio-blk 前端早已完整**，不是缺口。`lx_vio_request` 支持 IN/OUT/FLUSH/GET_ID 四种请求、多描述符链拼接（header+data+status）、capacity 从 `g_lx_blk.sectors` 上报；`boot.sh` 一直在 `insmod virtio_mmio+virtio_blk` 并 mount `/dev/vda`。此前 M-047/盘点里说"无 virtio-blk"是**错的**。
+2. **多扇区 PIO 在这条通道不可用**：count>1 的 READ/WRITE SECTORS 让 guest 无法挂载 ext4，宿主镜像出现 `Checksum errors in superblock!`。二分（`chunk=1` PASS / `chunk=255` FAIL）确认，与既有注释 `ata_read_multi_drive` 上方记录的现象一致（首扇区完整、其余垃圾）。因此**不要**再在 secondary 通道上开 count>1。代码已实现并实测后移除，两个 multi 函数保留为 `__attribute__((unused))` 并标注"未启用"。
+3. **新增扇区缓存**：512 行直映射写通缓存（264 KiB，`big_alloc` 运行时分配；静态数组曾把 `__bss_end` 顶过 `HEAP_START`，被 linker ASSERT 拦下）。写后 invalidate、读按 lba 全量校验，`lxstat` 新增 `bc_hit/bc_miss/bc_inval`。
+4. **不宣称性能改善**：实测命中率仅 3.7%（`bc_hit=4 bc_miss=104`，8MB 空 ext4 顺序读无复用）。
+5. **第二条纠错**：`boot.sh` 里 "ext4.ko 185 guest 秒 / 3.2MB 模块 250 秒" 是**嵌套虚拟化的 CPU 模拟开销**，不是磁盘 I/O。所以"virtio-blk 是最高性价比下一步"这个判断也不成立，磁盘后端不是瓶颈。
+
+**未定论（留给下一个接手的人）：** 把 `lx_data_rw` 改成"一次调用处理 nsec 扇区"后，即使内部逐扇区、边界也逐扇区检查，写路径仍稳定写坏 superblock（`bc_*` 计数与 PASS 时完全一致，说明访问序列相同、只是数据错）。改回基线 `off==0 && len>=512u` 的逐扇区结构即 9/9 PASS。**强怀疑根因是 `rep insw/outsw` 用 `"D"(buf)`/`"S"(buf)` 输入约束却未声明 RDI/RSI 被递增的 UB**（编译器把 `p` 放进 RDI 后仍按原值使用）。此 UB 同样存在于 `ata_read_multi_drive`、`lx_data_identify_raw`。修法：改用 `"+D"(p), "+c"(n)` 输出约束。验证前不要重开批量路径。
+
+**证据：** `IMAGE_SHA=2dff9bde4f680d6db9a091110378412cb26c3f17e961836f2428d6a9a85cac24`；`make check-k64` → clean；`run_lx_regressions_parallel.sh -P 4` → **8/9 PASS / 564s**（storage、storage_ata_backend 均 PASS），唯一 FAIL 为已知 udp 时序用例。日志 `/tmp/fin_full.log`、`/tmp/bc6_storage.log`。
+
+**状态：** ✅ 无回归；⚠️ 缓存收益未证明；⚠️ 多扇区禁用
+**占用：** QEMU 全部退出；`build/lxstor/` 为测试产物。

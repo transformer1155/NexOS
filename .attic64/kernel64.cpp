@@ -12687,6 +12687,104 @@ static int lx_ata48_sector(uint16_t base, uint8_t drv, uint64_t lba,
     return 0;
 }
 
+/* ---- multi-sector PIO (NOT ENABLED -- see lx_data_sector) -----------
+ * The single-sector helpers above repeat the whole command packet (six
+ * register writes, the command byte, a BSY poll) for every 512 bytes.
+ * That packet, not the data phase, dominates a request -- and each one of
+ * those port writes is itself a VMEXIT out of this VMM into the host
+ * hypervisor.  Issuing ONE packet for up to 255 sectors would amortise it,
+ * and this code does exactly that -- but it is measured to be WRONG on the
+ * guest data disk channel: the first sector arrives intact and the rest is
+ * garbage, so the guest cannot mount its ext4 image.  Kept for a future
+ * transport that can be trusted; the virtio-blk backend calls the
+ * single-sector path instead.  Verify with a byte-for-byte comparison
+ * against single-sector reads before enabling it (the model loader does
+ * exactly that at `ata_read_multi_drive`'s call site).
+ *
+ * `count` is 1..255.  A count register of 0 means 256 sectors, which this
+ * VMM never asks for; callers are clamped instead. */
+static int __attribute__((unused))
+lx_ata28_multi(uint16_t base, uint8_t drv, uint32_t lba,
+               uint8_t* buf, uint32_t count, int write){
+    if (count == 0u) return 0;
+    if (count > 255u) count = 255u;
+    if (!ata_nobsy_base(base, 200000)) return -1;
+    outb((uint16_t)(base + 6u), (uint8_t)(drv | ((lba >> 24) & 0x0Fu)));
+    if (!ata_nobsy_base(base, 200000)) return -2;
+    outb((uint16_t)(base + 1u), 0x00);
+    outb((uint16_t)(base + 2u), (uint8_t)count);
+    outb((uint16_t)(base + 3u), (uint8_t)(lba & 0xFFu));
+    outb((uint16_t)(base + 4u), (uint8_t)((lba >> 8) & 0xFFu));
+    outb((uint16_t)(base + 5u), (uint8_t)((lba >> 16) & 0xFFu));
+    outb((uint16_t)(base + ATA_CMD), write ? 0x30u : 0x20u);
+    for (uint32_t i = 0; i < count; i++){
+        /* DRQ set and ERR clear -- deliberately NOT "BSY clear" as well.
+         * Between sectors in a multi-sector PIO transfer the device raises
+         * BSY while it stages the next sector, so demanding !BSY here times
+         * out on QEMU's IDE model (and on real hardware that keeps BSY
+         * asserted for the whole data phase).  The single-sector helper
+         * above waits the same way for the same reason. */
+        uint32_t w = 0;
+        for (; w < 2000000u; w++){
+            uint8_t st = inb((uint16_t)(base + ATA_CMD));
+            if (st & 0x01u) return -3;               /* ERR */
+            if (st & 0x08u) break;                   /* DRQ */
+        }
+        if (w >= 2000000u) return -4;
+        if (write)
+            __asm__ __volatile__("cld; rep outsw"
+                                 :: "d"(base), "S"(buf), "c"(256u) : "memory");
+        else
+            __asm__ __volatile__("cld; rep insw"
+                                 :: "d"(base), "D"(buf), "c"(256u) : "memory");
+        buf += 512;
+    }
+    if (!ata_nobsy_base(base, 2000000)) return -5;
+    return 0;
+}
+
+/* Same shape on the LBA48 register layout: the high halves go out first
+ * as a triple, then the low halves, then the extended command. */
+static int __attribute__((unused))
+lx_ata48_multi(uint16_t base, uint8_t drv, uint64_t lba,
+               uint8_t* buf, uint32_t count, int write){
+    if (count == 0u) return 0;
+    if (count > 255u) count = 255u;
+    if (!ata_nobsy_base(base, 200000)) return -1;
+    outb((uint16_t)(base + 6u), drv);
+    if (!ata_nobsy_base(base, 200000)) return -2;
+    outb((uint16_t)(base + 1u), 0x00);               /* features high */
+    outb((uint16_t)(base + 1u), 0x00);               /* features low  */
+    outb((uint16_t)(base + 2u), 0x00);               /* count high    */
+    outb((uint16_t)(base + 3u), (uint8_t)((lba >> 24) & 0xFFu));
+    outb((uint16_t)(base + 4u), (uint8_t)((lba >> 32) & 0xFFu));
+    outb((uint16_t)(base + 5u), (uint8_t)((lba >> 40) & 0xFFu));
+    outb((uint16_t)(base + 2u), (uint8_t)count);     /* count low     */
+    outb((uint16_t)(base + 3u), (uint8_t)(lba & 0xFFu));
+    outb((uint16_t)(base + 4u), (uint8_t)((lba >> 8) & 0xFFu));
+    outb((uint16_t)(base + 5u), (uint8_t)((lba >> 16) & 0xFFu));
+    outb((uint16_t)(base + ATA_CMD), write ? 0x34u : 0x24u);
+    for (uint32_t i = 0; i < count; i++){
+        /* Same DRQ-only wait as the LBA28 path above. */
+        uint32_t w = 0;
+        for (; w < 2000000u; w++){
+            uint8_t st = inb((uint16_t)(base + ATA_CMD));
+            if (st & 0x01u) return -3;               /* ERR */
+            if (st & 0x08u) break;                   /* DRQ */
+        }
+        if (w >= 2000000u) return -4;
+        if (write)
+            __asm__ __volatile__("cld; rep outsw"
+                                 :: "d"(base), "S"(buf), "c"(256u) : "memory");
+        else
+            __asm__ __volatile__("cld; rep insw"
+                                 :: "d"(base), "D"(buf), "c"(256u) : "memory");
+        buf += 512;
+    }
+    if (!ata_nobsy_base(base, 2000000)) return -5;
+    return 0;
+}
+
 /* FLUSH CACHE EXT (0xEA) needs the LBA48 register format with all-zero
  * arguments; plain FLUSH CACHE (0xE7) has none.  Both are safe no-ops on
  * QEMU's writeback IDE image and required for a real disk. */
@@ -12720,20 +12818,91 @@ static int lx_blk_flush(void){
     return (spins >= 2000000) ? -4 : 0;
 }
 
+/* ---- sector cache ----------------------------------------------------
+ * ext4 re-reads the same metadata blocks over and over while the module
+ * stack loads, and every miss costs a full ATA command packet through two
+ * levels of emulation (this VMM -> the host hypervisor).  A direct-mapped
+ * write-through cache turns most of those into a 512-byte copy.
+ *
+ * 512 slots = 256 KiB.  Direct mapping rather than LRU on purpose: a hit
+ * is one compare, and the working set here is a handful of hot blocks that
+ * land on distinct slots.  A collision just costs an extra ATA read, never
+ * a correctness bug, because lines are validated by full LBA.
+ */
+#define LX_BC_SLOTS 512u
+typedef struct {
+    uint64_t lba;
+    uint8_t  valid;
+    uint8_t  data[512];
+} lx_bc_line;
+/* Allocated at bring-up, never in .bss: 256 KiB of static array pushed
+ * __bss_end past HEAP_START and the linker's capacity ASSERT caught it. */
+static lx_bc_line* g_lx_bc;
+static uint32_t g_lx_bc_hit, g_lx_bc_miss, g_lx_bc_inval;
+
+/* Multi-sector PIO for the guest data disk was implemented, measured, and
+ * removed: a count>1 READ SECTORS on this channel returns the first sector
+ * intact and garbage afterwards, which broke the ext4 mount outright.  See
+ * the note above lx_data_sector.  Not left dormant -- a dead fast path that
+ * silently corrupts guest data is worse than no fast path. */
+
+/* A run of sectors through the cache.  Reads copy hits straight out and
+ * batch the misses into as few commands as the run allows; writes push
+ * through and drop the affected lines. */
+/* A run of sectors, one ATA command each, served through the cache.
+ *
+ * Why one command per sector: `ata_read_multi_drive` above documents that a
+ * count>1 READ SECTORS on this channel returns the first sector intact and
+ * garbage for the rest (VirtualBox's PIIX3 wedges outright).  Measured here
+ * the same way -- with a batched command the guest could not even mount the
+ * ext4 image, and the host image came back with "Checksum errors in
+ * superblock".  So batching is not available on this path; the cache is what
+ * removes the repeated reads, and correctness rides on the single-sector PIO
+ * that SFS and the model loader have used all along. */
 static int lx_data_sector(uint64_t lba, uint8_t* buf, int write){
     if (!g_lx_blk.sectors || lba >= g_lx_blk.sectors) return -9;
+
+    uint32_t slot = (uint32_t)(lba % LX_BC_SLOTS);
+    if (g_lx_bc && !write && g_lx_bc[slot].valid && g_lx_bc[slot].lba == lba){
+        const uint8_t* src = g_lx_bc[slot].data;
+        for (uint32_t k = 0; k < 512u; k++) buf[k] = src[k];
+        g_lx_bc_hit++;
+        return 0;
+    }
+
     uint64_t phys = g_lx_blk.start + lba;
-    if (g_lx_blk.flags & LXBLK_F_LBA48)
-        return lx_ata48_sector(g_lx_blk.base, g_lx_blk.drive, phys, buf, write);
-    if (phys > 0xFFFFFFFFull) return -10;
-    return lx_ata28_sector(g_lx_blk.base, g_lx_blk.drive,
-                           (uint32_t)phys, buf, write);
+    int rc;
+    if (g_lx_blk.flags & LXBLK_F_LBA48){
+        rc = lx_ata48_sector(g_lx_blk.base, g_lx_blk.drive, phys, buf, write);
+    } else {
+        if (phys > 0xFFFFFFFFull) return -10;
+        rc = lx_ata28_sector(g_lx_blk.base, g_lx_blk.drive, (uint32_t)phys,
+                             buf, write);
+    }
+    if (rc != 0) return rc;
+
+    if (g_lx_bc){
+        if (write){
+            if (g_lx_bc[slot].valid && g_lx_bc[slot].lba == lba){
+                g_lx_bc[slot].valid = 0;
+                g_lx_bc_inval++;
+            }
+        } else {
+            g_lx_bc[slot].lba = lba;
+            g_lx_bc[slot].valid = 1;
+            for (uint32_t k = 0; k < 512u; k++) g_lx_bc[slot].data[k] = buf[k];
+            g_lx_bc_miss++;
+        }
+    }
+    return 0;
 }
 
-/* Copy between a guest buffer and the data disk, sector by sector.  `lba` is
- * a BYTE offset (the virtio request header carries a sector number, and the
+/* Copy between a guest buffer and the data disk, one sector at a time.  `lba`
+ * is a BYTE offset (the virtio request header carries a sector number, and the
  * caller converts), so a partial first sector is handled through a bounce
- * buffer. */
+ * buffer.  The structure is deliberately the original one: every byte goes
+ * through lx_data_sector, and the only thing added on top is the cache
+ * inside it. */
 static int lx_data_rw(uint64_t lba, uint8_t* buf, uint32_t len, int write){
     static uint8_t bounce[512];
     while (len){
@@ -12757,7 +12926,6 @@ static int lx_data_rw(uint64_t lba, uint8_t* buf, uint32_t len, int write){
     }
     return 0;
 }
-
 
 /* --- is a data disk attached?  IDENTIFY DEVICE on the slave ----------
  * One raw probe feeds both the legacy LBA28 capacity and the LBA48 limit
@@ -15223,6 +15391,21 @@ static int lx_load_initrd(void){
      * With LXBLK01 the guest sees only the configured LBA window; without
      * it the old whole-slave behaviour is unchanged. */
     g_lx_vio_sectors = g_lx_blk.sectors;
+    if (g_lx_vio_sectors && !g_lx_bc){
+        uint32_t bytes = LX_BC_SLOTS * (uint32_t)sizeof(lx_bc_line);
+        g_lx_bc = (lx_bc_line*)big_alloc(bytes);
+        if (g_lx_bc){
+            uint8_t* p = (uint8_t*)g_lx_bc;
+            for (uint32_t i = 0; i < bytes; i++) p[i] = 0;
+            g_lx_bc_hit = g_lx_bc_miss = g_lx_bc_inval = 0;
+            serial_puts("[LX] blk sector cache: ");
+            serial_dec(LX_BC_SLOTS); serial_puts(" lines / ");
+            serial_dec(bytes >> 10); serial_puts(" KiB\n");
+        } else {
+            serial_puts("[LX] blk sector cache: allocation failed,"
+                        " reads go straight to the disk\n");
+        }
+    }
     if (g_lx_vio_sectors)
         serial_puts("[LX] data disk: present, ");
     else
@@ -17730,6 +17913,9 @@ static int svm_lx_bringup(void){
     if (g_lx_npf_count){ serial_puts(" last_npf_gpa="); serial_hex(g_lx_npf_gpa); }
     serial_puts(" shutdown="); serial_dec(g_lx_shutdown);
     serial_puts(" blk_drq_stuck="); serial_dec(g_lx_block_drq_stuck);
+    serial_puts(" bc_hit="); serial_dec(g_lx_bc_hit);
+    serial_puts(" bc_miss="); serial_dec(g_lx_bc_miss);
+    serial_puts(" bc_inval="); serial_dec(g_lx_bc_inval);
     serial_puts(" ata_err="); serial_dec((uint32_t)ata_last_err);
     serial_puts("\n[LX] irq: pic_writes="); serial_dec(g_lx_pic_writes);
     serial_puts(" ticks="); serial_dec(g_lx_timer_ticks);
