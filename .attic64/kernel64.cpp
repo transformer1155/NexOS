@@ -2486,6 +2486,10 @@ volatile uint16_t* VGA_MEMORY = reinterpret_cast<volatile uint16_t*>(0xB8000);
 extern "C" void fb_console_init(void);
 extern "C" void fb_console_render(void);
 extern "C" void fb_console_force_redraw(void);
+// fb_console_render() refuses to paint while the window manager owns the
+// screen.  A full-screen guest IS the screen for the duration of its run, so
+// the kernel has to say so explicitly; see lx_guest_run().
+extern "C" void fb_console_set_guest_owns(int on);
 static bool g_fb_console_mode = false;
 
 namespace {
@@ -5425,6 +5429,24 @@ static void run_command(const char* line);  // forward declaration
 // so repeating it inside one boot would leak a large physical range.
 static bool     g_lx_manual_used   = false;   // consumed the one-shot
 static bool     g_lx_manual_active = false;   // guest running via CLI/hotkey
+/* 1 while the guest owns the screen: lx_mailbox_poll() then mirrors the
+ * guest's console bytes into the kernel text terminal, and the VMRUN loop
+ * repaints it.  Before this the guest's console existed only on COM1, so a
+ * launch from the desktop (or the on-screen shell) showed nothing. */
+static int      g_lx_con_mirror    = 0;
+static uint32_t g_lx_con_pending   = 0;       // bytes written since last repaint
+static uint32_t g_lx_con_bytes      = 0;      // bytes mirrored into the terminal
+static uint64_t g_lx_con_dirty_at  = 0;       // TSC of the last console repaint
+
+/* One guest console byte -> the NexOS text terminal.  '\r' is dropped: the
+ * guest's ttyS0 console emits CRLF, and Terminal's line model has no carriage
+ * return (it would be stored as a character and eat a cell of every line). */
+static void lx_con_put(uint8_t b){
+    if (b == '\r') return;
+    term.put_char((char)b);
+    g_lx_con_pending++;
+    g_lx_con_bytes++;
+}
 static bool     g_lx_f12_down      = false;   // i8042 auto-repeat latch
 static bool     g_lx_f12_armed     = false;   // first tap of a double tap
 static uint32_t g_lx_f12_ts        = 0;
@@ -8994,6 +9016,118 @@ extern "C" void cmd_distnet(const char* args);
 // No QEMU `loader` magic, no isa-debug-exit.  The guest comes back through
 // its own port-0x623 power-off handshake (:13972-13978 -> :13844-13849),
 // which ends the VMRUN loop and returns from svm_lx_bringup().
+//
+// Policy lives in the two callers, not here: `lxguest` demands root and an
+// interactive session, the desktop icon is already an explicit click.  The
+// shared part is the machine takeover itself, which must not be duplicated
+// -- the flag dance around svm_lx_bringup() (manual_used/active, F12 latch,
+// IF restore) is exactly the state that a second copy gets wrong.
+static int lx_guest_run(void){
+    g_lx_manual_used   = true;
+    g_lx_manual_active = true;
+    g_lx_f12_down      = false;
+    g_lx_f12_armed     = false;
+    /* The guest console is mirrored into this text terminal from now on
+     * (lx_mailbox_poll).  Arriving from the desktop, the LFB still holds a
+     * composited frame while the text snapshot matches VGA_MEMORY, and
+     * fb_console_render is incremental -- without the forced repaint the
+     * guest's first screen would show as dirty-cell patches. */
+    g_lx_con_mirror = 1;
+    /* The window manager still thinks it owns the screen, and fb_console_render
+     * returns early in that state -- which is why the first attempt at this
+     * showed the DESKTOP on screen while 29 kB of guest console went into the
+     * terminal buffer.  Hand the display to the text console for the duration
+     * of the run; leaving, hand it back (the next compositor frame repaints). */
+    fb_console_set_guest_owns(1);
+    /* Deterministic, once per run: the acceptance test asserts this line,
+     * not a marker buried in a per-byte path. */
+    serial_puts("[LX] console mirror: guest console bytes will also be"
+                " drawn on the text screen\n");
+    /* The guest's own bytes already reach COM1 through its UART.  Terminals
+     * wrote them a second time while the command-console sink was installed
+     * (that is: whenever the launch came from a COM1 command), which showed
+     * up as every character in the guest log being doubled.  Drop the sink
+     * for the duration so the screen and the serial log each get one copy. */
+    ssh_out_fn_t sink_prev = term_swap_ssh_sink(nullptr);
+    /* A clean screen: this is a terminal window opening onto the guest, not
+     * the tail end of the NexOS shell's scrollback. */
+    term.clear_screen();
+    term.write("Booting Linux bzImage as an SVM guest...\n");
+    term.write("Type 'poweroff' inside the guest to return to NexOS.\n");
+    term.render();
+
+    int rc = svm_lx_bringup();
+
+    /* svm_lx_bringup() re-enables interrupts before reporting.  The shell
+     * itself now runs with IF=1 (irq_subsystem_init turns interrupts on so a
+     * driver can own a line), so restore THAT state rather than disabling
+     * them -- leaving IF=0 here would silently deafen every driver for the
+     * rest of the session. */
+    __asm__ __volatile__("sti" ::: "memory");
+    g_lx_manual_active = false;
+    g_lx_con_mirror    = 0;
+    fb_console_set_guest_owns(0);
+    term_swap_ssh_sink(sink_prev);
+    if (rc == 0) term.write("Linux guest exited; NexOS shell resumed.\n");
+    else         term.write("Linux guest bring-up failed (see COM1 log).\n");
+    term.render();
+    /* Honest end-of-session marker on COM1.  The desktop payload cannot print
+     * one: NEX_SYS_LXGUEST is deferred, so the payload's syscall returns
+     * immediately and its own "LINUX_APP_RC" lands BEFORE the guest even
+     * boots.  Only the kernel knows when the session really ended. */
+    serial_puts("[LX] guest session finished rc=");
+    if (rc < 0){ serial_puts("-"); serial_dec((uint32_t)(-rc)); }
+    else        serial_dec((uint32_t)rc);
+    serial_puts("\n");
+    return rc;
+}
+
+/* Called from pkg_shell_tick() after the ring-3 shell tick has completely
+ * unwound (NEX_SYS_LXGUEST, i.e. the "linux" desktop icon).  The caller is
+ * a package, not the shell, so there is no root gate: clicking the icon is
+ * the authorisation.  The one-shot rule still applies -- a second boot in
+ * the same session would need a second kernel image window. */
+extern "C" void nexos_lx_guest_request(void){
+    if (g_lx_manual_active){
+        serial_puts("[LX] app launch refused: a guest is already running\n");
+        return;
+    }
+    if (g_lx_manual_used){
+        serial_puts("[LX] app launch refused: one-shot already used this session\n");
+        term.write("linux: one-shot only; reboot to start another Linux guest\n");
+        return;
+    }
+    serial_puts("[LX] app launch: package requested the Linux guest\n");
+    /* The guest owns the machine and draws on the TEXT console, which in GUI
+     * mode is the framebuffer console hidden behind the compositor.  Leave the
+     * desktop before booting instead of booting under it:
+     *   - the text console is the surface this app opens;
+     *   - coming back INTO the compositor after a long guest session is not
+     *     safe yet: 3 of 4 runs died with a silent machine reset (no
+     *     [DIAG-FAULT], QEMU logged a plain CPU Reset, i.e. a triple fault
+     *     inside the vCPU) while repainting the managed taskbar overlay in
+     *     the frame after the guest returned.  The text console path is the
+     *     one the headless `lxguest` acceptance has always exercised.
+     * See docs/AGENT_CHANNEL.md M-052 for the measurements. */
+    if (gui_is_active()){
+        serial_puts("[LX] app launch: leaving the desktop for the text console\n");
+        gui_exit();
+    }
+    (void)lx_guest_run();
+    /* Back in the kernel with the desktop already gone.  The frame this call
+     * was made from still finishes (render_all continues after the shell
+     * tick), and that tail flips desktop pixels over the LFB -- so ask for a
+     * FULL text-console repaint on the NEXT render, which the text shell's
+     * login prompt triggers immediately.  The request must be the LAST thing
+     * here: our own term.render() below would consume it, and the desktop
+     * tail that follows would win (measured: desktop with a terminal-shaped
+     * hole in the middle). */
+    term.write("linux: guest ended. Log in, then type 'gui' for the desktop.\n");
+    term.render();
+    fb_console_force_redraw();
+    serial_puts("[LX] app session returned to the text console\n");
+}
+
 static void cmd_lxguest(void){
     if (!is_root()){
         term.write("lxguest: root required (use sudo lxguest)\n");
@@ -9011,27 +9145,7 @@ static void cmd_lxguest(void){
         term.write("lxguest: interactive only (scripted launch refused)\n");
         return;
     }
-
-    g_lx_manual_used   = true;
-    g_lx_manual_active = true;
-    g_lx_f12_down      = false;
-    g_lx_f12_armed     = false;
-    term.write("Booting Linux bzImage as an SVM guest...\n");
-    term.write("Type 'poweroff' inside the guest to return to NexOS.\n");
-    term.render();
-
-    int rc = svm_lx_bringup();
-
-    /* svm_lx_bringup() re-enables interrupts before reporting.  The shell
-     * itself now runs with IF=1 (irq_subsystem_init turns interrupts on so a
-     * driver can own a line), so restore THAT state rather than disabling
-     * them -- leaving IF=0 here would silently deafen every driver for the
-     * rest of the session. */
-    __asm__ __volatile__("sti" ::: "memory");
-    g_lx_manual_active = false;
-    if (rc == 0) term.write("Linux guest exited; NexOS shell resumed.\n");
-    else         term.write("Linux guest bring-up failed (see COM1 log).\n");
-    term.render();
+    (void)lx_guest_run();
 }
 
 static void run_command(const char* line){
@@ -15486,7 +15600,15 @@ static void lx_mailbox_poll(void){
          ((uint32_t)mb[6] << 16) | ((uint32_t)mb[7] << 24);
     while (g_lx_mail_rd != wr){
         uint32_t idx = g_lx_mail_rd % (0x200000u - 8u);
-        serial_putc((char)mb[8u + idx]);
+        char ch = (char)mb[8u + idx];
+        serial_putc(ch);
+        /* On-screen half: the same bytes go into the text terminal, which
+         * fb_console_render blits to the LFB.  The guest is the only writer
+         * of this display while it runs, so no cursor arbitration is
+         * needed.  g_lx_con_pending is drained into one repaint by the
+         * VMRUN loop, not one repaint per byte -- a full-screen blit per
+         * character would cost more than the guest itself. */
+        if (g_lx_con_mirror) lx_con_put((uint8_t)ch);
         g_lx_mail_rd++;
     }
 }
@@ -17579,7 +17701,15 @@ static int lx_handle_exit(uint32_t exitcode){
          * three times the budget; the guest's own "halted" message and the
          * 120 s wall bound still end the run. */
         uint32_t hlt_cap = g_lx_nvcpu > 1u ? 20000u : 400u;
-        if (lx_acked_ticks() >= LX_TICK_GOAL || g_lx_hlt_count >= hlt_cap){
+        /* Interactive session (the "Linux" desktop app): these caps exist so a
+         * headless harness never hangs on a guest that has finished and parked
+         * in HLT.  They must NOT apply here -- a real shell idles in HLT
+         * between commands, so the cap fired during `sleep 90` and tore the
+         * guest down under the user (measured: hlt=400, run over, desktop
+         * back on screen).  The guest's own power-off is the only exit; the
+         * 900 s guest-time bound below is the safety net. */
+        if (!g_lx_con_mirror &&
+            (lx_acked_ticks() >= LX_TICK_GOAL || g_lx_hlt_count >= hlt_cap)){
             serial_puts("[LX] guest acknowledged "); serial_dec(lx_acked_ticks());
             serial_puts(" timer interrupts; stopping the run\n");
             return 0;
@@ -17607,6 +17737,28 @@ static int lx_handle_exit(uint32_t exitcode){
          * because every guest-side output path (kmsg->printk->console,
          * ttyS0 write) ended up swallowed once the shell ran inside a
          * PREEMPT(lazy) kernel whose printk kthread never got scheduled. */
+        /* Guest COM1 (0x3F8..0x3FF).  Normally NOT intercepted at all: the
+         * guest writes the real UART, which is why its kernel log shares
+         * this serial log at zero cost (see the design note above).  When
+         * the guest was started from the desktop the console has to be
+         * VISIBLE, so the IOPM arms this window and every access is
+         * forwarded by hand: OUT goes to the real UART and to the text
+         * terminal, IN goes to the real port -- the 8250 driver polls
+         * LSR.THRE before every byte, and answering that from a model
+         * instead of the hardware is how a console deadlocks. */
+        if (port >= 0x3F8u && port <= 0x3FFu && g_lx_con_mirror){
+            if (is_in){
+                lx_set_rax(v, inb((uint16_t)port));
+            } else {
+                uint8_t b = (uint8_t)(rax & 0xFFu);
+                outb((uint16_t)port, (uint8_t)b);
+                if (port == 0x3F8u) lx_con_put(b);
+            }
+            uint32_t adv = nextrip ? nextrip : (rip + (len ? len : 1u));
+            vm_put32_(v, VMCB_SAVE_RIP, adv);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+            return 1;
+        }
         if (port == 0x621u && !is_in){
             /* ttyS1 (0x2F8), NOT ttyS0: the guest's own console writes go
              * straight through to the SAME 0x3F8 UART this VMM uses for its
@@ -17615,6 +17767,9 @@ static int lx_handle_exit(uint32_t exitcode){
              * came from.  The forwarded byte lands on QEMU's second serial
              * port instead, an independent file with no contention. */
             outb(0x2F8, (uint8_t)(rax & 0xFFu));
+            /* The nxsh console rides this port; when the guest was started
+             * from the desktop its output belongs on the screen too. */
+            if (g_lx_con_mirror) lx_con_put((uint8_t)(rax & 0xFFu));
             uint32_t adv = nextrip ? nextrip : (rip + (len ? len : 2u));
             vm_put32_(v, VMCB_SAVE_RIP, adv);
             vm_put32_(v, VMCB_CLEAN_V2, 0);
@@ -17735,6 +17890,51 @@ static int lx_handle_exit(uint32_t exitcode){
             }
             /* Writes are swallowed: a guest asking to sleep would be
              * asking for a power transition we do not implement. */
+            uint32_t adv = nextrip ? nextrip : (rip + (len ? len : (is_in ? 1u : 2u)));
+            vm_put32_(v, VMCB_SAVE_RIP, adv);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+            return 1;
+        }
+        if (port == 0x64u){
+            /* i8042 command port (see the IOPM arm): forward everything so
+             * the guest's keyboard-controller probe works, but never let the
+             * reset pulse (0xFE) reach the real chipset.  That byte is part
+             * of the guest's OWN shutdown sequence, and on real hardware it
+             * reboots the machine -- which here means rebooting NexOS. */
+            if (is_in){
+                lx_set_rax(v, inb(0x64u));
+            } else {
+                uint8_t b = (uint8_t)(rax & 0xFFu);
+                if (b == 0xFEu){
+                    serial_puts("[LX] swallowed guest i8042 reset"
+                                " (port 0x64 <- 0xFE)\n");
+                } else {
+                    serial_puts("[LX] guest out 0x64 <- 0x"); serial_hex(b);
+                    serial_puts(" (forwarded)\n");
+                    outb(0x64u, b);
+                }
+            }
+            uint32_t adv = nextrip ? nextrip : (rip + (len ? len : (is_in ? 1u : 2u)));
+            vm_put32_(v, VMCB_SAVE_RIP, adv);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+            return 1;
+        }
+        if (port == 0x92u){
+            /* Port A / A20.  Reads pass through (the ROM's A20 probe needs the
+             * real bit) and so do writes that merely ENABLE A20; only the
+             * write that would clear it is refused, because that aliases every
+             * address above 1 MiB and destroys NexOS on the spot. */
+            if (is_in){
+                lx_set_rax(v, inb(0x92u));
+            } else {
+                uint8_t b = (uint8_t)(rax & 0xFFu);
+                if ((b & 0x02u) == 0){
+                    serial_puts("[LX] REFUSED guest A20-disable (0x92 <- 0x");
+                    serial_hex(b); serial_puts(")\n");
+                } else {
+                    outb(0x92u, b);
+                }
+            }
             uint32_t adv = nextrip ? nextrip : (rip + (len ? len : (is_in ? 1u : 2u)));
             vm_put32_(v, VMCB_SAVE_RIP, adv);
             vm_put32_(v, VMCB_CLEAN_V2, 0);
@@ -18371,6 +18571,23 @@ static int svm_lx_bringup(void){
          * set". */
         for (uint16_t pt = 0x600u; pt <= 0x607u; pt++)
             iopm[pt >> 3] |= (uint8_t)(1u << (pt & 7u));
+        /* 0x64 = i8042 command port.  This one is not about a feature: the
+         * guest's i8042 driver sends KBD_CCMD_RESET (0xFE) while shutting the
+         * controller down, and `0x64 <- 0xFE` PULSES THE RESET LINE OF THE
+         * REAL MACHINE.  Un-intercepted, the guest's power-off therefore
+         * rebooted QEMU itself: measured as a second "CPU Reset" in QEMU's
+         * cpu_reset log, exit code 0, and not one line of NexOS output after
+         * the VMM's summary -- the desktop never came back.  Arming the port
+         * lets the handler swallow exactly that byte and forward everything
+         * else, so the guest still probes a working i8042. */
+        iopm[0x64u >> 3] |= (uint8_t)(1u << (0x64u & 7u));
+        /* 0xCF9 (PCI reset control) is NOT armed on purpose: a dword access to
+         * 0xCF8 -- the PCI config-address register, which every PCI probe
+         * uses -- spans 0xCF9, so arming it turns ordinary config reads into
+         * exits ("unexpected port access 0xCF8") and stops the guest at its
+         * first PCI touch.  The guest's only reset route that matters in
+         * practice is the one below (i8042) and the A20 port. */
+        iopm[0x92u >> 3]  |= (uint8_t)(1u << (0x92u & 7u));
         /* 0x620 = virtual keyboard (host-injected keystrokes; 0x3E8 would
          * collide with the 8250 driver's legacy COM3 probe).  0x621 =
          * virtual console output, one byte per OUT. */
@@ -18382,6 +18599,16 @@ static int svm_lx_bringup(void){
          * in-guest nxsh `nmi <vcpu>` builtin so the host and guest can agree
          * on the injection instant without a racy serial handshake. */
         iopm[0x624u >> 3] |= (uint8_t)(1u << (0x624u & 7u));
+        /* Console mirror (guest launched from the desktop): arm the whole
+         * 16550 window so every byte the guest prints can be copied to the
+         * text screen.  One extra #VMEXIT per UART access, paid only in
+         * this mode -- the headless acceptance runs keep the passthrough
+         * and stay byte-for-byte as fast as before. */
+        if (g_lx_con_mirror){
+            for (uint16_t pt = 0x3F8u; pt <= 0x3FFu; pt++)
+                iopm[pt >> 3] |= (uint8_t)(1u << (pt & 7u));
+            serial_puts("[LX] console mirror armed: UART window intercepted\n");
+        }
         serial_puts("[LX] IOPM: virtual 8259 (20h/21h/A0h/A1h) + 8254 (40h-43h/61h)"
                     " + ACPI PM1 (600h-607h) + vkbd (620h/621h)\n");
     }
@@ -18629,6 +18856,27 @@ static int svm_lx_bringup(void){
             }
         }
         lx_mailbox_poll();   /* drain guest console bytes (zero VMEXITs) */
+        /* On-screen console: one repaint per chunk of guest output, not one
+         * per byte.  256 bytes is roughly four text lines, which is the
+         * coarsest rate that still reads as "live" at the guest's 115200
+         * baud ceiling; the blit itself is a memcpy of dirty cells.
+         * The time tail-flush matters as much as the size trigger: the guest
+         * goes quiet after its last line (waiting for input), and without it
+         * the final partial chunk stayed in the buffer, invisibly, while the
+         * screen showed a stale prompt. */
+        if (g_lx_con_mirror){
+            if (g_lx_con_pending >= 256u){
+                g_lx_con_pending = 0;
+                g_lx_con_dirty_at = lx_tsc();
+                term.render();
+            } else if (g_lx_con_pending &&
+                       (lx_tsc() - g_lx_con_dirty_at) >
+                           (uint64_t)(g_lx_tsc_khz * 100u)){
+                g_lx_con_pending = 0;
+                g_lx_con_dirty_at = lx_tsc();
+                term.render();
+            }
+        }
         lx_kbd_poll();       /* drain typed bytes from the live 16550 */
         /* Host COM1 commands are NOT handled by kernel_exec_line() while
          * this loop owns the machine; drain the `lxinject nmi <vcpu>`
@@ -18787,6 +19035,7 @@ static int svm_lx_bringup(void){
     serial_puts(" bc_hit="); serial_dec(g_lx_bc_hit);
     serial_puts(" bc_miss="); serial_dec(g_lx_bc_miss);
     serial_puts(" bc_inval="); serial_dec(g_lx_bc_inval);
+    serial_puts(" con_bytes="); serial_dec(g_lx_con_bytes);
     serial_puts(" ata_err="); serial_dec((uint32_t)ata_last_err);
     serial_puts("\n[LX] irq: pic_writes="); serial_dec(g_lx_pic_writes);
     serial_puts(" ticks="); serial_dec(g_lx_timer_ticks);

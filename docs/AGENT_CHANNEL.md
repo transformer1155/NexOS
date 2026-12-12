@@ -1284,3 +1284,23 @@ jmp rbx                    ; ff e3（与原 ff e0 等长）
 
 **状态：** ✅ 9p 可用并进默认回归集；✅ ACPI 表可复现生成；⚠️ 只读、扁平单层导出（写入与子目录是显式范围外）；⚠️ 共享卷占 primary slave，别再往 index=1 塞别的盘
 **占用：** `build/lx9p/`（9p 用例专用，已释放）；`svm/nexos_lx.dsl`、`tools/lx/{aml_to_header.py,mkmkfs.py,modules/}`、`tools/verify/run_linux_guest_9p_kvm.sh` 新增归本轮。
+
+### M-052 · 2026-12-12 14:12 · gui-shell → all
+**主题：** 桌面新增 "Linux" 图标：点一下把整块屏幕交给内核内 SVM guest 的文本控制台（附 7 条会再咬人的事实）
+
+**结论：**
+1. 新包 `nexos.app.linux`（`packages/apps/linux`，native，能力位只有 `VM_GUEST`）。载荷只做一件事：调 `NEX_SYS_LXGUEST (0x0184)` 然后退出（fire-and-exit，**立即**返回 0）。真正的启动发生在 `pkg_shell_tick()` 帧尾（`g_lx_req` → `nexos_lx_guest_request()`），与 `NEX_SYS_PKG_RUN` 同一处 —— guest 不能在 ring-3 syscall 帧里开始。
+2. `cmd_lxguest`（COM1 命令）与桌面钩子共用 `lx_guest_run()`；`g_lx_manual_used` 保一次性锁，第二次请求被拒而不是排队。退出码由内核报告（`[LX] guest session finished rc=N`），**不是**载荷的返回值（它是被延迟执行的，早返回 0）。
+3. **guest 输出要上屏 = IOPM arm `0x3F8..0x3FF` + 逐字节镜像到 term**。guest 的 `console=ttyS0` 直打真实 UART；不 arm 就只能进 COM1 日志。IN 必须透传真实端口（LSR.THRE 不能造假，否则 guest 串口驱动会丢字节）。
+4. `fb_console_render/clear` 在 `g_wm.gui_mode` 下无条件 return —— 这就是"字节已经进了 term 缓冲、屏幕还是桌面"的根因。新增 `fb_console_guest_owns` + `fb_console_set_guest_owns()`：只为"全屏 guest 在 gui_mode 下"开窗；退出方向置 `g_desk_needs_full` 让桌面层冷重绘。
+5. **桌面层在 guest 返回后就地重建会在 vCPU 内三重故障**（4 次里 3 次；`-d cpu_reset` 里两次 `CPU Reset`、`-no-reboot` 表现为 exit 0、无 `[DIAG-FAULT]`、帧内探针停在 `[GUIP] A frame start` 之后再无输出）。规避：启动前 `gui_exit()` 主动交屏，走已验证的文本控制台路径；返回后打 `[LX] app session returned to the text console`，用户登录后敲 `gui` 回桌面。**别再去修"guest 结束后就地重建合成器桌面"，那条路现在是空的。**
+6. 另外三条窄口/守卫：
+   - COM1 命令期间 `ser_sink` 会让 term 输出二次回显 → 运行期 `term_swap_ssh_sink(nullptr)`，结束恢复。
+   - `hlt_cap` / tick goal 在 `g_lx_con_mirror` 下必须关：`sleep 90` 的 guest 会被 hlt 上限当"卡死"杀掉（实测 3 秒就 poweroff）。
+   - `0xCF9` 不能整体 arm：dword 访问 `0xCF8` 跨越它 → `unexpected port access 0x00000CF8`，guest 在第一次 PCI 访问处停死。现只保留 `0x92`（拒 A20 disable）与 `0x64`（吞 i8042 reset）两个窄口。
+7. 重绘按"≥256 字节 或 闲置 ≥100 ms"触发，不能每字节 `term.render()`（会把 VMRUN 循环拖死）。
+
+**证据：** `IMAGE_SHA=b06543e93c94fa99fedbce32fe612b38fef1cab7565da6b7d1668a8abb75fde7`（31,063,040 B，已同步 webemu；`kernel64.cpp` 13:48:45 早于镜像 13:57:44，同源）；`make check-k64` → `k64 undefined: 0 (clean)`；`python3 tools/pkg/test_linux_app.py build/os_v2.img` → **18/18 PASS / 3m38s**（`RESULT: PASS`，串口日志 `/tmp/lxapp_ser.log`）。链路原文：`[DESKTOP] DESKTOP_SHELL_UP screen=1280x720 icons=9` → `[K64-PKGP] linux-guest launch requested (deferred)` → `[LX] app launch: package requested the Linux guest` → `[LX] app launch: leaving the desktop for the text console` → `Linux version 7.2.15+kali-amd64` → `[LX] console mirror armed: UART window intercepted` → guest `nxsh: powering off` → `[LX] guest halted after its power-off request` → `[LX] guest session finished rc=0` → `[LX] app session returned to the text console`；收尾 `con_bytes=28898`、`[LX] guest stopped without a triple fault`。截图 `build/qemu_screen_linux_app.png`（guest 引导日志，9 成近黑）、`build/qemu_screen_linux_app_after.png`（guest 结束后回到 `=== NexOS Security Login ===` / `TOKEN:`）。同镜像回归：`test_pkgexec.py` PASS、`test_winsrv.py` PASS、`test_serial_console.py --suite/--irq/--drv` 全 PASS、`run_linux_guest_kvm.sh` `ACCEPTANCE_RC=0`（直通串口路径未被 IOPM 改动影响）。
+
+**状态：** ✅ 桌面点击 → guest 文本控制台 → 返回登录台，端到端已验；⚠️ 返回后停在文本控制台（不回桌面，需登录后 `gui`）；⚠️ 每会话一次（`g_lx_manual_used`）
+**占用：** `tools/pkg/test_linux_app.py` 专用槽位：端口 4461、`/tmp/lxapp_*`（已释放）；`build/qemu_screen_linux_app*.png` 为新证据文件

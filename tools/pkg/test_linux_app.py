@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""End-to-end test: the "Linux" desktop app boots the guest from the GUI.
+
+What this proves, in order:
+
+    1. the package is registered and the ring-3 desktop shell draws it
+       (DESKTOP_SHELL_UP icons=N, N counting the linux package)
+    2. launching it goes through the scheduler exactly like an icon click
+       ("pkgs launch" == what NEX_SYS_PKG_RUN does from the desktop)
+    3. the payload's NEX_SYS_LXGUEST is deferred, not executed inside the
+       syscall  ->  "[K64-PKGP] linux-guest launch requested (deferred)"
+    4. the deferred hook runs after the shell tick unwound
+       ->  "[LX] app launch: package requested the Linux guest"
+    5. a REAL Linux kernel boots (its own banner, its own /init output)
+    6. the guest console is mirrored onto the text screen, not just COM1
+       ->  "[LX] console mirror on"
+    7. the screen really shows the guest (screendump kept as a PNG)
+
+Own slots only: monitor port 4461, serial socket /tmp/lxapp_serial.sock,
+work image /tmp/lxapp_run.img, guest disk /tmp/lxapp_disk.img.
+Never writes build/os_v2.img.
+"""
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+import builtins
+
+
+def print(*args, **kw):
+    """Every line flushed: a piped run is the only way to watch this test."""
+    kw.setdefault("flush", True)
+    builtins.print(*args, **kw)
+
+IMG = sys.argv[1] if len(sys.argv) > 1 else "build/os_v2.img"
+WORK = "/tmp/lxapp_run.img"
+DISK = "/tmp/lxapp_disk.img"
+CMDS = "/tmp/lxapp_cmds.txt"
+LOG = "/tmp/lxapp_ser.log"
+ERR = "/tmp/lxapp_qemu.err"
+SER = "/tmp/lxapp_serial.sock"
+PPM = "/tmp/lxapp.ppm"
+PPM2 = "/tmp/lxapp_after.ppm"
+PNG = "build/qemu_screen_linux_app.png"
+PNG2 = "build/qemu_screen_linux_app_after.png"
+PORT = 4461
+
+_log_buf = ""
+
+
+def wait_sock(port, timeout=40.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            return socket.create_connection(("127.0.0.1", port), timeout=0.5)
+        except OSError:
+            time.sleep(0.2)
+    raise RuntimeError("monitor not ready")
+
+
+def reader_loop(sock):
+    global _log_buf
+    with open(LOG, "wb") as f:
+        while True:
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                continue                    # quiet period: keep reading
+            except OSError:
+                break
+            if not chunk:
+                break
+            f.write(chunk)
+            f.flush()
+            _log_buf += chunk.decode("latin-1", "ignore")
+
+
+def wait_for(substr, timeout=40.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if substr in _log_buf:
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def send_cmd(sock, line):
+    sock.sendall((line + "\n").encode())
+    time.sleep(0.5)
+
+
+def screendump(path=PPM, tries=3):
+    """Screendump over a FRESH monitor connection each attempt.
+
+    Keeping one idle monitor socket open for the whole run is what failed
+    first: by the time the guest was up the connection was gone (sendall
+    raised), and QEMU said nothing in its stderr.  Connecting, asking and
+    closing per attempt makes the dump independent of that.
+    """
+    for _ in range(tries):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        try:
+            m = wait_sock(PORT, timeout=10.0)
+        except RuntimeError:
+            return False
+        try:
+            m.settimeout(1.0)
+            try:
+                m.recv(65536)               # banner + prompt
+            except OSError:
+                pass
+            m.sendall(("screendump %s\n" % path).encode())
+        except OSError:
+            m.close()
+            time.sleep(1.0)
+            continue
+        m.close()
+        for _ in range(24):
+            time.sleep(0.25)
+            if os.path.exists(path) and os.path.getsize(path) > 1024:
+                return True
+    return False
+
+
+def black_fraction(path=PPM):
+    """Share of near-black pixels: the guest's text console is white-on-black,
+    the desktop wallpaper and taskbar are not."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return -1.0
+    pos, toks = 0, []
+
+    def token():
+        nonlocal pos
+        while pos < len(data) and data[pos:pos + 1].isspace():
+            pos += 1
+        start = pos
+        while pos < len(data) and not data[pos:pos + 1].isspace():
+            pos += 1
+        return data[start:pos]
+
+    toks.append(token())                 # P6
+    w = int(token()); h = int(token()); int(token())
+    px = data[pos:pos + w * h * 3]
+    if len(px) < w * h * 3:
+        return -1.0
+    dark = 0
+    for i in range(0, w * h * 3, 3 * 37):     # sparse sample
+        if px[i] < 32 and px[i + 1] < 32 and px[i + 2] < 32:
+            dark += 1
+    total = len(range(0, w * h * 3, 3 * 37))
+    return dark / total if total else -1.0
+
+
+def main():
+    import faulthandler
+    # A piped run hides a hang completely; this dumps the stack of every
+    # thread when something blocks for two minutes, so the next hang names
+    # itself instead of costing a run.
+    faulthandler.dump_traceback_later(120, repeat=True)
+    if not os.path.exists("build/lx/vmlinuz"):
+        print("FATAL: build/lx/vmlinuz missing")
+        return 2
+    if not os.path.exists("build/lx/initramfs.cpio"):
+        print("FATAL: build/lx/initramfs.cpio missing")
+        return 2
+
+    # Guest disk: bzImage + initrd on the secondary master, the same layout
+    # the lx acceptance runs use.  The sleep is load-bearing: a bare
+    # echo/poweroff script takes ~3 s, which is shorter than the round trip
+    # to grab a screendump, and the desktop is already back by then.
+    with open(CMDS, "w") as f:
+        f.write("busybox echo LINUX_APP_GUEST_UP\n")
+        f.write("busybox cat /proc/uptime\n")
+        f.write("busybox sleep 30\n")
+        f.write("poweroff\n")
+    rc = subprocess.call(["python3", "tools/lx/mkdisk.py",
+                          "build/lx/vmlinuz", "build/lx/initramfs.cpio",
+                          DISK, CMDS])
+    if rc != 0:
+        print("FATAL: mkdisk failed")
+        return 2
+
+    subprocess.call(["cp", "-f", IMG, WORK])
+    for f in (LOG, ERR):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    try:
+        os.remove(SER)
+    except OSError:
+        pass
+
+    errf = open(ERR, "wb")
+    t_start = time.time()
+    # No 0x5023: this boot must NOT autostart the guest from kmain.  The
+    # guest has to arrive through the desktop app, or the test proves
+    # nothing.  1024M: the VMM wants a 256 MiB contiguous guest window.
+    qemu = subprocess.Popen([
+        "qemu-system-x86_64",
+        "-enable-kvm", "-cpu", "host",
+        "-m", "1024M",
+        "-display", "none",
+        "-no-reboot",
+        "-d", "cpu_reset,guest_errors,int",
+        "-D", "/tmp/lxapp_qemu_d.log",
+        "-chardev", "socket,id=ser,path=%s,server=on,wait=off" % SER,
+        "-serial", "chardev:ser",
+        "-monitor", "tcp:127.0.0.1:%d,server,nowait" % PORT,
+        "-drive", "format=raw,file=%s,cache=writeback,if=ide,index=0" % WORK,
+        "-drive", "format=raw,file=%s,cache=writeback,if=ide,index=2" % DISK,
+    ], stdout=errf, stderr=errf)
+
+    ok = True
+
+    def need(cond, msg):
+        nonlocal ok
+        if not cond:
+            print("FAIL:", msg)
+            ok = False
+        else:
+            print("PASS:", msg)
+
+    ser = None
+    try:
+        # No long-lived monitor connection: QEMU's monitor serves ONE client
+        # at a time, so holding this socket open is exactly what made the
+        # later screendump attempt hang on a connection nobody serviced.
+        end = time.time() + 30
+        while ser is None and time.time() < end:
+            try:
+                ser = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                ser.connect(SER)
+            except OSError:
+                ser = None
+                time.sleep(0.3)
+        if ser is None:
+            print("FAIL: serial console socket never came up")
+            return 1
+        ser.settimeout(1.0)
+        threading.Thread(target=reader_loop, args=(ser,), daemon=True).start()
+
+        need(wait_for("[sh] serial command console ready", 240),
+             "kernel serial command console announced itself")
+        need(wait_for("[GUI] Entered GUI mode", 240), "GUI mode entered")
+        need(wait_for("[DESKTOP] DESKTOP_SHELL_UP", 180),
+             "ring-3 desktop shell came up")
+
+        # The icon count must include the linux package (9 packages with a
+        # native payload against 8 before it existed).
+        icons = -1
+        for line in _log_buf.splitlines():
+            if "DESKTOP_SHELL_UP" in line and "icons=" in line:
+                try:
+                    icons = int(line.split("icons=")[1].split()[0])
+                except (IndexError, ValueError):
+                    icons = -1
+        need(icons >= 9, "desktop lists the linux package (icons=%d)" % icons)
+
+        # Launch it the way an icon click does: PKG_RUN -> pkg_sched_launch.
+        print("[*] pkgs launch nexos.app.linux")
+        send_cmd(ser, "pkgs launch nexos.app.linux")
+
+        need(wait_for("linux-guest launch requested (deferred)", 90),
+             "NEX_SYS_LXGUEST reached the kernel and was deferred")
+        need(wait_for("[LX] app launch: package requested the Linux guest", 90),
+             "deferred hook ran after the shell tick unwound")
+        need(wait_for("[LX] ===== booting a real Linux bzImage", 90),
+             "the VMM started the guest")
+        need(wait_for("[LX] app launch: leaving the desktop for the text console", 60),
+             "the app handed the screen to the text console before booting")
+        need(wait_for("Linux version", 180),
+             "the real Linux kernel printed its banner")
+        need(wait_for("[LX] console mirror:", 120),
+             "console mirror armed for the text screen")
+
+        # Screenshot while the guest OWNS the screen.  The VMRUN loop only
+        # repaints when the guest emits bytes, so give it a moment of real
+        # boot output first: "Linux version" is printed about 1 s into the
+        # guest's boot and the screen fills up immediately after it.
+        time.sleep(3.0)
+        print("[*] dump #1 (guest owns the screen) at %.0f s"
+              % (time.time() - t_start))
+        if screendump(PPM):
+            frac = black_fraction(PPM)
+            need(frac >= 0.55,
+                 "screen shows the guest's text console (%.0f%% near-black)"
+                 % (frac * 100.0))
+            subprocess.call(["python3", "tools/capture/ppm2png.py", PPM, PNG])
+            print("[*] screenshot: %s" % PNG)
+        else:
+            need(False, "screendump")
+
+        # The host-written command script runs in the guest's /init shell;
+        # its last line is `poweroff`, and nxsh announces that on the console.
+        # (`busybox echo` writes to the nxsh console port, which the VMM
+        # forwards to ttyS1 -- by design off this log.)
+        need(wait_for("nxsh: powering off", 180),
+             "the guest's /init ran the host-written command script")
+
+        # The guest halt ends the VMRUN loop; control must come back to the
+        # kernel AND to the desktop.  The payload's own "LINUX_APP_RC 0" only
+        # proves the DEFERRED syscall returned (it is printed before the guest
+        # even boots -- measured), so the end of the session is asserted on
+        # the kernel's own "guest session finished rc=0" line.
+        need(wait_for("[LX] guest halted", 120), "guest halted cleanly")
+        need(wait_for("[LX] guest session finished rc=0", 120),
+             "the kernel reported the session end after the guest returned")
+
+        # Back on the NexOS text console, and ALIVE: the machine used to die
+        # here (a silent reset inside the vCPU in the frame after the guest;
+        # QEMU's -no-reboot turned that into an exit 0, which is what "QEMU
+        # exited on its own" below would report).  The kernel's own marker is
+        # printed after the whole session, so it proves post-guest execution.
+        need(wait_for("[LX] app session returned to the text console", 120),
+             "the app returned to the NexOS text console after the guest")
+        if qemu.poll() is not None:
+            print("[!] QEMU exited on its own before the liveness probe"
+                  " (rc=%r)" % (qemu.returncode,))
+        need(qemu.poll() is None, "the machine is still running (no reset)")
+
+        # The text console is what should be on screen now -- the guest's
+        # console was replaced by the NexOS prompt, not by the desktop.
+        time.sleep(2.0)
+        print("[*] dump #2 (text console after the guest) at %.0f s"
+              % (time.time() - t_start))
+        if screendump(PPM2):
+            frac = black_fraction(PPM2)
+            need(frac >= 0.55,
+                 "screen still shows a text console after the guest (%.0f%% "
+                 "near-black)" % (frac * 100.0))
+            subprocess.call(["python3", "tools/capture/ppm2png.py", PPM2, PNG2])
+            print("[*] screenshot: %s" % PNG2)
+        else:
+            need(False, "screendump after the guest returned")
+    finally:
+        if ser is not None:
+            try:
+                ser.close()
+            except OSError:
+                pass
+        if qemu.poll() is None:
+            qemu.terminate()
+            try:
+                qemu.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                qemu.kill()
+        errf.close()
+
+    print("\n--- serial tail ---")
+    print("\n".join(_log_buf.splitlines()[-40:]))
+    print("\nRESULT:", "PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

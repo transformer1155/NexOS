@@ -12243,6 +12243,12 @@ extern "C" int fb_console_available(void) {
 static int fb_off_x = 0;
 static int fb_off_y = 0;
 
+// Set while a full-screen guest owns the display even though gui_mode is on.
+// The in-kernel Linux guest is the only such client: it blocks the kernel in
+// the VMRUN loop, so nothing composites, and its mirrored console bytes are
+// the only thing that should be visible.  Cleared when the guest returns.
+static bool fb_console_guest_owns = false;
+
 // ---- Dirty-cell rendering state --------------------------------------
 // The classic fbcon repainted the WHOLE screen (clear LFB + all 80x25 cells)
 // on every term.render(), which made the terminal visibly flicker.  We now
@@ -12299,12 +12305,30 @@ extern "C" void fb_console_force_redraw(void) {
     fb_last_cursor = -1;
 }
 
+// Announce/withdraw a full-screen guest (see fb_console_guest_owns).  Both
+// directions force a full repaint: entering, the LFB still holds a composited
+// desktop frame; leaving, it holds the guest's text screen, and the desktop
+// layer must be repainted from scratch -- the damage list only ever knew about
+// rectangles the compositor itself changed, and it changed none while the
+// guest owned the screen.
+extern "C" void fb_console_set_guest_owns(int on) {
+    fb_console_guest_owns = (on != 0);
+    fb_first_render = true;
+    fb_last_cursor = -1;
+    if (!on) g_desk_needs_full = true;   // desktop layer must repaint from cold
+}
+
 extern "C" void fb_console_render(void) {
     // When the GUI owns the screen (gui_mode), the framebuffer console must
     // never paint: shell term.render() calls after `gui` would otherwise
     // clear the whole LFB to black and draw the text prompt over the fresh
     // desktop, leaving a black screen until the next GUI repaint.
-    if (g_wm.gui_mode) return;
+    //
+    // Exception: a full-screen guest (the "Linux" desktop app) really does
+    // take the whole display while gui_mode stays on -- no compositor frame
+    // runs during the VMRUN loop, so the text console IS the visible surface.
+    // fb_console_set_guest_owns() marks exactly that window.
+    if (g_wm.gui_mode && !fb_console_guest_owns) return;
     // The early boot splash owns the screen until the desktop starts.
     if (g_boot_splash_owns) return;
     if (!fb_console_active || !fb_lfb) return;
@@ -12366,7 +12390,7 @@ extern "C" void fb_console_render(void) {
 
 extern "C" void fb_console_clear(void) {
     // Never wipe the framebuffer while the GUI is active (see render()).
-    if (g_wm.gui_mode) return;
+    if (g_wm.gui_mode && !fb_console_guest_owns) return;
     // Nor while the early boot splash owns the screen.
     if (g_boot_splash_owns) return;
     if (!fb_console_active || !fb_lfb) return;

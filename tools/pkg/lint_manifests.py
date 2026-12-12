@@ -37,6 +37,9 @@ CAPS = {
     "GUI_WINDOW", "FS_READ", "FS_WRITE", "FS_LIST", "FS_MKDIR", "FS_REMOVE",
     "NET_HTTP", "NET_TCP", "NET_UDP", "AUDIO_PLAY", "IPC_SHM",
     "PKG_LIST", "PKG_LAUNCH", "PKG_INSTALL", "PKG_REMOVE", "EV_INPUT",
+    "VM_GUEST",  # NEX_CAP_VM_GUEST: may boot the Linux guest (one-shot,
+                 # blocks the machine and takes the screen)
+    "SHELL",   # NEX_CAP_SHELL: the ring-3 desktop owns the root surface
 }
 RUNTIMES = {"managed", "native", "service"}
 RUNTIME_SUFFIX = {

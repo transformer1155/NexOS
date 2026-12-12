@@ -135,6 +135,18 @@ extern "C" {
                                            for the scheduler tick count.   */
 #define NEX_SYS_PKG_REMOVE      0x0173  /* a0=bundle_id                 */
 #define NEX_SYS_PKG_EVENTS      0x0174  /* a0=out, a1=max -> count      */
+#define NEX_SYS_LXGUEST         0x0184  /* Boot the Linux guest (the
+                                           "linux" desktop app).  DEFERRED
+                                           like PKG_RUN: the request is
+                                           recorded here and pkg_shell_tick
+                                           starts the guest after the shell
+                                           tick has unwound.  The guest
+                                           blocks the machine and takes over
+                                           the screen, so it must never
+                                           begin inside a ring-3 syscall
+                                           frame.  One shot per session;
+                                           a second call is refused, not
+                                           queued.                          */
 
 /* 0x0180..0x0FFF reserved for future package ABI growth. */
 
@@ -176,6 +188,12 @@ extern "C" {
 #define NEX_CAP_PKG_INSTALL  0x00002000u
 #define NEX_CAP_PKG_REMOVE   0x00004000u
 #define NEX_CAP_EV_INPUT     0x00008000u  /* keyboard / pointer events   */
+#define NEX_CAP_VM_GUEST     0x00020000u  /* may take the whole machine
+                                             and boot the Linux guest
+                                             (NEX_SYS_LXGUEST).  Blocking
+                                             and one-shot: only launchers
+                                             that the user starts by hand
+                                             should carry it.             */
 #define NEX_CAP_SHELL        0x00010000u  /* desktop shell: full-screen
                                            root surface + ring-3 launch */
 

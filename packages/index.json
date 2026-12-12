@@ -5,6 +5,7 @@
     { "path": "base/shell",       "boot": true, "comment": "desktop shell - managed (D-06)" },
     { "path": "base/pkgservice",  "boot": true, "comment": "install/remove/verify daemon" },
     { "path": "base/settings",    "boot": true, "comment": "appearance/theme daemon" },
-    { "path": "apps/hello",       "boot": false, "comment": "P1 bring-up test package" }
+    { "path": "apps/hello",       "boot": false, "comment": "P1 bring-up test package" },
+    { "path": "apps/linux",       "boot": false, "comment": "desktop launcher for the in-kernel Linux guest (text console takeover)" }
   ]
 }

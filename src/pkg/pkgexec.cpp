@@ -128,6 +128,7 @@ const CapName g_caps[] = {
     { "PKG_INSTALL",  NEX_CAP_PKG_INSTALL },
     { "PKG_REMOVE",   NEX_CAP_PKG_REMOVE },
     { "EV_INPUT",     NEX_CAP_EV_INPUT },
+    { "VM_GUEST",     NEX_CAP_VM_GUEST },
     { "SHELL",        NEX_CAP_SHELL },
 };
 
@@ -427,6 +428,10 @@ static RootWin g_root;
 // Deferred ring-3 launch request (NEX_SYS_PKG_RUN, executed by
 // pkg_shell_tick after the shell tick has unwound -- see the syscall).
 static char g_pkg_req[PKGEXEC_ID_MAX];
+// Deferred Linux-guest launch (NEX_SYS_LXGUEST, same place in the tick):
+// the guest runs for as long as the user keeps it up and takes the whole
+// machine with it, so it must not start inside a ring-3 syscall frame.
+static int  g_lx_req = 0;
 
 static void root_ev_push(uint32_t type, int a, int b, int c){
     // Same overflow policy as w_ev_push: a reproducible MOUSE_MOVE is
@@ -1742,6 +1747,27 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         }
         return 0;
 
+    case NEX_SYS_LXGUEST: {                   // 0x0184: boot the Linux guest
+        // No argument: the kernel already knows which image to load (the
+        // secondary-master disk carries the bzImage).  Recorded, not
+        // executed -- pkg_shell_tick() starts it once this tick has fully
+        // unwound.  VM_GUEST is required: taking the machine away from every
+        // other process is a privilege, not something a stray package gets
+        // by calling a number.
+        if (!g_current) return -(int64_t)NEX_EPERM;
+        if (!(g_current->caps & NEX_CAP_VM_GUEST)){
+            px_puts("[K64-PKGP] LXGUEST: no VM_GUEST capability\n");
+            return -(int64_t)NEX_EPERM;
+        }
+        if (g_lx_req){
+            px_puts("[K64-PKGP] linux-guest launch already pending\n");
+            return 0;
+        }
+        g_lx_req = 1;
+        px_puts("[K64-PKGP] linux-guest launch requested (deferred)\n");
+        return 0;
+    }
+
     case NEX_SYS_STAT: {                      // 0x0180
         // a0 = user ptr to NexSysStat.  What THIS layer genuinely knows:
         // window and package counts, bigbuf spans/pages.  Deliberately
@@ -2035,6 +2061,9 @@ extern "C" void user64_res_free(int slot);
 extern "C" int  user64_res_live(int slot);
 extern "C" int  user64_shell_boot(const char* entry);
 extern "C" long user64_shell_tick(void);
+// kernel64.cpp: boot the Linux guest from a package request (NEX_SYS_LXGUEST).
+// Returns when the guest powers off; one shot per session.
+extern "C" void nexos_lx_guest_request(void);
 extern "C" void user64_shell_teardown(void);
 extern "C" void user64_set_exit_quiet(int q);
 extern "C" void user64_set_exit_mode(int m);
@@ -2423,5 +2452,14 @@ extern "C" void pkg_shell_tick(void){
             px_putdec((unsigned long)(-pid));
             px_puts("\n");
         }
+    }
+
+    // Deferred Linux guest (NEX_SYS_LXGUEST): the ring-3 caller is gone, no
+    // user frame is pending, and the compositor owns no lock -- the same
+    // safe point as the launch above.  This call returns only when the
+    // guest powers off.
+    if (g_lx_req){
+        g_lx_req = 0;
+        nexos_lx_guest_request();
     }
 }

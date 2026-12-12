@@ -1,0 +1,31 @@
+{
+  "id": "nexos.app.linux",
+  "name": "Linux",
+  "version": "0.1.0",
+  "abi": 1,
+  "runtime": "native",
+  "entry": "ring3/linux.bin",
+  "publisher": "NexOS",
+  "description": "Desktop launcher for the in-kernel Linux guest: boots the bzImage on the secondary-master disk into the text terminal and hands the screen to it. One shot per session.",
+  "license": "MIT",
+  "provides": [
+    "app.linux"
+  ],
+  "capabilities": [
+    "VM_GUEST"
+  ],
+  "desktop": {
+    "categories": [
+      "System",
+      "Development"
+    ],
+    "icon": "icon.png"
+  },
+  "sandbox": {
+    "address_space": "process",
+    "heap_mb": 1,
+    "network": false,
+    "restart": "no"
+  },
+  "requires": []
+}
