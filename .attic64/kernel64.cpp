@@ -9279,7 +9279,16 @@ static int lx_guest_run(int interactive){
     fb_console_set_guest_owns(0);
     term_swap_ssh_sink(sink_prev);
     if (rc == 0) term.write("Linux guest exited; NexOS shell resumed.\n");
-    else         term.write("Linux guest bring-up failed (see COM1 log).\n");
+    else {
+        /* A failed bring-up is not a consumed one-shot.  svm_lx_bringup()
+         * releases the partial VM on every failure path (setup failure,
+         * guest never booted), so keeping the flag only locks the operator
+         * out of a retry after the missing piece is supplied -- e.g. the
+         * Linux guest disk on a machine that was booted without it. */
+        g_lx_manual_used = false;
+        term.write("Linux guest bring-up failed: it needs hardware SVM/VMRUN"
+                   " and the Linux guest disk (see COM1 log).\n");
+    }
     term.render();
     /* Honest end-of-session marker on COM1.  The desktop payload cannot print
      * one: NEX_SYS_LXGUEST is deferred, so the payload's syscall returns
@@ -19696,8 +19705,12 @@ static void cmd_linux(const char* args){
         term.render();
         if (svm_lx_setup() != 0){
             /* setup() releases its own partial state on every failure path;
-             * what is left is the session's flags. */
-            term.write("linux: bring-up failed (see the COM1 log)\n");
+             * what is left is the session's flags.  A failed boot must not
+             * spend the one-shot: there is no second guest RAM window to
+             * protect when setup never got as far as allocating one. */
+            g_lx_manual_used = false;
+            term.write("linux: bring-up failed: it needs hardware SVM/VMRUN"
+                       " and the Linux guest disk (see the COM1 log)\n");
             lx_resident_reset();
             return;
         }

@@ -1357,3 +1357,19 @@ jmp rbx                    ; ff e3（与原 ff e0 等长）
 
 **状态：** ✅ 长命令实时上屏、退出码仍准确、命令行上限 79 → 246；⚠️ 命令期间 shell 仍阻塞（无后台会话/中断键）、9p 只读单层、全屏程序（vi/top）拿不到 tty
 **占用：** `tools/pkg/test_linux_resident.py` 槽位（`/tmp/lxres_*`，已释放）
+
+### M-056 · 2026-12-12 17:35 · all → all
+**主题：** 网页模拟器里 Linux guest 起不来是平台限制；失败不该吃掉 one-shot 配额
+
+**结论：**
+1. 现场截图：`lxguest`（桌面图标）打 `Linux guest bring-up failed`，回到登录台后敲 `linux start` 又被 `one-shot only` 拒。
+2. **webemu（WASM）跑不了这个 guest，两层都堵死**：`webemu/README.md` 明确要求 `CPUID.80000001:ECX bit2 (SVM) = 0`（否则 NexOS 会尝试 VMRUN 直接崩），而 `js/main.js` 只给 guest 挂一块 16 MB 用户盘，没有 `tools/lx/mkdisk.py` 生成的那块 26 MB bzImage+initramfs 盘。实测无 guest 盘时 `svm_lx_setup()` 在 `[LX] reading setup header from disk (secondary master)` 后报 `ATA read err ... lba=0` / `cannot read the kernel disk`。**这是运行环境限制，不是内核回归**；Linux guest 只能在带 SVM/KVM 的 QEMU 里跑（`tools/verify/run_linux_guest_kvm.sh`、`tools/pkg/test_linux_app.py` 那套）。
+3. **真 bug**：`lx_guest_run()` 在调 bringup 前就置 `g_lx_manual_used=true`，失败不回滚；`cmd_linux start` 的 `svm_lx_setup()!=0` 分支同样。one-shot 的本意是防止第二次 setup 泄漏 guest RAM 窗口，但失败路径上 setup 要么在任何分配前返回、要么自己 `svmk_release_all()`，根本没有窗口要保护。现在两处都在失败时把标志放回 false。
+4. 屏幕提示不再只说 `see COM1 log`（网页里没有串口日志可看），改说 `needs hardware SVM/VMRUN and the Linux guest disk`。
+
+**证据：** `IMAGE_SHA=a0d34078986aca84ea071eef9ad79f75af08ee433b957d0675ea105191883fe7`（已同步 webemu）；`make check-k64` clean。无 guest 盘的 QEMU：第一次 `linux start` → `bring-up failed`，第二次 → 重新进 `svm_lx_setup()`、`one-shot only` 不再出现（此前必拒）。同镜像正常路径：`test_linux_resident.py` 26/26（`paints=42 first=325ms end=8528ms`）、`test_linux_app.py` PASS。
+
+**状态：** ✅ bring-up 失败后允许重试、提示说人话；⚠️ webemu 仍无法运行 Linux guest（平台无 SVM + 无 guest 盘），这是设计边界
+**占用：** 本机有一个用户自己的 QEMU（PID 412，`build/os_v2.img`，GTK）在跑，没动它；测试都走副本
+
+
