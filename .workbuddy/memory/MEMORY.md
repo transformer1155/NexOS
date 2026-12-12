@@ -18,7 +18,9 @@
 - `pkgexec_run()` 复用 `cmd_probe64`；0x0100 syscall 段转 `pkg_syscall(nr,a0,a1,a2)`（仅 3 槽）；WIN_CREATE 把 w/h 打包进 a1；SURFACE_BLIT=0x0123，ATTACH/COMMIT 尚 -ENOSYS。
 - winsrv ≤8 窗、句柄 1 基、按 owner 校验；blit ≤1MiB；合成每帧无条件做（dirty 清零会让窗口第二帧消失）。验收 `test_winsrv.py` 判据暗/红像素占比 >55%。
 - Win32 兼容层 D0 协作式：让出点仅 Sleep/GetMessage/PeekMessage/ExitProcess；`compat_pe_tick` budget 0=下一个让出点挂起；退出码由 naked trampoline 取 eax；`compat_pe_active()>0` 拒绝新加载。
-- 桌面 "Linux" 图标（`nexos.app.linux`，cap `VM_GUEST`）调 `NEX_SYS_LXGUEST=0x0184`，帧尾 `nexos_lx_guest_request()` → `lx_guest_run()`；guest 上屏靠 IOPM arm `0x3F8..0x3FF` + `term.put_char` 镜像，`fb_console_set_guest_owns()` 允许 gui_mode 下全屏 guest 画屏。**guest 返回后就地重建合成器桌面会 vCPU 三重故障**（已验证 3/4），故先 `gui_exit()` 交屏，返回后停文本控制台，登录后 `gui` 回桌面。`0xCF9` 不可整体 arm（0xCF8 dword 跨越）。验收 `tools/pkg/test_linux_app.py`（需 WSL），见 AGENT_CHANNEL M-052。
+- 文本控制台字体已换 FreeType 引擎：`fb_console_render` → `vec_glyph()`（`src/gui/font_engine.cpp`），80x25 栅格不变、单元格放大到 16x28（`fb_console_layout()`），引擎未就绪退回 8x16；**`vec_glyph()` 缓冲只活 2 次调用**（逐格立即画）。
+- 桌面 guest 会话用**本机键盘**：`g_lx_kbd_live` → `lx_kbd_poll` 轮询 i8042(0x64/0x60) → `g_lx_liveq`（guest 0x620）；IOPM arm `0x60` 应答 0 防抢键，`0x622` 报有键盘，**桌面会话忽略 LXC1 命令块**，双击 F12 退出（此时停用 `lx_host_esc_poll`）。guest 内 nxsh 未知行走 `sh -c` → 任意 busybox 命令可跑；仍缺宿主→guest 命令通道、9p 可写、常驻会话、全屏程序 stdin。
+- 桌面 "Linux" 图标（`nexos.app.linux`，cap `VM_GUEST`）调 `NEX_SYS_LXGUEST=0x0184`，帧尾 `nexos_lx_guest_request()` → `lx_guest_run()`；guest 上屏靠 IOPM arm `0x3F8..0x3FF` + `term.put_char` 镜像，`fb_console_set_guest_owns()` 允许 gui_mode 下全屏 guest 画屏。**guest 返回后就地重建合成器桌面会 vCPU 三重故障**（已验证 3/4），故先 `gui_exit()` 交屏，返回后停文本控制台，登录后 `gui` 回桌面。`0xCF9` 不可整体 arm（0xCF8 dword 跨越）。验收 `tools/pkg/test_linux_app.py`（需 WSL），见 AGENT_CHANNEL M-052/M-053。
 
 ## Stage 5 SMP（全链路已验，2026-12-09）
 - AP 地基已修：trampoline 用 `rbx` 存跳 C 目标（`mov al,'Z'` 曾污染 rax 低字节 → 跳进 ap_main 中间 triple fault），等长替换。KVM `-smp 2` + `0x5029=1` 3/3 `1234ZMDEAB` + `online cpus=2`。
