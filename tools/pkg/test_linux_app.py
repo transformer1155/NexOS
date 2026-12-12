@@ -14,7 +14,11 @@ What this proves, in order:
     5. a REAL Linux kernel boots (its own banner, its own /init output)
     6. the guest console is mirrored onto the text screen, not just COM1
        ->  "[LX] console mirror on"
-    7. the screen really shows the guest (screendump kept as a PNG)
+    7. the machine's OWN keyboard drives the guest: QEMU's monitor `sendkey`
+       puts bytes on the real PS/2 controller, the VMM hands them to the
+       guest's port 0x620, and the guest runs the typed command
+       ->  "[LX] ps2-in #N" and the command's own output
+    8. the screen really shows the guest (screendump kept as a PNG)
 
 Own slots only: monitor port 4461, serial socket /tmp/lxapp_serial.sock,
 work image /tmp/lxapp_run.img, guest disk /tmp/lxapp_disk.img.
@@ -128,6 +132,42 @@ def screendump(path=PPM, tries=3):
     return False
 
 
+def sendkeys(text, settle=0.12):
+    """Type `text` on the MACHINE's PS/2 keyboard through the QEMU monitor.
+
+    This is the only way a test can press a key: the guest reads the live
+    queue that the VMM fills from port 0x64/0x60, and nothing on the host
+    side can inject into it directly.  One monitor connection for the whole
+    burst (the monitor serves a single client, so it is closed immediately
+    after -- a later screendump needs the slot).
+
+    `sendkey` takes a QEMU key name; single characters are their own names
+    for [a-z0-9], which covers the commands this test types.
+    """
+    names = {" ": "spc", "\n": "ret", "-": "minus", "_": "shift-minus",
+             ".": "dot", "/": "slash"}
+    try:
+        m = wait_sock(PORT, timeout=10.0)
+    except RuntimeError:
+        return False
+    try:
+        m.settimeout(2.0)
+        try:
+            m.recv(65536)                 # banner + prompt
+        except OSError:
+            pass
+        for ch in text:
+            key = names.get(ch, ch)
+            m.sendall(("sendkey %s\n" % key).encode())
+            time.sleep(settle)
+        time.sleep(0.4)                   # let the last key reach the i8042
+        return True
+    except OSError:
+        return False
+    finally:
+        m.close()
+
+
 def black_fraction(path=PPM):
     """Share of near-black pixels: the guest's text console is white-on-black,
     the desktop wallpaper and taskbar are not."""
@@ -177,10 +217,11 @@ def main():
     # the lx acceptance runs use.  The sleep is load-bearing: a bare
     # echo/poweroff script takes ~3 s, which is shorter than the round trip
     # to grab a screendump, and the desktop is already back by then.
+    # The block is a harness artefact and a DESKTOP session must ignore it
+    # (it would type over the operator and power the guest off).  It is
+    # written with an immediate `poweroff` on purpose: if the VMM ever
+    # replays it again, "nxsh: powering off" shows up before we type.
     with open(CMDS, "w") as f:
-        f.write("busybox echo LINUX_APP_GUEST_UP\n")
-        f.write("busybox cat /proc/uptime\n")
-        f.write("busybox sleep 30\n")
         f.write("poweroff\n")
     rc = subprocess.call(["python3", "tools/lx/mkdisk.py",
                           "build/lx/vmlinuz", "build/lx/initramfs.cpio",
@@ -300,12 +341,39 @@ def main():
         else:
             need(False, "screendump")
 
-        # The host-written command script runs in the guest's /init shell;
-        # its last line is `poweroff`, and nxsh announces that on the console.
-        # (`busybox echo` writes to the nxsh console port, which the VMM
-        # forwards to ttyS1 -- by design off this log.)
-        need(wait_for("nxsh: powering off", 180),
-             "the guest's /init ran the host-written command script")
+        # ---- interactivity: the machine's keyboard reaches the guest ----
+        need(wait_for("[LX] vkbd: desktop session", 30),
+             "the baked command block was ignored by the desktop session")
+        need(wait_for("[LX] keyboard: PS/2 -> guest live queue", 30),
+             "the VMM armed the PS/2 data port and claimed the keyboard")
+        # The prompt itself is written with put_raw(), which does NOT flush a
+        # /dev/kmsg line -- with the mailbox offline (this guest has no
+        # /dev/mem) those bytes only reach ttyS1 and the screen.  The kernel's
+        # own trace of the guest polling 0x620 is the log-visible proof that
+        # /init reached its interactive loop.
+        need(wait_for("[LX] vkbd-in #", 240),
+             "the guest reached its interactive shell (it polls port 0x620)")
+        need("nxsh: powering off" not in _log_buf,
+             "the ignored block did not run (no early poweroff)")
+
+        print("[*] typing 'uname' on the PS/2 keyboard")
+        need(sendkeys("uname\n"), "sendkey burst accepted by the monitor")
+        need(wait_for("[LX] ps2-in #", 30),
+             "the VMM read the keystrokes from the real i8042")
+        need(wait_for("Linux 7.2.15+kali-amd64 x86_64", 120),
+             "the guest ran the command typed on the machine's keyboard")
+
+        # VISUAL proof of both changes at once: the guest echoed the typed
+        # line onto the text screen, drawn with the vector font.
+        time.sleep(1.0)
+        if screendump(PPM):
+            subprocess.call(["python3", "tools/capture/ppm2png.py", PPM, PNG])
+            print("[*] screenshot: %s" % PNG)
+
+        print("[*] typing 'poweroff' on the PS/2 keyboard")
+        need(sendkeys("poweroff\n"), "sendkey burst accepted by the monitor")
+        need(wait_for("nxsh: powering off", 120),
+             "the guest shut down on the typed poweroff")
 
         # The guest halt ends the VMRUN loop; control must come back to the
         # kernel AND to the desktop.  The payload's own "LINUX_APP_RC 0" only

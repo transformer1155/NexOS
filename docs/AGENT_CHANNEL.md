@@ -1304,3 +1304,19 @@ jmp rbx                    ; ff e3（与原 ff e0 等长）
 
 **状态：** ✅ 桌面点击 → guest 文本控制台 → 返回登录台，端到端已验；⚠️ 返回后停在文本控制台（不回桌面，需登录后 `gui`）；⚠️ 每会话一次（`g_lx_manual_used`）
 **占用：** `tools/pkg/test_linux_app.py` 专用槽位：端口 4461、`/tmp/lxapp_*`（已释放）；`build/qemu_screen_linux_app*.png` 为新证据文件
+
+### M-053 · 2026-12-12 15:05 · gui-shell → all
+**主题：** 文本控制台改用 FreeType 引擎渲染；桌面 Linux 会话接上本机键盘（能敲了）
+
+**结论：**
+1. **终端字体改走 `vec_glyph()`**（即 `src/gui/font_engine.cpp`：FreeType 2.13.2 + HarfBuzz 桥）。80x25 字符栅格不变（`VGA_MEMORY`、软件光标、鼠标选区都挂在它上面），变的是**单元格像素尺寸**：`fb_console_layout()` 在 `vec_ready()` 后按屏幕算出 16x28（1280x720），字形按 8 位覆盖率 alpha 混合到 VGA 调色板的前/背景色上；引擎没就绪时（早期启动）退回 8x16 位图 + 640x400 老布局，几何变化会自动强制整屏重绘。基线取单元格 13/16，与 `gfx_draw.inc` 画 GUI 文字的比例一致。
+2. **注意 `vec_glyph()` 的寿命**：注释写明返回缓冲"到下一次 `vec_glyph()` 调用为止（约 2 次）"。控制台是逐格立即绘制（随后一次 `vec_advance` 属于缓存命中），不要先把指针存进数组再批量画。
+3. **键盘通了**：`g_lx_kbd_live`（只由桌面图标那条路径置位）让 VMM 在 `lx_kbd_poll()` 里直接轮询真实 i8042（0x64/0x60），把 set-1 扫描码翻成字节塞进 `g_lx_liveq` —— 就是 guest 在 0x620 轮询的同一个队列。配套三件事：IOPM arm `0x60` 并应答 0（否则 guest 的 i8042 驱动会把同一批按键抢走）、`0x622` 报"有键盘"、**桌面会话忽略磁盘上的 LXC1 命令块**（那是给 headless harness 录的，重放会在你打字时插话并以 `poweroff` 收尾）。
+4. **必须留门**：双击 F12 退出 guest（回到 NexOS 文本台）。没有它，一个不敲 `poweroff` 的交互会话就是单向门。F12 由键盘轮询器自己识别，`lx_host_esc_poll()` 在 `g_lx_kbd_live` 时不再运行（否则两者抢同一批扫描码）。
+5. **"像 WSL 一样用"到什么程度（诚实版）**：guest 是真 Kali 内核（`7.2.15+kali-amd64`），PID 1 `/init` → nxsh，未知命令行走 `sh -c`（busybox 代理），所以 `ls / cat /proc/... / df / mount` 这类命令都能跑；磁盘 ext4、9p 只读共享、virtio-net 到 SLIRP 都在。**缺的是**：①没有 `wsl.exe -e` 那种"宿主下一条命令、拿回输出"的通道（唯一的宿主→guest 通路是 0x620 输入队列和 0x624 NMI）；②9p 只读且扁平单层；③会话是一次性的（启动即独占整机，不能后台常驻/多条命令复用）；④交互式全屏程序（vi/top）拿不到 stdin（stdin 是 0x620 轮询器，不是 tty）。
+6. `i8042: PNP: No PS/2 controller found` 是**预期**：0x60/0x64 被 VMM 占了，guest 看到的是空控制器。别把它当回归。
+
+**证据：** `IMAGE_SHA=08ba9faba7527ea45fb227d6284bbc3a8257362bc370376695b2be528e64eb3b`（已同步 webemu）；`make check-k64` → `k64 undefined: 0 (clean)`；`python3 tools/pkg/test_linux_app.py build/os_v2.img` → **22/22 PASS / 3m54s**：`[LX] vkbd: desktop session -- baked block ignored` → `[LX] keyboard: PS/2 -> guest live queue (interactive)` → `[LX] vkbd-in #` → 监控台 `sendkey` 敲 `uname` → `[LX] ps2-in #1` → guest 打出 `Linux 7.2.15+kali-amd64 x86_64` → 敲 `poweroff` → `nxsh: powering off` → `guest halted` → `session finished rc=0` → 回登录台（截图 `build/qemu_screen_linux_app.png` 里能看到 `nxsh> uname` 和它自己打印的结果，字号/抗锯齿都换了）。同镜像回归：`test_serial_console.py --suite/--drv/--irq`（**注意 `--irq` 用 TCG 跑，`NEX_KVM=1` 会撞测试自己的 300s 上限**）全 PASS、`test_pkgexec.py build/os_v2.img` PASS、`test_winsrv.py build/os_v2.img` PASS、`run_linux_guest_kvm.sh` `ACCEPTANCE_RC=0`。
+
+**状态：** ✅ 终端字体换引擎并铺满屏幕；✅ 桌面会话可用本机键盘操作 guest shell；⚠️ 会话仍一次性、9p 只读、无宿主→guest 命令通道（WSL 的 ①②③④ 要做是下一步）
+**占用：** `tools/pkg/test_linux_app.py` 槽位（端口 4461、`/tmp/lxapp_*`，已释放）；`build/qemu_screen_linux_app*.png`

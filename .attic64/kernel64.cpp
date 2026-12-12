@@ -5449,6 +5449,22 @@ static void lx_con_put(uint8_t b){
 }
 static bool     g_lx_f12_down      = false;   // i8042 auto-repeat latch
 static bool     g_lx_f12_armed     = false;   // first tap of a double tap
+/* Interactive desktop session ("Linux" icon).  The operator's keyboard is
+ * the REAL PS/2 controller of this machine, not the auxiliary 16550 at
+ * 0x640 that the headless harness drives, so the VMM polls 0x64/0x60 itself
+ * and feeds the same live queue the guest reads on port 0x620.  Two
+ * consequences that are easy to get wrong:
+ *   - the baked LXC1 command block is ignored (it would type over the
+ *     operator and end with the harness's poweroff);
+ *   - the guest must not read 0x60 behind our back, so port 0x60 is armed in
+ *     the IOPM and answers 0 while this flag is set. */
+static int      g_lx_kbd_live;
+static int      g_lx_kbd_shift;
+static int      g_lx_kbd_caps;
+static int      g_lx_kbd_e0;
+static int      g_lx_kbd_stop;        /* double F12 asked to leave the guest */
+static uint32_t g_lx_kbd_in_bytes;    /* PS/2 bytes handed to the guest       */
+static uint32_t g_lx_kbd_trace;       /* bounded per-key log for the tests    */
 static uint32_t g_lx_f12_ts        = 0;
 static int  svm_lx_bringup(void);   // defined at :14471
 static void lx9p_backend_init(void);         // virtio-9p share, defined late
@@ -9022,11 +9038,21 @@ extern "C" void cmd_distnet(const char* args);
 // shared part is the machine takeover itself, which must not be duplicated
 // -- the flag dance around svm_lx_bringup() (manual_used/active, F12 latch,
 // IF restore) is exactly the state that a second copy gets wrong.
-static int lx_guest_run(void){
+static int lx_guest_run(int interactive){
     g_lx_manual_used   = true;
     g_lx_manual_active = true;
     g_lx_f12_down      = false;
     g_lx_f12_armed     = false;
+    /* interactive = launched from the desktop icon: the machine's PS/2
+     * keyboard becomes the guest's terminal input and the baked LXC1 command
+     * block is ignored (it exists for the headless harness). */
+    g_lx_kbd_live      = interactive ? 1 : 0;
+    g_lx_kbd_shift     = 0;
+    g_lx_kbd_caps      = 0;
+    g_lx_kbd_e0        = 0;
+    g_lx_kbd_stop      = 0;
+    g_lx_kbd_in_bytes  = 0;
+    g_lx_kbd_trace     = 0;
     /* The guest console is mirrored into this text terminal from now on
      * (lx_mailbox_poll).  Arriving from the desktop, the LFB still holds a
      * composited frame while the text snapshot matches VGA_MEMORY, and
@@ -9053,10 +9079,16 @@ static int lx_guest_run(void){
      * the tail end of the NexOS shell's scrollback. */
     term.clear_screen();
     term.write("Booting Linux bzImage as an SVM guest...\n");
-    term.write("Type 'poweroff' inside the guest to return to NexOS.\n");
+    if (interactive)
+        term.write("Keyboard: this machine's. Type commands at the guest prompt;\n"
+                   "`poweroff` ends the session, F12 twice leaves it early.\n");
+    else
+        term.write("Type 'poweroff' inside the guest to return to NexOS.\n");
     term.render();
 
     int rc = svm_lx_bringup();
+
+    g_lx_kbd_live = 0;
 
     /* svm_lx_bringup() re-enables interrupts before reporting.  The shell
      * itself now runs with IF=1 (irq_subsystem_init turns interrupts on so a
@@ -9113,7 +9145,7 @@ extern "C" void nexos_lx_guest_request(void){
         serial_puts("[LX] app launch: leaving the desktop for the text console\n");
         gui_exit();
     }
-    (void)lx_guest_run();
+    (void)lx_guest_run(1);          /* desktop session: own keyboard, no script */
     /* Back in the kernel with the desktop already gone.  The frame this call
      * was made from still finishes (render_all continues after the shell
      * tick), and that tail flips desktop pixels over the LFB -- so ask for a
@@ -9145,7 +9177,7 @@ static void cmd_lxguest(void){
         term.write("lxguest: interactive only (scripted launch refused)\n");
         return;
     }
-    (void)lx_guest_run();
+    (void)lx_guest_run(0);          /* CLI session: scripted block stays */
 }
 
 static void run_command(const char* line){
@@ -12369,7 +12401,69 @@ static uint32_t g_lx_live_bytes;
  * loop itself can stop producing interceptable events. */
 static uint32_t g_lx_guest_bye;
 
+static void lx_liveq_push(uint8_t ch){
+    uint32_t next = (g_lx_liveq_head + 1u) & LX_LIVEQ_MASK;
+    if (next == g_lx_liveq_tail) return;          /* full: drop */
+    g_lx_liveq[g_lx_liveq_head] = ch;
+    g_lx_liveq_head = next;
+}
+
+/* Translate one set-1 scancode and hand the resulting byte to the guest.
+ * Only what a line-oriented shell needs: printable keys, Enter, Backspace,
+ * Tab, Space.  F12 twice within three seconds leaves the guest (the same
+ * escape the headless `lxguest` session offers) -- without it an interactive
+ * session with no `poweroff` typed is a one-way door. */
+static void lx_ps2_feed(uint8_t sc){
+    if (sc == 0xE0u){ g_lx_kbd_e0 = 1; return; }
+    if (sc & 0x80u){
+        uint8_t up = (uint8_t)(sc & 0x7Fu);
+        if (!g_lx_kbd_e0 && (up == SC_LSHIFT || up == SC_RSHIFT)) g_lx_kbd_shift = 0;
+        g_lx_kbd_e0 = 0;
+        return;
+    }
+    if (g_lx_kbd_e0){ g_lx_kbd_e0 = 0; return; }  /* arrows/Home: ignored */
+    if (sc == SC_LSHIFT || sc == SC_RSHIFT){ g_lx_kbd_shift = 1; return; }
+    if (sc == SC_CAPSLOCK){ g_lx_kbd_caps ^= 1; return; }
+    if (sc == 0x58u){                              /* F12 */
+        if (g_lx_f12_down) return;
+        g_lx_f12_down = true;
+        uint32_t now = (uint32_t)rtc_seconds();
+        bool twice = g_lx_f12_armed && (now >= g_lx_f12_ts) &&
+                     (now - g_lx_f12_ts <= 3u);
+        g_lx_f12_armed = !twice;
+        g_lx_f12_ts = now;
+        if (twice){ g_lx_kbd_stop = 1; g_lx_f12_armed = false; }
+        return;
+    }
+    if (sc == 0xD8u || sc == 0xC8u){ g_lx_f12_down = false; return; }
+    char c = g_lx_kbd_shift ? SC_ASCII_SHIFT[sc] : SC_ASCII_NORMAL[sc];
+    if (g_lx_kbd_caps && c >= 'a' && c <= 'z') c = (char)(c - 32);
+    if (!c) return;
+    lx_liveq_push((uint8_t)c);
+    g_lx_kbd_in_bytes++;
+    if (g_lx_kbd_trace < 24u){
+        g_lx_kbd_trace++;
+        serial_puts("[LX] ps2-in #"); serial_dec(g_lx_kbd_trace);
+        serial_puts(" sc=0x"); serial_hex(sc);
+        serial_puts(" -> 0x"); serial_hex((uint32_t)(uint8_t)c);
+        serial_puts("\n");
+    }
+}
+
 static void lx_kbd_poll(void){
+    /* Interactive desktop session: the machine's own PS/2 keyboard is the
+     * input device.  Polling it here (not in an IRQ handler) is what makes
+     * the guest shell usable at all: the VMM owns the CPU for the whole
+     * session, so nothing else would ever read 0x60. */
+    if (g_lx_kbd_live){
+        for (uint32_t k = 0; k < 8u; k++){
+            uint8_t st = inb(0x64u);
+            if (st == 0xFFu || !(st & 0x01u)) break;
+            uint8_t sc = inb(0x60u);
+            if (st & 0x20u) continue;             /* mouse byte: discard */
+            lx_ps2_feed(sc);
+        }
+    }
     if (g_lx_live_state < 0){
         uint8_t lsr = inb((uint16_t)LX_LIVE_KB_LSR);
         g_lx_live_state = (lsr == 0xFFu) ? 0 : 1;
@@ -15471,7 +15565,14 @@ static int lx_load_initrd(void){
     uint32_t kb_lba = LX_INITRD_LBA + 1u + secs;
     g_lx_vkbd_len = 0;
     g_lx_vkbd_pos = 0;
-    if (lx_read_sector(kb_lba, g_lx_sec) == 0 &&
+    if (g_lx_kbd_live){
+        /* Interactive desktop session.  The block was written by a harness
+         * for a specific run; replaying it here would type over the operator
+         * and finish with the harness's `poweroff`, turning the icon back
+         * into a self-running demo.  The PS/2 keyboard is the only input. */
+        serial_puts("[LX] vkbd: desktop session -- baked block ignored,"
+                    " PS/2 keyboard is the input\n");
+    } else if (lx_read_sector(kb_lba, g_lx_sec) == 0 &&
         lx_rd32(g_lx_sec, 0) == LX_VKBD_MAGIC){
         uint32_t ksize = lx_rd32(g_lx_sec, 4);
         if (ksize > LX_VKBD_MAX) ksize = LX_VKBD_MAX;
@@ -17836,7 +17937,11 @@ static int lx_handle_exit(uint32_t exitcode){
          * away, and a zero read must not mean "no keyboard". */
         if (port == 0x622u && is_in){
             if (g_lx_live_state < 0) lx_kbd_poll();
-            lx_set_rax(v, (g_lx_vkbd_len > 0u || g_lx_live_state == 1) ? 1u : 0u);
+            /* g_lx_kbd_live = the desktop session: the machine's own keyboard
+             * is wired in, so this is a real terminal even though neither a
+             * baked block nor the harness's 16550 is present. */
+            lx_set_rax(v, (g_lx_vkbd_len > 0u || g_lx_live_state == 1 ||
+                           g_lx_kbd_live) ? 1u : 0u);
             uint32_t adv = nextrip ? nextrip : (rip + (len ? len : 1u));
             vm_put32_(v, VMCB_SAVE_RIP, adv);
             vm_put32_(v, VMCB_CLEAN_V2, 0);
@@ -17914,6 +18019,18 @@ static int lx_handle_exit(uint32_t exitcode){
                     outb(0x64u, b);
                 }
             }
+            uint32_t adv = nextrip ? nextrip : (rip + (len ? len : (is_in ? 1u : 2u)));
+            vm_put32_(v, VMCB_SAVE_RIP, adv);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+            return 1;
+        }
+        if (port == 0x60u && g_lx_kbd_live){
+            /* i8042 data port, owned by the VMM while the desktop keyboard
+             * drives the guest (lx_kbd_poll).  The guest reads a permanently
+             * empty controller instead of stealing the operator's keystrokes
+             * out of the real output buffer.  Reads answer 0 and writes are
+             * dropped: the only writes Linux sends here are LED updates. */
+            lx_set_rax(v, 0u);
             uint32_t adv = nextrip ? nextrip : (rip + (len ? len : (is_in ? 1u : 2u)));
             vm_put32_(v, VMCB_SAVE_RIP, adv);
             vm_put32_(v, VMCB_CLEAN_V2, 0);
@@ -18588,6 +18705,14 @@ static int svm_lx_bringup(void){
          * first PCI touch.  The guest's only reset route that matters in
          * practice is the one below (i8042) and the A20 port. */
         iopm[0x92u >> 3]  |= (uint8_t)(1u << (0x92u & 7u));
+        /* 0x60 = i8042 data port, armed ONLY for an interactive desktop
+         * session: the VMM polls the real keyboard for the guest (see
+         * lx_kbd_poll), so the guest must not read the same bytes a second
+         * time through its own driver. */
+        if (g_lx_kbd_live){
+            iopm[0x60u >> 3] |= (uint8_t)(1u << (0x60u & 7u));
+            serial_puts("[LX] keyboard: PS/2 -> guest live queue (interactive)\n");
+        }
         /* 0x620 = virtual keyboard (host-injected keystrokes; 0x3E8 would
          * collide with the 8250 driver's legacy COM3 probe).  0x621 =
          * virtual console output, one byte per OUT. */
@@ -18883,8 +19008,19 @@ static int svm_lx_bringup(void){
          * grammar here so the operator can inject mid-run without waiting
          * for the guest to power off. */
         lx_host_cmd_poll();
-        if (g_lx_manual_active && lx_host_esc_poll()){
+        /* Not while the desktop keyboard owns the PS/2 controller: the
+         * escape poller would eat the F12 the same keyboard poller needs. */
+        if (g_lx_manual_active && !g_lx_kbd_live && lx_host_esc_poll()){
             serial_puts("[LX] host F12 escape; returning to NexOS\n");
+            stop = 1;
+        }
+        /* The desktop session's keyboard poller (lx_kbd_poll -> lx_ps2_feed)
+         * sees the same F12 double tap.  Without this exit the icon would be
+         * a one-way door: a guest that never receives `poweroff` keeps the
+         * machine for the rest of the boot. */
+        if (g_lx_kbd_stop){
+            g_lx_kbd_stop = 0;
+            serial_puts("[LX] keyboard F12 escape; returning to NexOS\n");
             stop = 1;
         }
 

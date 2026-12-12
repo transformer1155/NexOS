@@ -12249,6 +12249,17 @@ static int fb_off_y = 0;
 // the only thing that should be visible.  Cleared when the guest returns.
 static bool fb_console_guest_owns = false;
 
+// ---- Cell geometry ---------------------------------------------------
+// The console keeps the 80x25 character grid (VGA_MEMORY, the software
+// cursor and the mouse selection are all keyed on it), but the PIXEL size of
+// a cell is no longer fixed at 8x16.  It grows to fill the screen and every
+// glyph is rasterised by the same FreeType/HarfBuzz engine the desktop uses
+// (vec_glyph -> font_engine.cpp).  fb_term_px == 0 means "engine not ready
+// yet" (early boot, before the fonts are loaded from the SFS), which selects
+// the baked 8x16 BIOS font and the original 640x400 letterbox layout.
+static int fb_cell_w  = 8;
+static int fb_cell_h  = 16;
+static int fb_term_px = 0;
 // ---- Dirty-cell rendering state --------------------------------------
 // The classic fbcon repainted the WHOLE screen (clear LFB + all 80x25 cells)
 // on every term.render(), which made the terminal visibly flicker.  We now
@@ -12276,8 +12287,93 @@ static void fb_put_pixel(int x, int y, uint32_t color) {
     }
 }
 
+// Fill one cell rectangle.  The 32bpp path is the one that matters (every VBE
+// mode this kernel sets is 32bpp); 16/24bpp fall back to per-pixel stores.
+static void fb_fill_cell(int x0, int y0, int w, int h, uint32_t color) {
+    int x1 = x0 < 0 ? 0 : x0;
+    int x2 = x0 + w;
+    if (x2 > (int)fb_width) x2 = (int)fb_width;
+    if (x1 >= x2) return;
+    for (int y = 0; y < h; y++) {
+        int py = y0 + y;
+        if (py < 0 || py >= (int)fb_height) continue;
+        if (fb_bpp == 32) {
+            volatile uint32_t* d = (volatile uint32_t*)
+                ((volatile uint8_t*)fb_lfb + (uint32_t)py * fb_pitch);
+            for (int x = x1; x < x2; x++) d[x] = color;
+        } else {
+            for (int x = x1; x < x2; x++) fb_put_pixel(x, py, color);
+        }
+    }
+}
+
+// Draw one cell with a FreeType glyph.  The background is filled first and
+// the glyph is blended over it as 8-bit coverage, so antialiased edges keep
+// the terminal's own colours instead of the engine's white.
+static void fb_draw_cell_vec(int row, int col, uint16_t entry, bool invert) {
+    uint8_t ch   = entry & 0xFF;
+    uint8_t attr = (entry >> 8) & 0xFF;
+    uint8_t fg   = invert ? ((attr >> 4) & 0x0F) : (attr & 0x0F);
+    uint8_t bg   = invert ? (attr & 0x0F)       : ((attr >> 4) & 0x0F);
+    uint32_t fg_color = vga_palette[fg];
+    uint32_t bg_color = vga_palette[bg];
+    int x0 = fb_off_x + col * fb_cell_w;
+    int y0 = fb_off_y + row * fb_cell_h;
+    fb_fill_cell(x0, y0, fb_cell_w, fb_cell_h, bg_color);
+    if (ch < 0x21 || ch == 0x7F) return;   // space and control chars: no ink
+
+    int w = 0, h = 0, xo = 0, yo = 0;
+    const uint8_t* g = vec_glyph(ch, fb_term_px, &w, &h, &xo, &yo);
+    if (!g || w <= 0 || h <= 0) return;
+
+    int adv = vec_advance(ch, fb_term_px);
+    if (adv <= 0) adv = (fb_term_px * 3) / 5;
+    // Baseline at 13/16 of the cell: the same ratio gfx_draw.inc uses when it
+    // draws a line of GUI text, so console and windows share one baseline.
+    int base = y0 + (fb_cell_h * 13) / 16;
+    int gx = x0 + ((fb_cell_w - adv) >> 1) + xo;
+    if (gx + w > x0 + fb_cell_w) gx = x0 + fb_cell_w - w;   // never overhang
+    int gy = base + yo;
+
+    int fr = (int)((fg_color >> 16) & 0xFF), fgc = (int)((fg_color >> 8) & 0xFF);
+    int fbl = (int)(fg_color & 0xFF);
+    int br = (int)((bg_color >> 16) & 0xFF), bgc = (int)((bg_color >> 8) & 0xFF);
+    int bbl = (int)(bg_color & 0xFF);
+
+    for (int ry = 0; ry < h; ry++) {
+        int py = gy + ry;
+        if (py < 0 || py >= (int)fb_height) continue;
+        const uint8_t* src = g + ry * w;
+        if (fb_bpp == 32) {
+            volatile uint32_t* d = (volatile uint32_t*)
+                ((volatile uint8_t*)fb_lfb + (uint32_t)py * fb_pitch);
+            for (int rx = 0; rx < w; rx++) {
+                int px = gx + rx;
+                if (px < 0 || px >= (int)fb_width) continue;
+                int a = src[rx];
+                if (a == 0) continue;
+                if (a >= 250) { d[px] = fg_color; continue; }
+                int r = (fr * a + br * (255 - a)) / 255;
+                int gg = (fgc * a + bgc * (255 - a)) / 255;
+                int b = (fbl * a + bbl * (255 - a)) / 255;
+                d[px] = (uint32_t)((r << 16) | (gg << 8) | b);
+            }
+        } else {
+            for (int rx = 0; rx < w; rx++) {
+                int a = src[rx];
+                if (a == 0) continue;
+                int r = (fr * a + br * (255 - a)) / 255;
+                int gg = (fgc * a + bgc * (255 - a)) / 255;
+                int b = (fbl * a + bbl * (255 - a)) / 255;
+                fb_put_pixel(gx + rx, py, (uint32_t)((r << 16) | (gg << 8) | b));
+            }
+        }
+    }
+}
+
 // Draw one 8x16 text cell (optionally inverted) into the LFB.
 static void fb_draw_cell(int row, int col, uint16_t entry, bool invert) {
+    if (fb_term_px > 0) { fb_draw_cell_vec(row, col, entry, invert); return; }
     uint8_t ch  = entry & 0xFF;
     uint8_t attr = (entry >> 8) & 0xFF;
     uint8_t fg  = invert ? ((attr >> 4) & 0x0F) : (attr & 0x0F);
@@ -12294,6 +12390,36 @@ static void fb_draw_cell(int row, int col, uint16_t entry, bool invert) {
             fb_put_pixel(base_x + gx, base_y + gy, color);
         }
     }
+}
+
+// Pick the cell size / font pixel size for the current mode.  Returns 1 when
+// the geometry changed, in which case the caller repaints from scratch (the
+// old snapshot describes cells that no longer exist).
+//
+// The 80x25 grid is fixed by VGA_MEMORY, so "a bigger font" means a bigger
+// cell: 1280x720 gives 16x28 cells, which is 2x the classic 8x16 cell in both
+// directions and fills the screen instead of leaving a 640x400 island.
+static int fb_console_layout(void) {
+    int cw = 8, ch = 16, px = 0;
+    if (vec_ready() && fb_width >= 640 && fb_height >= 400) {
+        cw = (int)fb_width / 80;
+        ch = (int)fb_height / 25;
+        if (cw < 8) cw = 8;
+        if (ch < 16) ch = 16;
+        px = (ch * 5) / 7;             // em box leaves room for the descender
+        if (px < 10) px = 10;
+        if (px > 40) px = 40;
+    }
+    int changed = (cw != fb_cell_w) || (ch != fb_cell_h) || (px != fb_term_px);
+    fb_cell_w = cw;
+    fb_cell_h = ch;
+    fb_term_px = px;
+    int tw = cw * 80, th = ch * 25;
+    int ox = ((int)fb_width - tw) / 2;
+    int oy = ((int)fb_height - th) / 2;
+    fb_off_x = ox > 0 ? ox : 0;
+    fb_off_y = oy > 0 ? oy : 0;
+    return changed;
 }
 
 // Force the next fb_console_render() to repaint the whole terminal.  Needed
@@ -12333,19 +12459,15 @@ extern "C" void fb_console_render(void) {
     if (g_boot_splash_owns) return;
     if (!fb_console_active || !fb_lfb) return;
 
-    // Terminal is 80x25 characters, each char is 8x16 pixels
-    const int char_w = 8;
-    const int char_h = 16;
+    // Terminal is an 80x25 character grid.  The cell is 8x16 pixels only
+    // while the vector font engine is unavailable (early boot); afterwards
+    // fb_console_layout() grows it to fill the screen.
     const int term_cols = 80;
     const int term_rows = 25;
-    const int term_pixel_w = term_cols * char_w;  // 640
-    const int term_pixel_h = term_rows * char_h;  // 400
-
-    // Center the 80x25 terminal on the physical screen.
-    fb_off_x = (fb_width  - term_pixel_w) / 2;
-    fb_off_y = (fb_height - term_pixel_h) / 2;
-    if (fb_off_x < 0) fb_off_x = 0;
-    if (fb_off_y < 0) fb_off_y = 0;
+    if (fb_console_layout()) {
+        fb_first_render = true;        // geometry moved: repaint everything
+        fb_last_cursor = -1;
+    }
 
     // First render: clear the whole LFB so everything outside the terminal
     // stays black; afterwards only changed cells are repainted (no flicker).
@@ -12355,8 +12477,8 @@ extern "C" void fb_console_render(void) {
         for (int i = 0; i < term_cols * term_rows; i++) fb_last_cells[i] = 0xFFFF;
     }
 
-    // Dirty-cell repaint: draw only the 8x16 blocks whose VGA text entry
-    // changed since the last render.
+    // Dirty-cell repaint: draw only the cells whose VGA text entry changed
+    // since the last render.
     for (int row = 0; row < term_rows; row++) {
         for (int col = 0; col < term_cols; col++) {
             int idx = row * term_cols + col;
