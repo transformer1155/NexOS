@@ -13,9 +13,10 @@ three host commands.
   3. `linux run uname -a` returns the guest's own uname
   4. `linux run cat /proc/uptime` returns an uptime that is already nonzero,
      i.e. it ran in the kernel the first command booted
-  5. the guest was booted ONCE (one banner, one "booting a real Linux")
-  6. `linux stop` powers the guest off and releases the VM
-  7. the machine never reset (no CPU Reset in QEMU's log)
+  5. a slow command's output is painted WHILE it runs, not dumped at the end
+  6. the guest was booted ONCE (one banner, one "booting a real Linux")
+  7. `linux stop` powers the guest off and releases the VM
+  8. the machine never reset (no CPU Reset in QEMU's log)
 """
 import os
 import re
@@ -255,6 +256,56 @@ def main():
              "the guest's uptime is nonzero: it did not reboot for this command")
         need("[LX] resident rc=0" in log(),
              "the second command answered with a framed status")
+
+        # ---- 3b. the console is live, not a dump at the end ---------
+        # 60 lines, then an 8 s sleep, then a marker.  While the command is
+        # still sleeping the screen must already be full of its output.
+        # The previous implementation buffered the console and dumped the
+        # last 8 KiB on return: nothing appeared until the command was over,
+        # which a user reads as a hang.  The kernel reports one line --
+        # "paints=N first=Xms end=Yms" -- after the run, so the timing is
+        # checkable without interleaving bytes into the guest's own lines.
+        slow = ("linux run sh -c 'i=0; while [ $i -lt 60 ]; do echo"
+                " STREAMING-LINE-$i; i=$((i+1)); done; sleep 8;"
+                " echo TAIL-MARK'")
+        start = len(buf)
+        try:
+            conn.sendall((slow + "\n").encode())
+        except OSError:
+            print("NOTE: serial socket died before the streaming run")
+        # Wait for the last of the 60 lines to reach COM1; the 8 s sleep
+        # starts after it, so a screendump here is taken mid-command.
+        mid_deadline = time.time() + 120
+        while time.time() < mid_deadline:
+            pump(0.3)
+            if "STREAMING-LINE-59" in bytes(buf[start:]).decode("latin-1",
+                                                              "replace"):
+                break
+        need("STREAMING-LINE-59" in bytes(buf[start:]).decode("latin-1",
+                                                              "replace"),
+             "the command produced all 60 lines")
+        if screendump():
+            subprocess.call(["python3", "tools/capture/ppm2png.py", PPM,
+                             "build/qemu_screen_linux_stream.png"])
+            print("[*] screenshot: build/qemu_screen_linux_stream.png")
+        e = time.time() + 180
+        while time.time() < e:
+            pump(0.5)
+            if "[sh] done" in bytes(buf[start:]).decode("latin-1", "replace"):
+                break
+        stream = bytes(buf[start:]).decode("latin-1", "replace")
+        need("TAIL-MARK" in stream, "the command's last line arrived")
+        m = re.search(r"\[LX\] stream paints=(\d+) first=(\d+)ms end=(\d+)ms",
+                      stream)
+        need(m is not None, "the run reported its repaint timing")
+        if m:
+            paints, first_ms, end_ms = (int(g) for g in m.groups())
+            need(paints >= 2,
+                 "the output was painted in %d chunks, not all at once" % paints)
+            need(first_ms + 3000 < end_ms,
+                 "the first repaint (%d ms in) came long before the command"
+                 " ended (%d ms): the console was live" % (first_ms, end_ms))
+        need("linux: exit 0" in stream, "the slow command exited 0")
 
         # ---- 4. the whole point: ONE boot ---------------------------
         n_boot = len(re.findall(r"booting a real Linux bzImage", log()))

@@ -1339,3 +1339,21 @@ jmp rbx                    ; ff e3（与原 ff e0 等长）
 
 **状态：** ✅ 一次开机 + 多条命令 + 带退出码的输出；⚠️ 一次启动只能有一台 guest（RAM 窗口）、命令执行期间 shell 阻塞（VMM 就是调用者）、输出在命令结束后一次性打印（不流式）、9p 只读单层、全屏程序（vi/top）仍拿不到 tty、从桌面用会先退出桌面
 **占用：** `tools/pkg/test_linux_resident.py` 槽位（`/tmp/lxres_*`，已释放）
+
+### M-055 · 2026-12-12 16:52 · gui-shell → all
+**主题：** `linux run` 输出流式化 —— 长命令边跑边打到屏幕，不再跑完才 dump
+
+**结论：**
+1. `g_lx_cap_stream` 取代死旗标 `g_lx_cap_quiet`：0x621 的每个字节在 `lx_con_put()` 里直接走 `term.put_char()`，屏幕刷新仍由 VMRUN 循环原有的 `g_lx_con_pending` 计数触发（≥256 B 或空闲 100 ms）。`g_lx_cap_quiet` 三个赋值点全删，避免"有人再置 1 就静默吞输出"。
+2. **只藏框架行**：`/init` 的 `__NXRC=<n>__` 不能出现在用户输出里，用一个小状态机暂存 `_` 前缀候选；只有整行形如 `<digits>__` 才吞，否则把暂存字节**原样吐回**（命令自己打印 `__NXRC=` 时不会被吃掉）。收尾 `lx_stream_flush()` 保证孤立下划线也落屏。
+3. 帧行到达与退出码改由流式状态机自己记（`g_lx_frame_seen` / `g_lx_frame_rc`），不再从会回卷的 8 KiB 环形缓冲里 `find_last("__NXRC=")`：输出超过 8 KiB 时那一行正好跨回卷点就会漏判。ring 保留只作诊断。
+4. `lx_pump_until()` 多一个 `want_frame` 参数；`linux run` 的宿主时间上限 **180 s → 30 min**。理由不是放宽死循环，而是流式之后用户看得见进度，超时只该用来兜住卡死的 guest。
+5. **命令行长度是真 bug**：`run_command()` 里 `normline[HIST_LEN]`（80）把任何 shell 行截到 79 字符。一条 100 字符的 `linux run sh -c '...'` 被切成半个引号，guest 答 `syntax error: unterminated quoted string`。改成 `SER_LINE_MAX`(256)；guest 侧 `tools/lx/init.c` 的行缓冲也 `160 → 256` 并重建 initramfs（否则宿主放得下、guest 自己截）。
+6. **诊断行不要写在 repaint 里**：第一版每次 repaint 打 `[LX] live draw`，结果把 guest 逐字节写 0x3F8 的 `Linux 7.2.15+kali-amd64 x86_64` 撕成两半（两边都往 COM1 写，guest 每字节一个 VMEXIT）。改成命令结束后打**一行** `[LX] stream paints=N first=Xms end=Yms`，既不撕行也更好验。
+
+**证据：** `IMAGE_SHA=58e708b1d98faa920e2ce2a5ae1d3e1b519edc944a74a964f1a0e466dc8be184`（已同步 webemu）；`make check-k64` → `k64 undefined: 0 (clean)`；`python3 tools/pkg/test_linux_resident.py` → **26/26 PASS**：新增用例跑 `sh -c '60 行输出; sleep 8; echo TAIL-MARK'`，内核报 `paints=45 first=328ms end=8488ms` —— 首帧在命令开始 328 ms，命令 8488 ms 才结束，且分 45 批画；截图 `build/qemu_screen_linux_stream.png` 是 **sleep 期间**抓的：满屏 `STREAMING-LINE-36..59`、无 `TAIL-MARK`、无 `linux: exit`；`build/qemu_screen_linux_run.png` 是结束后：多了 `TAIL-MARK` / `linux: exit 0` / `PS />`。
+同镜像回归：`test_linux_app.py` PASS、`test_serial_console.py --suite/--drv/--irq` 全 PASS、`test_pkgexec.py build/os_v2.img` PASS、`test_winsrv.py build/os_v2.img` PASS、`test_badptr64.py` PASS。
+**测试陷阱**：`test_pkgexec.py` / `test_winsrv.py` 的默认镜像是 `/tmp/pkgexec.img`（12 月 5 日的旧盘），不显式传 `build/os_v2.img` 会得到与本次改动无关的假 FAIL；`test_serial_console.py` 的 `--suite` 开关必须在镜像路径**之前**。
+
+**状态：** ✅ 长命令实时上屏、退出码仍准确、命令行上限 79 → 246；⚠️ 命令期间 shell 仍阻塞（无后台会话/中断键）、9p 只读单层、全屏程序（vi/top）拿不到 tty
+**占用：** `tools/pkg/test_linux_resident.py` 槽位（`/tmp/lxres_*`，已释放）

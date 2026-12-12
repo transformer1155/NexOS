@@ -5457,9 +5457,34 @@ static uint8_t  g_lx_cap[LX_CAP_BYTES];   /* last KBs of the nxsh stream */
 static uint32_t g_lx_cap_len;             /* bytes currently held        */
 static uint32_t g_lx_cap_total;           /* monotonic, for diagnostics  */
 static int      g_lx_cap_on;              /* record the 0x621 stream     */
-static int      g_lx_cap_quiet;           /* record but do not draw it   */
 static int      g_lx_resident;            /* host-driven session live    */
 static int      g_lx_vm_state;            /* 0 idle, 1 booted, 2 ended   */
+
+/* Streaming capture for `linux run`.  The first cut buffered the command's
+ * console and dumped the last 8 KiB when it finished, which reads as a hang
+ * for anything slow: `apt-get update` printed nothing for a minute and then
+ * a wall of text.  Now every byte is drawn as it arrives.  The one thing
+ * that must stay off the screen is the framing line /init appends after a
+ * host-injected command, so the last few bytes are held back just long
+ * enough to recognise it -- and released verbatim when they turn out to be
+ * the command's own output (a command may print "__NXRC=" itself). */
+#define LX_FRAME_PREFIX     "__NXRC="
+#define LX_FRAME_PREFIX_LEN 7
+static int      g_lx_cap_stream;          /* draw live, minus the frame  */
+static char     g_lx_hold[8];             /* candidate frame prefix      */
+static int      g_lx_holdn;
+static char     g_lx_frame[16];           /* tail of a frame-shaped line */
+static int      g_lx_framen;
+static int      g_lx_frame_swallow;       /* inside a frame-shaped line  */
+static int      g_lx_frame_seen;          /* the real frame line arrived */
+static uint32_t g_lx_frame_rc;            /* ...and this is its status   */
+/* Timing of the live console for the current run.  Reported as ONE line
+ * after the command finishes: writing a marker from inside the repaint
+ * path interleaves it with the guest's own 0x3F8 bytes (they arrive one
+ * VMEXIT at a time), which cut "Linux 7.2.15+..." in half. */
+static uint64_t g_lx_stream_t0;
+static uint32_t g_lx_stream_paints;
+static uint32_t g_lx_stream_first_ms;
 
 #define LX_HOSTQ_BYTES 512u
 static uint8_t  g_lx_hostq[LX_HOSTQ_BYTES];
@@ -5481,6 +5506,87 @@ static int lx_cap_find_last(const char* needle){
 }
 static int lx_cap_has(const char* needle){ return lx_cap_find_last(needle) >= 0; }
 
+/* ---- live console for `linux run` ---------------------------------- */
+static void lx_stream_emit(const char* s, int n){
+    for (int i = 0; i < n; i++){
+        term.put_char(s[i]);
+        g_lx_con_pending++;
+    }
+}
+
+/* A line that merely starts like the frame is the frame only if the rest is
+ * "<digits>__".  Anything else was the command's own output. */
+static int lx_frame_line_is_frame(const char* s, int n){
+    if (n < 3) return 0;
+    if (s[n - 1] != '_' || s[n - 2] != '_') return 0;
+    for (int i = 0; i < n - 2; i++)
+        if (s[i] < '0' || s[i] > '9') return 0;
+    return 1;
+}
+
+static void lx_stream_byte(uint8_t b){
+    if (g_lx_frame_swallow){
+        if (b == '\n'){
+            g_lx_frame_swallow = 0;
+            if (lx_frame_line_is_frame(g_lx_frame, g_lx_framen)){
+                /* The framing line: keep its status, keep it off screen. */
+                uint32_t rc = 0;
+                for (int i = 0; i < g_lx_framen - 2; i++)
+                    rc = rc * 10u + (uint32_t)(g_lx_frame[i] - '0');
+                g_lx_frame_rc   = rc;
+                g_lx_frame_seen = 1;
+            } else {
+                /* Not the frame: put the held line on the screen. */
+                lx_stream_emit(LX_FRAME_PREFIX, LX_FRAME_PREFIX_LEN);
+                lx_stream_emit(g_lx_frame, g_lx_framen);
+                term.put_char('\n'); g_lx_con_pending++;
+            }
+            g_lx_framen = 0;
+            return;
+        }
+        if (g_lx_framen < (int)sizeof(g_lx_frame))
+            g_lx_frame[g_lx_framen++] = (char)b;
+        return;
+    }
+    if (g_lx_holdn){
+        if (b == (uint8_t)LX_FRAME_PREFIX[g_lx_holdn]){
+            g_lx_hold[g_lx_holdn++] = (char)b;
+            if (g_lx_holdn == LX_FRAME_PREFIX_LEN){
+                g_lx_holdn = 0;
+                g_lx_framen = 0;
+                g_lx_frame_swallow = 1;
+            }
+            return;
+        }
+        /* Mismatch: what we held was ordinary text.  Release it and let the
+         * current byte go through the same checks again. */
+        {
+            int n = g_lx_holdn;
+            g_lx_holdn = 0;
+            lx_stream_emit(g_lx_hold, n);
+        }
+    }
+    if (b == '_'){ g_lx_hold[g_lx_holdn++] = (char)b; return; }
+    term.put_char((char)b);
+    g_lx_con_pending++;
+}
+
+/* End of a run: nothing may stay withheld, or the tail of the output (often
+ * a bare "_") would never reach the screen. */
+static void lx_stream_flush(void){
+    if (g_lx_holdn){
+        int n = g_lx_holdn;
+        g_lx_holdn = 0;
+        lx_stream_emit(g_lx_hold, n);
+    }
+    if (g_lx_frame_swallow){
+        g_lx_frame_swallow = 0;
+        lx_stream_emit(LX_FRAME_PREFIX, LX_FRAME_PREFIX_LEN);
+        lx_stream_emit(g_lx_frame, g_lx_framen);
+        g_lx_framen = 0;
+    }
+}
+
 static void lx_hostq_push(uint8_t b){
     uint32_t next = (g_lx_hostq_head + 1u) & (LX_HOSTQ_BYTES - 1u);
     if (next == g_lx_hostq_tail) return;                  /* full: drop */
@@ -5496,7 +5602,7 @@ static void lx_con_put(uint8_t b){
     if (b == '\r') return;
     g_lx_con_bytes++;
     if (g_lx_cap_on) lx_cap_push(b);
-    if (g_lx_cap_quiet) return;    /* captured: `linux run` prints it itself */
+    if (g_lx_cap_stream){ lx_stream_byte(b); return; }  /* draw now */
     term.put_char((char)b);
     g_lx_con_pending++;
 }
@@ -5510,7 +5616,7 @@ static void lx_con_printk(uint8_t b){
      * bytes already reach the serial log once.  Drawing them as well would
      * put every character in that log twice ("Diissaabblliinngg") -- the same
      * double-echo the desktop path avoids by dropping the console sink. */
-    if (g_lx_resident || g_lx_cap_quiet) return;
+    if (g_lx_resident) return;
     term.put_char((char)b);
     g_lx_con_pending++;
 }
@@ -9258,10 +9364,14 @@ static void run_command(const char* line){
     if(*line==0) return;
     if (!g_in_script) hist_add(line);
 
-    // Normalize path separators in the entire line
-    char normline[HIST_LEN];
+    // Normalize path separators in the entire line.  The buffer is the
+    // serial line limit, not HIST_LEN: history only stores 80 columns, but
+    // truncating here made `linux run <cmd>` unusable past ~69 characters
+    // -- a quoted `sh -c '...'` was silently cut in half and the guest
+    // answered "unterminated quoted string".
+    char normline[SER_LINE_MAX];
     int li=0;
-    while(line[li] && li<HIST_LEN-1){ normline[li]=line[li]; li++; }
+    while(line[li] && li<SER_LINE_MAX-1){ normline[li]=line[li]; li++; }
     normline[li]=0;
     normalize_path(normline);
 
@@ -14896,6 +15006,18 @@ static inline uint64_t lx_tsc(void){
     return ((uint64_t)hi << 32) | lo;
 }
 
+/* Bookkeeping for the live console of `linux run` (state at :5460).  Kept
+ * here because it needs lx_tsc(), and used by the VMRUN loop's repaint
+ * branch.  One report line is emitted after the run, never mid-line. */
+static void lx_stream_note_paint(void){
+    if (!g_lx_stream_paints){
+        uint32_t khz = g_lx_tsc_khz ? g_lx_tsc_khz : 1u;
+        g_lx_stream_first_ms = (uint32_t)((lx_tsc() - g_lx_stream_t0) /
+                                          (uint64_t)khz);
+    }
+    g_lx_stream_paints++;
+}
+
 /* --- one sector, one command -----------------------------------------
  * This is the *reference* path: slow, but a single command per sector with
  * one uninterrupted data phase, which is the one form that cannot go wrong.
@@ -19140,12 +19262,14 @@ static int svm_lx_pump(uint64_t slice_us){
                 g_lx_con_pending = 0;
                 g_lx_con_dirty_at = lx_tsc();
                 term.render();
+                if (g_lx_cap_stream) lx_stream_note_paint();
             } else if (g_lx_con_pending &&
                        (lx_tsc() - g_lx_con_dirty_at) >
                            (uint64_t)(g_lx_tsc_khz * 100u)){
                 g_lx_con_pending = 0;
                 g_lx_con_dirty_at = lx_tsc();
                 term.render();
+                if (g_lx_cap_stream) lx_stream_note_paint();
             }
         }
         lx_kbd_poll();       /* drain typed bytes from the live 16550 */
@@ -19444,35 +19568,38 @@ static int svm_lx_bringup(void){
 static void lx_resident_reset(void){
     g_lx_resident      = 0;
     g_lx_cap_on        = 0;
-    g_lx_cap_quiet     = 0;
+    g_lx_cap_stream    = 0;
     g_lx_cap_len       = 0;
+    g_lx_holdn         = 0;
+    g_lx_framen        = 0;
+    g_lx_frame_swallow = 0;
+    g_lx_frame_seen    = 0;
+    g_lx_frame_rc      = 0;
     g_lx_con_mirror    = 0;
     g_lx_manual_active = 0;
     g_lx_hostq_head    = 0;
     g_lx_hostq_tail    = 0;
 }
 
-/* Pump 100 ms slices until the captured console contains `needle` (1), the
- * guest ends (2), or `budget_ms` of host time passes (0).  The budget is host
- * time, not guest time: this CPU is shared with the guest by construction. */
-static int lx_pump_until(uint32_t budget_ms, const char* needle){
+/* Pump 100 ms slices until the guest ends (2), `budget_ms` of host time
+ * passes (0), or the awaited event shows up (1): the frame line when
+ * `want_frame` is set (that is the ONLY thing that ends a `linux run`), or
+ * a literal `needle` in the capture ring otherwise.  The frame is owned by
+ * the streaming state machine rather than the ring because the ring wraps
+ * at 8 KiB and a line straddling the wrap would be invisible there.  The
+ * budget is host time, not guest time: this CPU is shared with the guest by
+ * construction. */
+static int lx_pump_until(uint32_t budget_ms, const char* needle,
+                         int want_frame){
     uint64_t t0  = lx_tsc();
     uint64_t cap = (uint64_t)g_lx_tsc_khz * (uint64_t)budget_ms;
     for (;;){
         int st = svm_lx_pump(100000ull);          /* 100 ms */
         if (st == LX_PUMP_DONE) return 2;
+        if (want_frame && g_lx_frame_seen) return 1;
         if (needle && lx_cap_has(needle)) return 1;
         if (lx_tsc() - t0 >= cap) return 0;
     }
-}
-
-/* Print what the guest wrote for the last `linux run`, without the framing
- * line.  '\r' never made it into the buffer (lx_con_put drops it) because
- * Terminal's 80x25 model has no carriage return. */
-static void lx_print_capture(void){
-    int cut = lx_cap_find_last("__NXRC=");
-    uint32_t end = cut >= 0 ? (uint32_t)cut : g_lx_cap_len;
-    for (uint32_t i = 0; i < end; i++) term.put_char((char)g_lx_cap[i]);
 }
 
 /* Queue one guest line.  host=1 adds the 0x01 prefix that asks /init for a
@@ -19542,7 +19669,9 @@ static void cmd_linux(const char* args){
         g_lx_kbd_stop      = 0;
         g_lx_resident      = 1;
         g_lx_cap_on        = 1;
-        g_lx_cap_quiet     = 0;      /* the boot log IS the progress meter */
+        /* cap_stream stays 0 here: the boot log IS the progress meter, so
+         * those bytes are drawn as they arrive with no framing to hide. */
+        g_lx_cap_stream    = 0;
         g_lx_cap_len       = 0;
         g_lx_cap_total     = 0;
         g_lx_hostq_head    = 0;
@@ -19579,7 +19708,7 @@ static void cmd_linux(const char* args){
         g_lx_vkbd_len = 0;
         g_lx_vkbd_pos = 0;
         serial_puts("[LX] resident: setup done, waiting for the guest prompt\n");
-        int r = lx_pump_until(600000u, "nxsh> ");
+        int r = lx_pump_until(600000u, "nxsh> ", 0);
         if (r == 2){
             term.write("linux: the guest ended during boot (see the COM1 log)\n");
             lx_session_end();
@@ -19602,15 +19731,43 @@ static void cmd_linux(const char* args){
             return;
         }
         if (!*p){ term.write("linux: usage: linux run <command>\n"); return; }
-        /* Only this command's bytes: the ring keeps the tail, so a chatty
-         * command shows its last few KiB rather than nothing. */
-        g_lx_cap_len   = 0;
-        g_lx_cap_quiet = 1;
+        /* Draw the command's console as it arrives (g_lx_cap_stream) so a
+         * slow command is watched rather than guessed at.  The ring is
+         * still filled for diagnostics, but the frame line and the exit
+         * status are recognised by the streaming state machine itself. */
+        g_lx_cap_len    = 0;
+        g_lx_cap_stream = 1;
+        g_lx_holdn      = 0;
+        g_lx_framen     = 0;
+        g_lx_frame_swallow = 0;
+        g_lx_frame_seen = 0;
+        g_lx_frame_rc   = 0;
+        g_lx_stream_t0       = lx_tsc();
+        g_lx_stream_paints   = 0;
+        g_lx_stream_first_ms = 0;
         lx_hostq_line(p, 1);
+        term.render();          /* show the line the shell already echoed */
         serial_puts("[LX] resident run: "); serial_puts(p); serial_puts("\n");
-        int r = lx_pump_until(180000u, "__NXRC=");
-        g_lx_cap_quiet = 0;
-        lx_print_capture();
+        /* 30 min of host time.  With a live console the operator can see
+         * progress, so the ceiling is here to bound a wedged guest, not to
+         * cut off a slow install. */
+        int r = lx_pump_until(1800000u, (const char*)nullptr, 1);
+        lx_stream_flush();
+        g_lx_cap_stream = 0;
+        {
+            /* Proof that the console was live rather than dumped at the
+             * end: how many repaints happened, and when the first one did
+             * relative to the command starting.  One line, so it cannot
+             * split a guest line on COM1. */
+            uint32_t khz = g_lx_tsc_khz ? g_lx_tsc_khz : 1u;
+            uint32_t end_ms = (uint32_t)((lx_tsc() - g_lx_stream_t0) /
+                                         (uint64_t)khz);
+            serial_puts("[LX] stream paints=");
+            serial_dec((int)g_lx_stream_paints);
+            serial_puts(" first="); serial_dec((int)g_lx_stream_first_ms);
+            serial_puts("ms end="); serial_dec((int)end_ms);
+            serial_puts("ms\n");
+        }
         if (r == 2){
             term.write("linux: the guest ended while running that command\n");
             lx_session_end();
@@ -19618,16 +19775,12 @@ static void cmd_linux(const char* args){
             return;
         }
         if (r == 0){
-            term.write("linux: no answer within 180 s; the run is still"
+            term.write("linux: no answer within 30 min; the run is still"
                        " booted, try 'linux status'\n");
             term.render();
             return;
         }
-        int cut = lx_cap_find_last("__NXRC=");
-        uint32_t rc = 0;
-        for (int i = cut + 7; i < (int)g_lx_cap_len &&
-                               g_lx_cap[i] >= '0' && g_lx_cap[i] <= '9'; i++)
-            rc = rc * 10u + (uint32_t)(g_lx_cap[i] - '0');
+        uint32_t rc = g_lx_frame_rc;
         serial_puts("[LX] resident rc="); serial_dec(rc); serial_puts("\n");
         term.write("linux: exit "); term.write_dec((int)rc); term.put_char('\n');
         term.render();
@@ -19640,9 +19793,8 @@ static void cmd_linux(const char* args){
             term.write("linux: no guest is running\n");
             return;
         }
-        g_lx_cap_quiet = 0;
         lx_hostq_line("poweroff", 0);      /* typed line: nxsh announces it */
-        int r = lx_pump_until(120000u, (const char*)nullptr);
+        int r = lx_pump_until(120000u, (const char*)nullptr, 0);
         if (r != 2)
             term.write("linux: the guest did not power off; tearing the VM"
                        " down anyway\n");

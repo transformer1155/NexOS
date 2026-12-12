@@ -347,7 +347,11 @@ int main(void){
      * With a keyboard attached the shell starts immediately -- the sleeps
      * are skipped because guest wall time stretches badly under nested
      * VMEXIT load, and a live operator wants the prompt now. */
-    static char line[160];
+    /* One host command line.  Sized to the host's SER_LINE_MAX (256) so a
+     * long `linux run sh -c '...'` reaches the shell whole; the previous
+     * 160 silently cut the tail and `sh` answered "unterminated quoted
+     * string" with no hint that the line had been shortened. */
+    static char line[256];
     unsigned int llen = 0;
     if (!vkbd_present()){
         put("[GUEST-INIT] no keyboard attached; running the timer self-check");
