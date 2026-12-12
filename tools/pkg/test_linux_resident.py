@@ -32,6 +32,35 @@ DISK  = "/tmp/lxres_disk.img"
 CMDS  = "/tmp/lxres_cmds.txt"
 QLOG  = "/tmp/lxres_qemu_d.log"
 ESOCK = "/tmp/lxres_%d.sock" % os.getpid()
+MPORT = 4519
+PPM   = "/tmp/lxres_screen.ppm"
+PNG   = "build/qemu_screen_linux_run.png"
+
+
+def screendump():
+    """One screendump, one fresh monitor connection.
+
+    QEMU's monitor serves a single client, so holding the socket open is what
+    makes the next command hang on a connection nobody services.
+    """
+    try:
+        m = socket.create_connection(("127.0.0.1", MPORT), timeout=5)
+    except OSError:
+        return False
+    try:
+        try:
+            m.recv(65536)
+        except OSError:
+            pass
+        m.sendall(("screendump %s\n" % PPM).encode())
+        time.sleep(0.8)
+        try:
+            m.recv(65536)
+        except OSError:
+            pass
+        return os.path.exists(PPM)
+    finally:
+        m.close()
 
 
 def main():
@@ -68,6 +97,7 @@ def main():
         "-d", os.environ.get("NEX_DLOG", "cpu_reset,guest_errors"), "-D", QLOG,
         "-chardev", "socket,id=ser,path=%s,server=on,wait=off" % ESOCK,
         "-serial", "chardev:ser",
+        "-monitor", "tcp:127.0.0.1:%d,server,nowait" % MPORT,
         "-drive", "format=raw,file=%s,cache=writeback,if=ide,index=0" % WORK,
         "-drive", "format=raw,file=%s,cache=writeback,if=ide,index=2" % DISK,
     ], stdout=errf, stderr=errf)
@@ -231,6 +261,12 @@ def main():
         need(n_boot == 1,
              "the guest was booted exactly once for three host commands"
              " (saw %d)" % n_boot)
+
+        # VISUAL proof: the host shell printed the guest's answer, and the
+        # text console behind it is the one the session handed to the guest.
+        if screendump():
+            subprocess.call(["python3", "tools/capture/ppm2png.py", PPM, PNG])
+            print("[*] screenshot: %s" % PNG)
 
         print("[*] CPU Reset count before stop: %d" % resets())
 
