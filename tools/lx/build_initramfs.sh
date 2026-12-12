@@ -84,9 +84,11 @@ CEOF
 gcc -static -Os -o build/lx/udp_echo build/lx/udp_echo.c
 # The guest kernel has no built-in block driver; the virtio-mmio stack and
 # ext4 come from the distro's own modules (vermagic must match exactly).
+# The 9p set is the host-share stack: netfs -> 9pnet -> 9pnet_virtio -> 9p.
 MODS=""
 for m in virtio_mmio virtio_blk jbd2 mbcache crc16 ext4 \
-         failover net_failover virtio_net; do
+         failover net_failover virtio_net \
+         netfs 9pnet 9pnet_virtio 9p; do
     MODS="$MODS tools/lx/modules/$m.ko:/lib/modules/7.2.15+kali-amd64/$m.ko"
 done
 python3 tools/lx/mk_initramfs.py build/lx/init build/lx/initramfs.cpio \

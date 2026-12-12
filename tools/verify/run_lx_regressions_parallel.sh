@@ -42,6 +42,7 @@ else
         tools/verify/run_linux_guest_storage_ata_backend_kvm.sh
         tools/verify/run_linux_guest_shell_kvm.sh
         tools/verify/run_linux_guest_smp_kvm.sh
+        tools/verify/run_linux_guest_9p_kvm.sh
     )
 fi
 

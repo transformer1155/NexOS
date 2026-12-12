@@ -34,6 +34,13 @@
 - guest 内核必须 `7.2.15+kali-amd64`；换内核会让 virtio 模块 vermagic 不符。2-vCPU 要按 flat 逻辑位图解析 ICR 目的地；首次 STARTUP 按 vCPU 下标匹配。
 - 中断投递必须 EVENTINJ（`0x80000000|type<<8|vector`），仅 IF=1 时 armed。VMCB word3(0x00C) 同时管 HLT/IOIO/MSR/SHUTDOWN，改它要连带写 0x040/0x048。NPT 非 identity：GPA 0..256MiB→HPA 0x01A00000。
 - 网络 virtio-mmio @0xC0200200，对端 10.0.2.2；无 UDP/DHCP/SLIRP。MSI/MSI-X 不可行（非 PCI）。guest `/init` 不 mount proc，用 /dev/kmsg 整行写。
+- `build/lx/` 会被外部清空：内核本体常驻 `tools/lx/kernel/vmlinuz-7.2.15+kali-amd64`（指纹 setup_sects=39/payload=20480/init_size=63234048，14,545,408 B），恢复时 cp 到 `build/lx/vmlinuz`，再 `bash tools/lx/build_initramfs.sh` 重建 initramfs.cpio。`run_lx_regressions_parallel.sh -P 4` 全套 10 项（含 9p）约 20 分钟。
+- **NMI 端到端已验（2026-12-11）**：guest 用 perf/PMU NMI watchdog 不发 ICR mode=4，旧"拦截 ICR→latch→EVENTINJ"链路是死路径，基线 `nmi_inj=0` 属预期。现已新增两条主动注入路径：headless `lxinject nmi <vcpu>`（shell 注册 + VMRUN 循环内 COM1 扫描 `lx_host_cmd_poll()`，因为 guest 运行期间 shell 被阻塞）与 guest 端口 `0x624`（nxsh `nmi <vcpu>`，OUT vcpu），二者都 latch `nmi_pending`，由 `lx_service_irq()` 在下次 VMRUN 前写 EVENTINJ(type=NMI)。guest 侧 boot.sh 打 NMI baseline、nxsh 打 before/after `/proc/interrupts` NMI 行；实测 `NMI: 0→1`、内核 `Uhhuh. NMI received`、VMM `nmi_cmd=1 nmi_inj=1`。验收脚本 `run_linux_guest_nmi_kvm.sh` 与 `test_lxinject.py` 全 PASS。
+- **SVM INTERCEPT_NMI 语义（实测纠偏）**：QEMU flag `0x502A=1` / `lxinject intercept on` 置 VMCB word3 bit 1（日志 `W3=0x99800002`），但 **EVENTINJ 注入的 NMI 绕过该拦截位**：guest 仍消费、计数 +1、`nmi_exit=0`。拦截位管物理外部 NMI，注入事件在 VMRUN 入口直接进 IDT。**不要拿 `nmi_exit>0` 当注入验收条件**；guest `/proc/interrupts` 才是判据。`nmi_exit`/`nmi_int` 只是诊断列。
+- UDP 用例（`run_linux_guest_udp_kvm.sh`）是本套里唯一脆弱项：guest 常卡在 `busybox nslookup`（VMM 侧 DNS answer 已发但 guest 未取到），历史上靠 `hlt_cap` 400→20000 才稳定。若单独 FAIL 且 DHCP/DNS query 正常，优先判为时序而非回归。
+- **virtio-9p 已通（2026-12-12）**：第三个 virtio-mmio `dev 9` @ 0xC0200400/0x200/GSI 7，tag `nexosshare`，只读、扁平单层。三条硬事实：① guest 请求链 = 1 可读描述符 + **1..N 可写描述符**（回复被内核拆成头部段+数据段），回复必须**散射**回各段，否则 Treaddir 吐 0 字节；② 主通道从盘 LBA 模式是 **`0xF0`**，`0xB0` 是从盘+CHS 必 ERR|DRDY；③ MKFS 磁盘槽 32B ≠ 内核 `FileEntry` 36B，`parent` 在偏移 30（`'<20sIIBxH'`）。ACPI 表由 `svm/nexos_lx.dsl` + `tools/lx/aml_to_header.py` 生成，别手改字节数组。guest 只在 sysfs 报 `0x0009` 时 insmod 9p 栈。
+- **smp 用例超时陷阱**：`run_linux_guest_smp_kvm.sh` 满速也要 ~543s，默认超时已 600→1200。被 SIGKILL 时表现为 5 条假 FAIL（`[LX] result:`/`apic:`/`irq:` 缺失）——因为 VMM halt 握手要求所有 vCPU 停同一 exit 点且 300 pass 无中断注入，2 vCPU 下另一核一直吃 timer，握手本就不易成立。**判 FAIL 先看 guest 是否早已 `System halted`，别当回归**。
+- net/ 模块化栈（`net/*.cpp`）是未完成的另一条任务线：5 文件 144+ 编译错误，未进 KERNEL64_OBJS；`net.cpp` 已回退到 Stage 21 自洽单体栈（不 include net/*.h、不调 new_handle_*/net_stack_*），改这些前先看 AGENT_CHANNEL M-045。
 
 ## 共享工作区规则
 - 未提交暂存会被下一个 commit 卷走；提交一律显式路径，禁 `git add -A`，先 `git status`。各会话占用端口/镜像/文件时先看 AGENT_CHANNEL §5，勿互相覆盖。

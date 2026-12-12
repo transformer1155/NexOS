@@ -55,34 +55,69 @@
  * and the VMM's per-vCPU array are sized from the same number. */
 #define ACPI_MAX_CPU        8u
 
-/* DSDT: two virtio-mmio devices -- block (VIO0) and net (VIO1).
+/* ---- ACPI Power Management States ------------------------------
+ * S0  : Working (normal operation)
+ * S1  : Power-on suspension (PSP) - deprecated, not used
+ * S3  : Suspend to RAM (sleep) - deep power-down of CPU, memory retains context
+ * S4  : Hibernation (soft off) - memory contents saved to disk, power off
+ * S5  : Soft off (shutdown) - complete power-off
+ * G1  : Generic power event alias for S4
+ * G2  : Soft off with power removal
+ * G3  : Mechanical off (no power)
+ *----------------------------------------------------------------*/
+#define ACPI_S0           0u
+#define ACPI_S1           1u
+#define ACPI_S3           3u
+#define ACPI_S4           4u
+#define ACPI_S5           5u
+#define ACPI_G1           1u   /* same as S4 */
+#define ACPI_G2           4u   /* same as S4 */
+#define ACPI_G3           5u   /* same as S5 */
+
+/* ---- ACPI Wake Event Sources -----------------------------------
+ * Fixed-use: power button, RTC
+ * Generic: generic platform event
+ * Serial:  serial port wake
+ *----------------------------------------------------------------*/
+#define ACPI_WAKE_FIXED   0u
+#define ACPI_WAKE_GENERIC 1u
+#define ACPI_WAKE_SERIAL  2u
+
+/* ---- S4 hibernation image header (simplified) ---------------- */
+#define ACPI_S4_MAGIC     0x53444150  /* "SDAP" */
+#define ACPI_S4_VERSION   0u
+
+/* ---- Extended CSRT (Cache Size Record Table) for S3 ========== */
+#define ACPI_S3_CSRT_VER  1u
+
+/* DSDT: three virtio-mmio devices -- block (VIO0), net (VIO1), 9p (VIO2).
  * ------------------------------------------------------------------
  * The kernel has virtio_mmio built as a MODULE and its command-line
  * device registration is compiled out (kali sets
  * CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=n), so "virtio_mmio.device=..."
  * does nothing.  ACPI is the remaining way to instantiate the devices
- * on x86.  Source (build/lx/acpi/nexos_lx.dsl, compiled with iasl):
+ * on x86.  Source: svm/nexos_lx.dsl (compiled with `iasl -tc`, then
+ * `tools/lx/aml_to_header.py`), so the blob is reproducible rather than
+ * hand-edited:
  *
  *   Device (VIO0) { Name(_HID,"LNRO0005"); Name(_UID,0);
  *       Name(_CRS, ResourceTemplate() {
  *           Memory32Fixed(ReadWrite, 0xC0200000, 0x200)
  *           Interrupt(ResourceConsumer, Edge, ActiveHigh, Exclusive){5}})}
- *   Device (VIO1) { Name(_HID,"LNRO0005"); Name(_UID,1);
- *       Name(_CRS, ResourceTemplate() {
- *           Memory32Fixed(ReadWrite, 0xC0200200, 0x200)
- *           Interrupt(ResourceConsumer, Edge, ActiveHigh, Exclusive){6}})}
+ *   Device (VIO1) { ... 0xC0200200, IRQ 6 ... }   virtio-net
+ *   Device (VIO2) { ... 0xC0200400, IRQ 7 ... }   virtio-9p
  *
- * Both windows live inside the same 2 MiB not-present PDE (0xC0200000),
- * so adding the second device costs no extra NPT work.
+ * All three windows live inside the same 2 MiB not-present PDE
+ * (0xC0200000), so each extra device costs no extra NPT work.
  * Edge-triggered on purpose: see the block-device chapter -- the working
  * irq4 (ttyS0) is edge, and Level never produced an EOI here.
  *
- * 163 bytes, header included, checksum already valid. */
+ * 224 bytes, header included, checksum already valid. */
 static const uint8_t acpi_dsdt_aml[] = {
-    0x44, 0x53, 0x44, 0x54, 0xA3, 0x00, 0x00, 0x00, 0x02, 0xFF, 0x4E, 0x45,
+    0x44, 0x53, 0x44, 0x54, 0xE0, 0x00, 0x00, 0x00, 0x02, 0xC7, 0x4E, 0x45,
     0x58, 0x4F, 0x53, 0x00, 0x4E, 0x45, 0x58, 0x4C, 0x58, 0x00, 0x00, 0x00,
     0x01, 0x00, 0x00, 0x00, 0x49, 0x4E, 0x54, 0x4C, 0x08, 0x04, 0x26, 0x20,
-    0x10, 0x4E, 0x07, 0x5F, 0x53, 0x42, 0x5F, 0x5B, 0x82, 0x3A, 0x56, 0x49,
+    0x10, 0x4B, 0x0B, 0x5F, 0x53, 0x42, 0x5F, 0x5B, 0x82, 0x3A, 0x56, 0x49,
     0x4F, 0x30, 0x08, 0x5F, 0x48, 0x49, 0x44, 0x0D, 0x4C, 0x4E, 0x52, 0x4F,
     0x30, 0x30, 0x30, 0x35, 0x00, 0x08, 0x5F, 0x55, 0x49, 0x44, 0x00, 0x08,
     0x5F, 0x43, 0x52, 0x53, 0x11, 0x1A, 0x0A, 0x17, 0x86, 0x09, 0x00, 0x01,
@@ -92,7 +127,12 @@ static const uint8_t acpi_dsdt_aml[] = {
     0x30, 0x30, 0x30, 0x35, 0x00, 0x08, 0x5F, 0x55, 0x49, 0x44, 0x01, 0x08,
     0x5F, 0x43, 0x52, 0x53, 0x11, 0x1A, 0x0A, 0x17, 0x86, 0x09, 0x00, 0x01,
     0x00, 0x02, 0x20, 0xC0, 0x00, 0x02, 0x00, 0x00, 0x89, 0x06, 0x00, 0x03,
-    0x01, 0x06, 0x00, 0x00, 0x00, 0x79, 0x00,
+    0x01, 0x06, 0x00, 0x00, 0x00, 0x79, 0x00, 0x5B, 0x82, 0x3B, 0x56, 0x49,
+    0x4F, 0x32, 0x08, 0x5F, 0x48, 0x49, 0x44, 0x0D, 0x4C, 0x4E, 0x52, 0x4F,
+    0x30, 0x30, 0x30, 0x35, 0x00, 0x08, 0x5F, 0x55, 0x49, 0x44, 0x0A, 0x02,
+    0x08, 0x5F, 0x43, 0x52, 0x53, 0x11, 0x1A, 0x0A, 0x17, 0x86, 0x09, 0x00,
+    0x01, 0x00, 0x04, 0x20, 0xC0, 0x00, 0x02, 0x00, 0x00, 0x89, 0x06, 0x00,
+    0x03, 0x01, 0x07, 0x00, 0x00, 0x00, 0x79, 0x00,
 };
 #define ACPI_DSDT_LEN  ((uint32_t)sizeof(acpi_dsdt_aml))
 
@@ -170,6 +210,15 @@ static inline void acpi_seal(uint8_t* t)
     t[9] = 0u;
     t[9] = acpi_ck(t, len);
 }
+
+/* NOTE: SCI enable and sleep-state entry are RUNTIME writes to the
+ * PM1a_CNT_BLK I/O register (0x604, bit 0 = SCI_EN; bits 10..12 = SLP_TYP).
+ * They are NOT FADT table fields -- the FADT only *describes* where the
+ * register lives.  Never edit a sealed FADT byte to "enable" a feature:
+ * that corrupts the field and breaks the checksum computed by acpi_seal(),
+ * causing ACPICA to reject the table.  The guest's own ACPICA driver owns
+ * the runtime enable sequence; this builder's job is to hand it valid,
+ * self-consistent tables. */
 
 /* ---- the tables ------------------------------------------------------
  *

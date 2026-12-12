@@ -30,6 +30,46 @@ busybox insmod $M/virtio_blk.ko  || echo "[boot] virtio_blk: $?"
 echo "[boot] virtio stack loaded"
 stamp "virtio stack loaded"
 
+# ---- host file share (virtio-9p, device id 9) -------------------------
+# Only pay for the 9p stack (netfs 763K + 9p 218K + 9pnet 232K) when the
+# device really exists: the VMM does not advertise it without an MKFS
+# volume, and in this nested VMM a megabyte of module text costs minutes of
+# guest CPU.  virtio_mmio has already created a virtio device for every
+# LNRO0005 window, so the bus is the cheapest place to ask.
+have9p=0
+for d in /sys/bus/virtio/devices/*; do
+    v=$(busybox cat $d/device 2>/dev/null)
+    # sysfs prints the id as 0x0009, not 9.
+    if [ "$v" = "0x0009" ] || [ "$v" = "9" ]; then have9p=1; fi
+done
+if [ "$have9p" = "1" ]; then
+    echo "[boot] virtio-9p device present; loading the 9p stack"
+    busybox insmod $M/netfs.ko        || echo "[boot] netfs: $?"
+    busybox insmod $M/9pnet.ko        || echo "[boot] 9pnet: $?"
+    busybox insmod $M/9pnet_virtio.ko || echo "[boot] 9pnet_virtio: $?"
+    busybox insmod $M/9p.ko           || echo "[boot] 9p: $?"
+    stamp "9p stack loaded"
+    busybox mkdir -p /mnt/share
+    n=0
+    sm=0
+    # ro on purpose: the export has no write path yet, and telling the VFS
+    # up front keeps it from issuing create/write that only end in EROFS.
+    while [ $n -lt 4 ]; do
+        if busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=8192 \
+                nexosshare /mnt/share; then sm=1; break; fi
+        n=$((n+1))
+    done
+    if [ $sm -eq 1 ] || busybox grep -q " /mnt/share " /proc/mounts 2>/dev/null; then
+        echo "[boot] host share mounted on /mnt/share:"
+        busybox ls -l /mnt/share
+    else
+        echo "[boot] mount -t 9p nexosshare /mnt/share FAILED"
+    fi
+    stamp "share attempted"
+else
+    echo "[boot] no virtio-9p device; share skipped"
+fi
+
 # virtblk_probe() runs add_disk() before insmod can return, so the node is
 # already there -- report it, because "the kernel bound a block device" and
 # "the mount worked" are two different facts and only the first one proves

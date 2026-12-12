@@ -31,7 +31,13 @@ if [ ! -w /dev/kvm ]; then
 fi
 
 KERNEL="${1:-build/lx/vmlinuz}"
-TIMEOUT="${2:-600}"
+# 600 s was not enough once this script runs inside the parallel runner: the
+# full SMP boot (2 vCPUs, guest-side self-tests, then the halt handshake) takes
+# ~540 s wall on a quiet host, so a -P 4 run with three other QEMUs on the same
+# cores pushed it past 600 and SIGTERM'd the guest *after* it had already
+# halted -- the run then reported five bogus FAILs because the VMM never
+# reached its summary lines.  Measured, not guessed: see AGENT_CHANNEL M-051.
+TIMEOUT="${2:-1200}"
 IMG="build/lxsmp/lx_kvm.img"
 SER="build/lxsmp/lx_serial.log"
 QERR="build/lxsmp/lx_qemu_stderr.log"

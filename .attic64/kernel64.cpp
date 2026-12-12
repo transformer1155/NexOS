@@ -5429,6 +5429,7 @@ static bool     g_lx_f12_down      = false;   // i8042 auto-repeat latch
 static bool     g_lx_f12_armed     = false;   // first tap of a double tap
 static uint32_t g_lx_f12_ts        = 0;
 static int  svm_lx_bringup(void);   // defined at :14471
+static void lx9p_backend_init(void);         // virtio-9p share, defined late
 static void cmd_lxguest(void);      // defined just before run_command()
 static void cmd_lxinject(const char* args);  // VMM debug: lxinject nmi <vcpu>
 
@@ -15447,6 +15448,12 @@ static int lx_load_initrd(void){
         serial_puts(mac);
         serial_puts(" peer=10.0.2.2 (ARP + ICMP only)\n");
     }
+
+    /* ---- virtio-9p ----------------------------------------------------
+     * Resolves the exported directory and creates it if the MKFS volume is
+     * empty.  Called here, not at first MMIO access, so the log states
+     * whether the share exists BEFORE the guest probes for it. */
+    lx9p_backend_init();
     return 0;
 }
 
@@ -16047,6 +16054,816 @@ static void lx_route_ipi(uint32_t mode, int dest, uint32_t vec,
 }
 
 
+/* =====================================================================
+ *  virtio-9p-mmio -- VIO2 at 0xC0200400, GSI 7
+ * ---------------------------------------------------------------------
+ *  A host file share the guest can mount for real (kernel 9p, not a
+ *  userspace hack):
+ *
+ *      mount -t 9p -o trans=virtio,version=9p2000.L,ro nexosshare /mnt
+ *
+ *  Transport: one split virtqueue, one chain per request -- descriptor 0
+ *  is the device-readable 9P message, descriptor 1 the device-writable
+ *  reply.  That is NOT the blk layout (header+data+status), so the chain
+ *  walker below is deliberately its own small thing.
+ *
+ *  Backend: a dedicated "share volume" -- an MKFS-formatted disk on the
+ *  PRIMARY SLAVE channel (0x1F0 / drive 0xB0).  The other channels are
+ *  taken: secondary master carries the guest kernel+initrd, secondary
+ *  slave is the virtio-blk data disk.  The volume's ROOT directory is the
+ *  export, and it is flat by design (no subdirectories): every extra level
+ *  would mean carrying a path walker through a filesystem whose only index
+ *  is "parent entry number", and no debugging workflow has needed one.
+ *
+ *  Host side: tools/lx/mkmkfs.py builds/populates that volume, so files
+ *  reach the guest without rebuilding the initramfs -- which is the whole
+ *  point of the device.
+ *
+ *  No share volume: DEVICE_ID reads 0, the guest's probe fails cleanly,
+ *  and nothing pretends to have mounted an empty directory.
+ *
+ *  This step is READ-ONLY.  Write/create/unlink answer Rlerror(EROFS);
+ *  boot.sh mounts `ro` so the guest never even tries.  Making it writable
+ *  needs a RAM shadow in front of Mkfs::create() (writes arrive at
+ *  arbitrary offsets, create() takes a whole buffer) -- next increment.
+ * ===================================================================== */
+#define LX_9P_GPA        0xC0200400u
+#define LX_9P_SIZE       0x200u
+#define LX_9P_IRQ        7u
+#define VIO_DEV_9P       9u
+#define VIO_9P_F_MOUNT_TAG 0x00000001u
+#define LX9P_ATA_BASE    ATA_PRIMARY   /* 0x1F0: the OS disk's channel   */
+/* Drive/head register is bit7=1, bit6=LBA, bit5=1, bit4=DEV.  Master in LBA
+ * mode is 0xE0, SLAVE in LBA mode is 0xF0.  0xB0 is "slave, CHS mode" and
+ * makes every read fail with ERR|DRDY and no data -- which is exactly how
+ * this looked before the bit was right. */
+#define LX9P_ATA_DRIVE   0xF0u
+
+/* 9P2000.L opcodes (the ones this server actually answers) */
+#define P9_TLERROR      6u
+#define P9_TSTATFS      8u
+#define P9_RSTATFS      9u
+#define P9_TLOPEN       12u
+#define P9_RLOPEN       13u
+#define P9_TGETATTR     24u
+#define P9_RGETATTR     25u
+#define P9_TSETATTR     26u
+#define P9_RSETATTR     27u
+#define P9_TREADDIR     40u
+#define P9_RREADDIR     41u
+#define P9_TFSYNC       50u
+#define P9_RFSYNC       51u
+#define P9_TVERSION     100u
+#define P9_RVERSION     101u
+#define P9_TAUTH        102u
+#define P9_RAUTH        103u
+#define P9_TATTACH      104u
+#define P9_RATTACH      105u
+#define P9_TFLUSH       108u
+#define P9_RFLUSH       109u
+#define P9_TWALK        110u
+#define P9_RWALK        111u
+#define P9_TREAD        116u
+#define P9_RREAD        117u
+#define P9_TWRITE       118u
+#define P9_RWRITE       119u
+#define P9_TCLUNK       120u
+#define P9_RCLUNK       121u
+#define P9_TREMOVE      122u
+#define P9_RREMOVE      123u
+#define P9_TCREATE      14u
+#define P9_RCREATE      15u
+#define P9_TMKDIR       72u
+#define P9_RMKDIR       73u
+#define P9_TUNLINKAT    76u
+#define P9_RUNLINKAT    77u
+
+#define P9_NOTAG        0xFFFFu
+#define P9_NOFID        0xFFFFFFFFu
+#define P9_QTDIR        0x80u
+#define P9_QTFILE       0x00u
+#define P9_MSIZE        8192u      /* cap on one 9P message            */
+#define P9_MAX_FIDS     32u
+#define P9_GETATTR_BASIC 0x7FFull
+
+/* errno values the guest will actually see */
+#define P9_ENOENT       2u
+#define P9_EIO          5u
+#define P9_EBADF        9u
+#define P9_EACCES       13u
+#define P9_EEXIST       17u
+#define P9_ENOTDIR      20u
+#define P9_EISDIR       21u
+#define P9_EINVAL       22u
+#define P9_EMSGSIZE     90u
+#define P9_EROFS        30u
+#define P9_ENOSYS       38u
+
+typedef struct {
+    uint8_t  inuse;
+    uint8_t  is_dir;
+    uint8_t  pad0;
+    uint8_t  pad1;
+    uint32_t eidx;                 /* MKFS table index, P9_NOFID = share root */
+    uint64_t size;
+    uint32_t start_lba;
+    char     name[FS_NAME_LEN];
+} lx9p_fid;
+
+static struct {
+    uint32_t status;
+    uint32_t devfeat_sel, drvfeat_sel, drvfeat_lo, drvfeat_hi;
+    uint32_t q_sel, q_num, q_ready;
+    uint64_t q_desc, q_drv, q_dev;
+    uint16_t last_avail;
+    uint32_t intr_status;
+    uint32_t notifies, req_ok, req_err, trace;
+    uint32_t irq_log, retry, dir_log, read_log;
+    uint32_t msize;
+} g_lx9p;
+
+static lx9p_fid g_lx9p_fid[P9_MAX_FIDS];
+static uint32_t g_lx9p_ready;            /* share volume found at probe    */
+static uint32_t g_lx9p_op_log;           /* bounded opcode trace           */
+static uint8_t  g_lx9p_sect[512];        /* one-sector scratch for reads   */
+static const char g_lx9p_tag[] = "nexosshare";
+
+/* ---- little-endian byte access (messages are unaligned) -------------- */
+static uint16_t p9_g16(const uint8_t* p){ return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
+static uint32_t p9_g32(const uint8_t* p){
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t p9_g64(const uint8_t* p){
+    return (uint64_t)p9_g32(p) | ((uint64_t)p9_g32(p + 4) << 32);
+}
+
+typedef struct { uint8_t* p; uint32_t cap; uint32_t len; int over; } p9w;
+static void p9w8(p9w* w, uint32_t v){
+    if (w->len + 1u > w->cap){ w->over = 1; return; }
+    w->p[w->len++] = (uint8_t)v;
+}
+static void p9w16(p9w* w, uint32_t v){ p9w8(w, v & 0xFFu); p9w8(w, (v >> 8) & 0xFFu); }
+static void p9w32(p9w* w, uint32_t v){ for (int i = 0; i < 4; i++) p9w8(w, (v >> (8 * i)) & 0xFFu); }
+static void p9w64(p9w* w, uint64_t v){ for (int i = 0; i < 8; i++) p9w8(w, (uint32_t)((v >> (8 * i)) & 0xFFu)); }
+static void p9wstr(p9w* w, const char* s, uint32_t n){
+    p9w16(w, n);
+    for (uint32_t i = 0; i < n; i++) p9w8(w, (uint8_t)s[i]);
+}
+static void p9wqid(p9w* w, uint32_t type, uint32_t path){
+    p9w8(w, type);
+    p9w32(w, 0u);                 /* qid.version: no cache coherency     */
+    p9w64(w, path);
+}
+
+typedef struct { const uint8_t* p; uint32_t len; uint32_t pos; int bad; } p9r;
+static uint32_t p9r8(p9r* r){
+    if (r->pos + 1u > r->len){ r->bad = 1; return 0u; }
+    return r->p[r->pos++];
+}
+static uint32_t p9r16(p9r* r){ uint32_t a = p9r8(r), b = p9r8(r); return a | (b << 8); }
+static uint32_t p9r32(p9r* r){
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) v |= p9r8(r) << (8 * i);
+    return v;
+}
+static uint64_t p9r64(p9r* r){
+    uint64_t lo = p9r32(r), hi = p9r32(r);
+    return lo | (hi << 32);
+}
+
+/* ---- share-volume backend --------------------------------------------
+ * One sector at a time, on the share volume's own channel/drive.  Uses the
+ * block device's already-verified single-sector PIO helper rather than the
+ * kernel FS globals, so serving the guest can never disturb the shell's
+ * current MKFS directory or channel selection. */
+static int lx9p_sector(uint32_t lba){
+    /* ata_read_sector_drive() is the channel/drive-aware PIO read the whole
+     * kernel already uses for SFS and MKFS: same register sequence, same
+     * ready/DRQ waits, and it records why a read failed in ata_last_status. */
+    ata_read_sector_drive(LX9P_ATA_BASE, LX9P_ATA_DRIVE, lba,
+                          (uint16_t*)g_lx9p_sect);
+    if (ata_last_err) return -(int)ata_last_err;
+    return 0;
+}
+
+/* Look up a name in the export (the volume root).  Returns the table index
+ * or -1; `out` receives the raw 32-byte entry. */
+static int lx9p_lookup(const char* name, uint32_t nlen, void* out){
+    if (!g_lx9p_ready) return -1;
+    for (uint32_t s = 0; s < MKFS_TABLE_SECT; s++){
+        if (lx9p_sector(MKFS_TABLE_LBA + s) != 0) return -1;
+        for (uint32_t e = 0; e < FS_ENTRY_PER_SEC; e++){
+            FileEntry* fe = (FileEntry*)(g_lx9p_sect + e * FS_ENTRY_SIZE);
+            if (fe->name[0] == 0) continue;
+            if (fe->parent != (uint16_t)FS_ROOT_PARENT) continue;
+            uint32_t k = 0;
+            while (k < nlen && k < FS_NAME_LEN && fe->name[k] == name[k]) k++;
+            if (k != nlen) continue;
+            if (k < FS_NAME_LEN && fe->name[k] != 0) continue;
+            uint32_t idx = s * FS_ENTRY_PER_SEC + e;
+            if (out) memcpy_(out, fe, FS_ENTRY_SIZE);
+            return (int)idx;
+        }
+    }
+    return -1;
+}
+
+/* n-th live entry of the export (n counts only what the guest can see). */
+static int lx9p_nth(uint32_t n, uint32_t* idx_out, void* out){
+    if (!g_lx9p_ready) return -1;
+    uint32_t seen = 0;
+    for (uint32_t s = 0; s < MKFS_TABLE_SECT; s++){
+        if (lx9p_sector(MKFS_TABLE_LBA + s) != 0) return -1;
+        for (uint32_t e = 0; e < FS_ENTRY_PER_SEC; e++){
+            FileEntry* fe = (FileEntry*)(g_lx9p_sect + e * FS_ENTRY_SIZE);
+            if (fe->name[0] == 0) continue;
+            if (fe->parent != (uint16_t)FS_ROOT_PARENT) continue;
+            if (fe->type == FS_TYPE_DIR) continue;   /* flat export */
+            if (seen++ != n) continue;
+            if (idx_out) *idx_out = s * FS_ENTRY_PER_SEC + e;
+            if (out) memcpy_(out, fe, FS_ENTRY_SIZE);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* Copy out of a file.  Goes straight to the sectors; g_lx9p_sect is the
+ * bounce buffer so no caller has to hand in 512-aligned storage. */
+static int lx9p_read_file(uint32_t start_lba, uint64_t size, uint64_t off,
+                          uint8_t* dst, uint32_t n){
+    if (off >= size) return 0;
+    if (off + (uint64_t)n > size) n = (uint32_t)(size - off);
+    uint32_t done = 0;
+    while (done < n){
+        uint64_t pos = off + done;
+        uint32_t sec = (uint32_t)(pos >> 9);
+        uint32_t boff = (uint32_t)(pos & 511u);
+        uint32_t take = 512u - boff;
+        if (take > n - done) take = n - done;
+        if (lx9p_sector(start_lba + sec) != 0) return -1;
+        memcpy_(dst + done, g_lx9p_sect + boff, take);
+        done += take;
+    }
+    return (int)n;
+}
+
+static lx9p_fid* lx9p_getfid(uint32_t fid){
+    if (fid >= P9_MAX_FIDS) return 0;
+    return g_lx9p_fid[fid].inuse ? &g_lx9p_fid[fid] : 0;
+}
+
+static void lx9p_fid_reset_all(void){
+    for (uint32_t i = 0; i < P9_MAX_FIDS; i++) g_lx9p_fid[i].inuse = 0;
+}
+
+/* Fill a fid from a raw MKFS entry (0 = file, P9_NOFID = share root). */
+static void lx9p_fid_fill(lx9p_fid* f, uint32_t eidx, const FileEntry* fe){
+    f->inuse = 1;
+    f->eidx  = eidx;
+    f->pad0 = f->pad1 = 0;
+    if (!fe || eidx == P9_NOFID){
+        f->is_dir = 1;
+        f->size = 0;
+        f->start_lba = 0;
+        f->name[0] = 0;
+        return;
+    }
+    f->is_dir = (fe->type == FS_TYPE_DIR) ? 1u : 0u;
+    f->size = fe->size;
+    f->start_lba = fe->start_lba;
+    for (uint32_t i = 0; i < FS_NAME_LEN; i++) f->name[i] = fe->name[i];
+    f->name[FS_NAME_LEN - 1] = 0;
+}
+
+/* ---- the 9P2000.L server --------------------------------------------- */
+static uint32_t lx9p_rlerror(uint8_t* out, uint32_t cap, uint16_t tag, uint32_t err)
+{
+    if (cap < 11u) return 0;
+    out[0] = 11u; out[1] = 0; out[2] = 0; out[3] = 0;
+    out[4] = (uint8_t)P9_TLERROR;
+    out[5] = (uint8_t)(tag & 0xFFu); out[6] = (uint8_t)(tag >> 8);
+    out[7] = (uint8_t)(err & 0xFFu); out[8] = (uint8_t)((err >> 8) & 0xFFu);
+    out[9] = (uint8_t)((err >> 16) & 0xFFu); out[10] = (uint8_t)((err >> 24) & 0xFFu);
+    return 11u;
+}
+
+/* Build one reply.  `req` is the whole message, `out`/`cap` the reply
+ * buffer (the guest's writable descriptor).  Returns the reply length. */
+static uint32_t lx9p_serve(const uint8_t* req, uint32_t reqlen,
+                           uint8_t* out, uint32_t cap)
+{
+    if (reqlen < 7u) return 0;
+    uint8_t  type = req[4];
+    uint16_t tag  = p9_g16(req + 5);
+    p9r r = { req, reqlen, 7u, 0 };
+
+    if (g_lx9p_op_log < 24u){
+        g_lx9p_op_log++;
+        serial_puts("[LX] 9p op="); serial_dec(type);
+        serial_puts(" tag="); serial_dec(tag);
+        serial_puts(" len="); serial_dec(reqlen);
+        serial_puts("\n");
+    }
+
+    /* Reply header: size is patched at the end. */
+    if (cap < 7u) return 0;
+    p9w w = { out, cap, 7u, 0 };
+    out[4] = (uint8_t)(type + 1u);
+    out[5] = (uint8_t)(tag & 0xFFu);
+    out[6] = (uint8_t)(tag >> 8);
+
+    switch (type){
+    case P9_TVERSION: {
+        uint32_t msize = p9r32(&r);
+        uint32_t vlen = p9r16(&r);
+        const char* ver = (const char*)(req + r.pos);
+        if (r.bad || vlen > r.len - r.pos) break;
+        /* Only 9P2000.L is implemented: anything else gets the required
+         * "unknown" answer and the client falls back or fails loudly. */
+        int dotl = 0;
+        if (vlen >= 8u){
+            static const char want[] = "9P2000.L";
+            dotl = 1;
+            for (uint32_t i = 0; i < 8u; i++) if (ver[i] != want[i]) dotl = 0;
+        }
+        if (msize > P9_MSIZE) msize = P9_MSIZE;
+        g_lx9p.msize = msize;
+        lx9p_fid_reset_all();
+        p9w32(&w, msize);
+        if (dotl) p9wstr(&w, "9P2000.L", 8u);
+        else      p9wstr(&w, "unknown", 7u);
+        break;
+    }
+    case P9_TATTACH: {
+        uint32_t fid = p9r32(&r);
+        (void)p9r32(&r);                 /* afid: no auth, ignored       */
+        uint32_t ulen = p9r16(&r);
+        r.pos += ulen;                   /* uname                        */
+        uint32_t alen = p9r16(&r);
+        r.pos += alen;                   /* aname                        */
+        (void)p9r32(&r);                 /* n_uname                      */
+        if (r.bad) break;
+        if (fid >= P9_MAX_FIDS) return lx9p_rlerror(out, cap, tag, P9_EBADF);
+        if (!g_lx9p_ready) return lx9p_rlerror(out, cap, tag, P9_EIO);
+        lx9p_fid_fill(&g_lx9p_fid[fid], P9_NOFID, 0);
+        g_lx9p_fid[fid].name[0] = 0;
+        p9wqid(&w, P9_QTDIR, 0u);
+        break;
+    }
+    case P9_TFLUSH:
+        break;                           /* Rflush: empty body           */
+    case P9_TWALK: {
+        uint32_t fid = p9r32(&r);
+        uint32_t nfid = p9r32(&r);
+        uint32_t nwn = p9r16(&r);
+        if (r.bad) break;
+        lx9p_fid* f = lx9p_getfid(fid);
+        if (!f) return lx9p_rlerror(out, cap, tag, P9_EBADF);
+        if (nfid >= P9_MAX_FIDS) return lx9p_rlerror(out, cap, tag, P9_EBADF);
+        if (nwn > 16u) return lx9p_rlerror(out, cap, tag, P9_EINVAL);
+
+        /* Walk one level at a time.  The export has no subdirectories, so
+         * a multi-element walk can only ever match its first name; the
+         * prefix count tells the client exactly how far it got. */
+        if (nwn == 0u){
+            /* Clone: same object, new fid.  Copying the source fid matters
+             * -- re-looking-up by name would lose the root marker. */
+            if (nfid == fid) return lx9p_rlerror(out, cap, tag, P9_EINVAL);
+            g_lx9p_fid[nfid] = *f;
+            p9w16(&w, 0u);
+            break;
+        }
+        uint32_t cur_idx = f->eidx;
+        FileEntry fe;
+        uint32_t done = 0;
+        uint32_t qid_slot = w.len;
+        p9w16(&w, 0u);                   /* nwqid, patched below         */
+        for (uint32_t i = 0; i < nwn; i++){
+            if (r.pos >= r.len){ r.bad = 1; break; }
+            uint32_t nlen = p9r16(&r);
+            if (r.bad || nlen > r.len - r.pos || nlen >= FS_NAME_LEN){
+                r.bad = 1; break;
+            }
+            if (cur_idx != P9_NOFID){ break; }      /* only the root is a dir */
+            if (nlen == 0u) break;
+            int idx = lx9p_lookup((const char*)(req + r.pos), nlen, &fe);
+            r.pos += nlen;
+            if (idx < 0) break;
+            p9wqid(&w, (fe.type == FS_TYPE_DIR) ? P9_QTDIR : P9_QTFILE,
+                   (uint32_t)idx + 1u);
+            cur_idx = (uint32_t)idx;
+            done++;
+        }
+        if (r.bad) return lx9p_rlerror(out, cap, tag, P9_EINVAL);
+        if (done == nwn){
+            /* Complete walk: the new fid now exists. */
+            lx9p_fid_fill(&g_lx9p_fid[nfid], cur_idx, &fe);
+        }
+        w.p[qid_slot] = (uint8_t)(done & 0xFFu);
+        w.p[qid_slot + 1u] = (uint8_t)((done >> 8) & 0xFFu);
+        break;
+    }
+    case P9_TGETATTR: {
+        uint32_t fid = p9r32(&r);
+        (void)p9r64(&r);                 /* request_mask: we send BASIC  */
+        if (r.bad) break;
+        lx9p_fid* f = lx9p_getfid(fid);
+        if (!f) return lx9p_rlerror(out, cap, tag, P9_EBADF);
+        uint32_t mode = f->is_dir ? 0040755u : 0100644u;
+        uint64_t nlink = f->is_dir ? 2ull : 1ull;
+        p9w64(&w, P9_GETATTR_BASIC);
+        p9wqid(&w, f->is_dir ? P9_QTDIR : P9_QTFILE,
+               (f->eidx == P9_NOFID) ? 0u : f->eidx + 1u);
+        p9w32(&w, mode);
+        p9w32(&w, 0u);                   /* uid                          */
+        p9w32(&w, 0u);                   /* gid                          */
+        p9w64(&w, nlink);
+        p9w64(&w, 0ull);                 /* rdev                         */
+        p9w64(&w, f->size);
+        p9w64(&w, 512ull);               /* blksize                      */
+        p9w64(&w, (f->size + 511ull) >> 9);
+        /* atime/mtime/ctime/btime (sec+nsec), gen, data_version: the client
+         * reads a fixed "qqqqqqqqqqqqqqq" run, so the count is not optional.
+         * 9 here + 1 below = the 15 the format string expects. */
+        for (int i = 0; i < 9; i++) p9w64(&w, 0ull);
+        p9w64(&w, 0ull);                 /* data_version                 */
+        break;
+    }
+    case P9_TLOPEN: {
+        uint32_t fid = p9r32(&r);
+        uint32_t flags = p9r32(&r);
+        if (r.bad) break;
+        lx9p_fid* f = lx9p_getfid(fid);
+        if (!f) return lx9p_rlerror(out, cap, tag, P9_EBADF);
+        /* O_ACCMODE != O_RDONLY would be a write; the export is read-only. */
+        if (!f->is_dir && (flags & 3u) != 0u)
+            return lx9p_rlerror(out, cap, tag, P9_EROFS);
+        p9wqid(&w, f->is_dir ? P9_QTDIR : P9_QTFILE,
+               (f->eidx == P9_NOFID) ? 0u : f->eidx + 1u);
+        p9w32(&w, 0u);                   /* iounit: use the negotiated msize */
+        break;
+    }
+    case P9_TREAD: {
+        uint32_t fid = p9r32(&r);
+        uint64_t off = p9r64(&r);
+        uint32_t cnt = p9r32(&r);
+        if (r.bad) break;
+        lx9p_fid* f = lx9p_getfid(fid);
+        if (!f) return lx9p_rlerror(out, cap, tag, P9_EBADF);
+        if (f->is_dir) return lx9p_rlerror(out, cap, tag, P9_EISDIR);
+        if (cnt > g_lx9p.msize) cnt = g_lx9p.msize;
+        if (w.len + 4u + cnt > w.cap){ if (w.len + 4u >= w.cap) return 0;
+                                      cnt = w.cap - w.len - 4u; }
+        uint32_t slot = w.len;
+        p9w32(&w, 0u);
+        int got = lx9p_read_file(f->start_lba, f->size, off, w.p + w.len, cnt);
+        if (got < 0) return lx9p_rlerror(out, cap, tag, P9_EIO);
+        w.len += (uint32_t)got;
+        if (g_lx9p.read_log < 8u){
+            g_lx9p.read_log++;
+            serial_puts("[LX] 9p Tread fid="); serial_dec(fid);
+            serial_puts(" name="); serial_puts(f->name);
+            serial_puts(" off="); serial_dec((uint32_t)off);
+            serial_puts(" size="); serial_dec((uint32_t)f->size);
+            serial_puts(" got="); serial_dec((uint32_t)got);
+            serial_puts("\n");
+        }
+        w.p[slot] = (uint8_t)((uint32_t)got & 0xFFu);
+        w.p[slot + 1u] = (uint8_t)(((uint32_t)got >> 8) & 0xFFu);
+        w.p[slot + 2u] = (uint8_t)(((uint32_t)got >> 16) & 0xFFu);
+        w.p[slot + 3u] = (uint8_t)(((uint32_t)got >> 24) & 0xFFu);
+        break;
+    }
+    case P9_TREADDIR: {
+        uint32_t fid = p9r32(&r);
+        uint64_t off = p9r64(&r);
+        uint32_t cnt = p9r32(&r);
+        if (r.bad) break;
+        lx9p_fid* f = lx9p_getfid(fid);
+        if (!f) return lx9p_rlerror(out, cap, tag, P9_EBADF);
+        if (!f->is_dir) return lx9p_rlerror(out, cap, tag, P9_ENOTDIR);
+        if (cnt > g_lx9p.msize) cnt = g_lx9p.msize;
+        uint32_t slot = w.len;
+        p9w32(&w, 0u);                   /* byte count, patched below    */
+        uint32_t start = w.len;
+        uint32_t idx = (uint32_t)off;    /* our cookie is the entry index */
+        uint32_t emit = 0;
+        for (;;){
+            FileEntry fe;
+            uint32_t eidx = 0;
+            if (lx9p_nth(idx, &eidx, &fe) != 0) break;
+            uint32_t nlen = 0;
+            while (nlen < FS_NAME_LEN && fe.name[nlen]) nlen++;
+            /* qid(13) + offset(8) + type(1) + name(2+nlen) */
+            if (w.len + 24u + nlen > w.cap) break;
+            if (w.len - start + 24u + nlen > cnt) break;
+            p9wqid(&w, P9_QTFILE, eidx + 1u);
+            p9w64(&w, (uint64_t)idx + 1ull);
+            p9w8(&w, 0u);                /* dirent type 0 = unknown      */
+            p9wstr(&w, fe.name, nlen);
+            idx++;
+            emit++;
+        }
+        if (g_lx9p.dir_log < 6u){
+            g_lx9p.dir_log++;
+            serial_puts("[LX] 9p readdir fid="); serial_dec(fid);
+            serial_puts(" off="); serial_dec((uint32_t)off);
+            serial_puts(" cnt="); serial_dec(cnt);
+            serial_puts(" emit="); serial_dec(emit);
+            serial_puts(" cap="); serial_dec(cap);
+            serial_puts("\n");
+        }
+        {
+            uint32_t used = w.len - start;
+            w.p[slot] = (uint8_t)(used & 0xFFu);
+            w.p[slot + 1u] = (uint8_t)((used >> 8) & 0xFFu);
+            w.p[slot + 2u] = (uint8_t)((used >> 16) & 0xFFu);
+            w.p[slot + 3u] = (uint8_t)((used >> 24) & 0xFFu);
+        }
+        break;
+    }
+    case P9_TSTATFS: {
+        (void)p9r32(&r);
+        p9w32(&w, 0x01021997u);          /* f_type: arbitrary but stable */
+        p9w32(&w, 512u);
+        p9w64(&w, (uint64_t)MKFS_DATA_SECTORS / 2ull);
+        p9w64(&w, (uint64_t)MKFS_DATA_SECTORS / 4ull);
+        p9w64(&w, (uint64_t)MKFS_DATA_SECTORS / 4ull);
+        p9w64(&w, (uint64_t)(MKFS_TABLE_SECT * FS_ENTRY_PER_SEC));
+        p9w64(&w, (uint64_t)(MKFS_TABLE_SECT * FS_ENTRY_PER_SEC) / 2ull);
+        p9w64(&w, 0x4e45584full);        /* fsid                         */
+        p9w32(&w, FS_NAME_LEN);
+        break;
+    }
+    case P9_TFSYNC:
+        (void)p9r32(&r); (void)p9r32(&r);
+        break;
+    case P9_TCLUNK: {
+        uint32_t fid = p9r32(&r);
+        if (fid < P9_MAX_FIDS) g_lx9p_fid[fid].inuse = 0;
+        break;
+    }
+    case P9_TCREATE: case P9_TMKDIR: case P9_TUNLINKAT:
+    case P9_TREMOVE: case P9_TWRITE: case P9_TSETATTR:
+        /* Read-only export: the guest was told `ro`, so reaching here means
+         * it did not believe us.  Answer honestly instead of dropping it. */
+        g_lx9p.req_err++;
+        return lx9p_rlerror(out, cap, tag, P9_EROFS);
+    case P9_TAUTH:
+        /* We require no authentication: -ENOSYS makes the client attach
+         * with the anonymous fid instead of failing. */
+        return lx9p_rlerror(out, cap, tag, P9_ENOSYS);
+    default:
+        g_lx9p.req_err++;
+        return lx9p_rlerror(out, cap, tag, P9_ENOSYS);
+    }
+
+    if (w.over || r.bad){
+        g_lx9p.req_err++;
+        return lx9p_rlerror(out, cap, tag, P9_EMSGSIZE);
+    }
+    out[0] = (uint8_t)(w.len & 0xFFu);
+    out[1] = (uint8_t)((w.len >> 8) & 0xFFu);
+    out[2] = (uint8_t)((w.len >> 16) & 0xFFu);
+    out[3] = (uint8_t)((w.len >> 24) & 0xFFu);
+    g_lx9p.req_ok++;
+    return w.len;
+}
+
+/* ---- virtqueue -------------------------------------------------------
+ * A 9P reply is NOT always one buffer.  v9fs splits the writable side of
+ * the chain for the zero-copy paths: Treaddir posts an 11-byte descriptor
+ * for "size + count" and a SECOND descriptor for the entry data, and Tread
+ * does the same for the file bytes.  Treating only the first writable
+ * descriptor as the reply buffer therefore yields a device that answers
+ * "empty directory" for a directory that has entries -- measured exactly
+ * that way before the scatter loop existed.
+ *
+ * So: one readable descriptor is the request, every writable descriptor is
+ * reply space, and the reply is laid out across them in chain order. */
+#define P9_MAX_SEGS 4u
+static uint8_t g_lx9p_reply[P9_MSIZE];
+
+static int lx9p_request(uint16_t head, uint32_t* used_len){
+    if (!g_lx9p.q_desc || !g_lx9p.q_num) return -1;
+    uint32_t qn = g_lx9p.q_num;
+    const lx_vdesc* d = (const lx_vdesc*)(uintptr_t)(g_lx_ram_pa + g_lx9p.q_desc);
+
+    uint16_t req_idx = 0xFFFFu;
+    uint32_t req_len = 0;
+    uint16_t seg_idx[P9_MAX_SEGS];
+    uint32_t seg_len[P9_MAX_SEGS];
+    uint32_t nseg = 0, cap = 0;
+
+    uint16_t cur = head;
+    for (uint32_t n = 0; n < 8u; n++){
+        if (cur >= qn) break;
+        if (!(d[cur].flags & 2u)){
+            if (req_idx == 0xFFFFu){ req_idx = cur; req_len = d[cur].len; }
+        } else if (nseg < P9_MAX_SEGS){
+            uint32_t len = d[cur].len;
+            if (cap + len > P9_MSIZE) len = P9_MSIZE - cap;
+            seg_idx[nseg] = cur;
+            seg_len[nseg] = len;
+            cap += len;
+            nseg++;
+        }
+        if (!(d[cur].flags & 1u)) break;
+        cur = d[cur].next;
+    }
+    if (req_idx == 0xFFFFu || nseg == 0u || cap == 0u) return -1;
+
+    uint8_t* req = lx_gpa_ptr((uint32_t)d[req_idx].addr, req_len);
+    if (!req) return -1;
+    if (req_len > P9_MSIZE) req_len = P9_MSIZE;
+
+    uint32_t n = lx9p_serve(req, req_len, g_lx9p_reply, cap);
+    if (n == 0u) return -1;
+    if (n > cap) n = cap;
+
+    /* Scatter the linear reply across the writable descriptors. */
+    uint32_t done = 0;
+    for (uint32_t i = 0; i < nseg && done < n; i++){
+        uint32_t take = seg_len[i];
+        if (take > n - done) take = n - done;
+        uint8_t* p = lx_gpa_ptr((uint32_t)d[seg_idx[i]].addr, take);
+        if (!p) return -1;
+        memcpy_(p, g_lx9p_reply + done, take);
+        done += take;
+    }
+    *used_len = done;
+    return 0;
+}
+
+static void lx9p_kick(void)
+{
+    if (!g_lx9p.q_ready || !g_lx9p.q_desc || !g_lx9p.q_drv || !g_lx9p.q_dev) return;
+    uint32_t qn = g_lx9p.q_num ? g_lx9p.q_num : VIO_QMAX;
+    uint8_t* avail = lx_gpa_ptr((uint32_t)g_lx9p.q_drv, 4u + 2u * qn);
+    uint8_t* used  = lx_gpa_ptr((uint32_t)g_lx9p.q_dev, 4u + 8u * qn);
+    if (!avail || !used) return;
+
+    uint16_t aidx = (uint16_t)(avail[2] | (avail[3] << 8));
+    uint16_t uidx = (uint16_t)(used[2] | (used[3] << 8));
+    uint32_t worked = 0;
+
+    while (g_lx9p.last_avail != aidx && worked < 32u){
+        uint16_t slot = (uint16_t)(g_lx9p.last_avail % qn);
+        uint16_t head = (uint16_t)(avail[4u + slot * 2u] |
+                                   (avail[5u + slot * 2u] << 8));
+        uint32_t used_len = 0;
+        (void)lx9p_request(head, &used_len);
+        uint32_t ue = 4u + (uint32_t)(uidx % qn) * 8u;
+        used[ue + 0u] = (uint8_t)(head & 0xFFu);
+        used[ue + 1u] = (uint8_t)(head >> 8);
+        used[ue + 2u] = 0; used[ue + 3u] = 0;
+        used[ue + 4u] = (uint8_t)(used_len & 0xFFu);
+        used[ue + 5u] = (uint8_t)((used_len >> 8) & 0xFFu);
+        used[ue + 6u] = 0; used[ue + 7u] = 0;
+        uidx++;
+        used[2] = (uint8_t)(uidx & 0xFFu);
+        used[3] = (uint8_t)(uidx >> 8);
+        g_lx9p.last_avail++;
+        worked++;
+    }
+    if (worked){
+        g_lx9p.intr_status |= 1u;
+        g_lx9p.notifies++;
+        if (g_lx9p.notifies <= 4u || (g_lx9p.notifies % 128u) == 0u){
+            serial_puts("[LX] 9p notify "); serial_dec(g_lx9p.notifies);
+            serial_puts(" ok="); serial_dec(g_lx9p.req_ok);
+            serial_puts(" err="); serial_dec(g_lx9p.req_err);
+            serial_puts("\n");
+        }
+    }
+}
+
+/* ---- MMIO register file --------------------------------------------- */
+static int lx9p_present(void){ return g_lx9p_ready != 0u; }
+
+static uint32_t lx9p_reg_read(uint32_t off)
+{
+    switch (off){
+    case VIO_R_MAGIC:       return VIO_MAGIC;
+    case VIO_R_VERSION:     return VIO_VERSION;
+    case VIO_R_DEVICE_ID:   return lx9p_present() ? VIO_DEV_9P : 0u;
+    case VIO_R_VENDOR_ID:   return VIO_VENDOR;
+    case VIO_R_DEV_FEAT:
+        return g_lx9p.devfeat_sel ? VIO_F_VERSION_1 : VIO_9P_F_MOUNT_TAG;
+    case VIO_R_QNUM_MAX:    return VIO_QMAX;
+    case VIO_R_QNUM:        return g_lx9p.q_num;
+    case VIO_R_QREADY:      return g_lx9p.q_ready;
+    case VIO_R_INTR_STATUS: return g_lx9p.intr_status;
+    case VIO_R_STATUS:      return g_lx9p.status;
+    case VIO_R_QDESC_LO:    return (uint32_t)g_lx9p.q_desc;
+    case VIO_R_QDESC_HI:    return (uint32_t)(g_lx9p.q_desc >> 32);
+    case VIO_R_QDRV_LO:     return (uint32_t)g_lx9p.q_drv;
+    case VIO_R_QDRV_HI:     return (uint32_t)(g_lx9p.q_drv >> 32);
+    case VIO_R_QDEV_LO:     return (uint32_t)g_lx9p.q_dev;
+    case VIO_R_QDEV_HI:     return (uint32_t)(g_lx9p.q_dev >> 32);
+    default:
+        /* Config space: u16 tag_len, then the tag bytes; the driver reads
+         * it byte-wise with memcpy_fromio, so every offset is a byte. */
+        if (off >= VIO_R_CONFIG && off < VIO_R_CONFIG + 2u)
+            return ((uint32_t)sizeof(g_lx9p_tag) - 1u) >> ((off - VIO_R_CONFIG) * 8u);
+        if (off >= VIO_R_CONFIG + 2u &&
+            off < VIO_R_CONFIG + 2u + sizeof(g_lx9p_tag) - 1u)
+            return (uint32_t)(uint8_t)g_lx9p_tag[off - VIO_R_CONFIG - 2u];
+        return 0u;
+    }
+}
+
+static void lx9p_reg_write(uint32_t off, uint32_t val)
+{
+    switch (off){
+    case VIO_R_DEV_FEAT_SEL: g_lx9p.devfeat_sel = val & 1u; break;
+    case VIO_R_DRV_FEAT_SEL: g_lx9p.drvfeat_sel = val & 1u; break;
+    case VIO_R_DRV_FEAT:
+        if (g_lx9p.drvfeat_sel) g_lx9p.drvfeat_hi = val;
+        else                    g_lx9p.drvfeat_lo = val;
+        break;
+    case VIO_R_QSEL:   g_lx9p.q_sel = val; break;
+    case VIO_R_QNUM:   g_lx9p.q_num = val > VIO_QMAX ? VIO_QMAX : val; break;
+    case VIO_R_QREADY:
+        g_lx9p.q_ready = val & 1u;
+        if (g_lx9p.q_ready) g_lx9p.last_avail = 0;
+        if (g_lx9p.trace < 8u){
+            g_lx9p.trace++;
+            serial_puts("[LX] 9p QUEUE_READY="); serial_dec(val);
+            serial_puts(" num="); serial_dec(g_lx9p.q_num);
+            serial_puts(" desc=0x"); serial_hex((uint32_t)g_lx9p.q_desc);
+            serial_puts(" drv=0x");  serial_hex((uint32_t)g_lx9p.q_drv);
+            serial_puts(" dev=0x");  serial_hex((uint32_t)g_lx9p.q_dev);
+            serial_puts("\n");
+        }
+        break;
+    case VIO_R_QNOTIFY: lx9p_kick(); break;
+    case VIO_R_INTR_ACK: g_lx9p.intr_status &= ~val; break;
+    case VIO_R_STATUS:
+        g_lx9p.status = val;
+        if (!(val & VIO_S_DRIVER_OK)){
+            g_lx9p.q_ready = 0; g_lx9p.last_avail = 0;
+        }
+        break;
+    case VIO_R_QDESC_LO: g_lx9p.q_desc = (g_lx9p.q_desc & ~0xFFFFFFFFull) | val; break;
+    case VIO_R_QDESC_HI: g_lx9p.q_desc = (g_lx9p.q_desc & 0xFFFFFFFFull) | ((uint64_t)val << 32); break;
+    case VIO_R_QDRV_LO:  g_lx9p.q_drv  = (g_lx9p.q_drv  & ~0xFFFFFFFFull) | val; break;
+    case VIO_R_QDRV_HI:  g_lx9p.q_drv  = (g_lx9p.q_drv  & 0xFFFFFFFFull) | ((uint64_t)val << 32); break;
+    case VIO_R_QDEV_LO:  g_lx9p.q_dev  = (g_lx9p.q_dev  & ~0xFFFFFFFFull) | val; break;
+    case VIO_R_QDEV_HI:  g_lx9p.q_dev  = (g_lx9p.q_dev  & 0xFFFFFFFFull) | ((uint64_t)val << 32); break;
+    default: break;
+    }
+}
+
+/* Probe the share volume once, at guest bring-up: one PIO read of its
+ * superblock.  Doing it here rather than on the first MMIO access is what
+ * makes the log say whether the share exists BEFORE the guest probes. */
+static void lx9p_backend_init(void)
+{
+    g_lx9p_ready = 0u;
+    g_lx9p.msize = P9_MSIZE;
+    {
+        /* Channel probe: LBA 0 carries the volume's own signature.  "Read
+         * returned zeros" is what a missing drive, an ignored drive-select
+         * and a blank sector all look like, so the volume signs itself. */
+        int rc0 = lx9p_sector(0);
+        serial_puts("[LX] 9p probe: LBA0 rc=");
+        serial_dec((uint32_t)(rc0 < 0 ? -rc0 : 0));
+        serial_puts(" status=0x"); serial_hex(ata_last_status);
+        serial_puts(" bytes=");
+        for (uint32_t i = 0; i < 8u; i++){
+            serial_hex(g_lx9p_sect[i]); serial_puts(" ");
+        }
+        serial_puts("\n");
+    }
+    int rc = lx9p_sector(MKFS_SUPER_LBA);
+    if (rc != 0){
+        serial_puts("[LX] 9p: share volume unreadable on primary slave (err=");
+        serial_dec((uint32_t)(-rc));
+        serial_puts(" status=0x"); serial_hex(ata_last_status);
+        serial_puts(") -- device not advertised\n");
+        return;
+    }
+    if (!(g_lx9p_sect[0] == 'M' && g_lx9p_sect[1] == 'K' &&
+          g_lx9p_sect[2] == 'F' && g_lx9p_sect[3] == 'S')){
+        /* One diagnostic line with the raw bytes: "wrong disk" and "wrong
+         * offset" look identical from the caller's point of view. */
+        serial_puts("[LX] 9p: share volume LBA900 = ");
+        for (uint32_t i = 0; i < 8u; i++){
+            serial_hex(g_lx9p_sect[i]); serial_puts(" ");
+        }
+        serial_puts("\n");
+        serial_puts("[LX] 9p: no MKFS superblock on the share volume"
+                    " -- device not advertised\n");
+        return;
+    }
+    g_lx9p_ready = 1u;
+    serial_puts("[LX] 9p: exporting the share volume root as virtio-9p"
+                " at 0xC0200400 (GSI 7)\n");
+}
+
 static int lx_mmio_device(uint32_t gpa)
 {
     if (gpa >= APIC_IOAPIC_BASE && gpa < APIC_IOAPIC_BASE + APIC_WINDOW) return 1;
@@ -16054,6 +16871,7 @@ static int lx_mmio_device(uint32_t gpa)
     if (gpa >= APIC_LAPIC_BASE  && gpa < APIC_LAPIC_BASE  + 0x100000u) return 2;
     if (gpa >= LX_VIO_GPA && gpa < LX_VIO_GPA + LX_VIO_SIZE) return 3;
     if (gpa >= LX_NET_GPA && gpa < LX_NET_GPA + LX_NET_SIZE) return 4;
+    if (gpa >= LX_9P_GPA  && gpa < LX_9P_GPA  + LX_9P_SIZE)  return 5;
     return 0;
 }
 
@@ -16064,6 +16882,7 @@ static uint32_t lx_mmio_read(uint32_t gpa, int* modelled)
     if (dev == 1) return ioapic_read(&g_lx_ioapic, gpa & (APIC_WINDOW - 1u));
     if (dev == 3) return lx_vio_reg_read(gpa - LX_VIO_GPA);
     if (dev == 4) return lx_net_reg_read(gpa - LX_NET_GPA);
+    if (dev == 5) return lx9p_reg_read(gpa - LX_9P_GPA);
     if (dev == 2){
         uint32_t off = gpa & (APIC_WINDOW - 1u);
         uint32_t rv  = lapic_read(&g_lx_lapic, off, lx_tsc());
@@ -16090,6 +16909,7 @@ static void lx_mmio_write(uint32_t gpa, uint32_t val)
     if (dev == 1) { ioapic_write(&g_lx_ioapic, gpa & (APIC_WINDOW - 1u), val); return; }
     if (dev == 3) { lx_vio_reg_write(gpa - LX_VIO_GPA, val); return; }
     if (dev == 4) { lx_net_reg_write(gpa - LX_NET_GPA, val); return; }
+    if (dev == 5) { lx9p_reg_write(gpa - LX_9P_GPA, val); return; }
     if (dev == 2) {
         uint32_t off = gpa & (APIC_WINDOW - 1u);
         uint32_t hi  = g_lx_lapic.icr_hi;
@@ -16440,6 +17260,43 @@ static void lx_service_irq(uint8_t* vp)
             }
         } else {
             g_lx_pic[0].irr |= (uint8_t)(1u << LX_NET_IRQ);
+            lx_arm_virtual_irq(vp);
+        }
+    }
+
+    /* ---- virtio-9p (GSI 7) ---------------------------------------------
+     * Same shape again: the device keeps intr_status asserted until the
+     * guest reads InterruptStatus and acks it, so this is a level line
+     * modelled through the LAPIC's IRR/ISR exactly like the other two. */
+    if (g_lx9p.intr_status && g_lx_cur == lx_ioapic_dest(LX_9P_IRQ)){
+        uint32_t vec = ioapic_route(&g_lx_ioapic, LX_9P_IRQ);
+        if (vec){
+            if (g_lx9p.irq_log < 4u){
+                g_lx9p.irq_log++;
+                serial_puts("[LX] 9p raise vec="); serial_hex(vec);
+                serial_puts(" is="); serial_hex(g_lx9p.intr_status);
+                serial_puts(" dest="); serial_dec(lx_ioapic_dest(LX_9P_IRQ));
+                serial_puts("\n");
+            }
+            lapic_set_bit(g_lx_lapic.irr, vec);
+            lapic_set_bit(g_lx_lapic.tmr, vec);
+            if (++g_lx9p.retry > 32u){
+                g_lx9p.retry = 0u;
+                lapic_clear_bit(g_lx_lapic.isr, vec);
+            }
+            if (!lapic_test_bit(g_lx_lapic.isr, vec)){
+                uint32_t taken = lapic_accept_vec(&g_lx_lapic, vec);
+                if (taken){
+                    lx_allow_event_inject(vp);
+                    vm_put32_(vp, VMCB_EVENTINJ, LX_EVENTINJ_INTR(taken));
+                    g_lx_irq_armed_vec = taken;
+                    g_lx_irq_injected++;
+                    g_lx_lapic_inj++;
+                    return;
+                }
+            }
+        } else {
+            g_lx_pic[0].irr |= (uint8_t)(1u << LX_9P_IRQ);
             lx_arm_virtual_irq(vp);
         }
     }
