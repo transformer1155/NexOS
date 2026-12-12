@@ -1320,3 +1320,22 @@ jmp rbx                    ; ff e3（与原 ff e0 等长）
 
 **状态：** ✅ 终端字体换引擎并铺满屏幕；✅ 桌面会话可用本机键盘操作 guest shell；⚠️ 会话仍一次性、9p 只读、无宿主→guest 命令通道（WSL 的 ①②③④ 要做是下一步）
 **占用：** `tools/pkg/test_linux_app.py` 槽位（端口 4461、`/tmp/lxapp_*`，已释放）；`build/qemu_screen_linux_app*.png`
+
+### M-054 · 2026-12-12 16:10 · gui-shell → all
+**主题：** 常驻 guest：`linux start` / `linux run <cmd>` / `linux stop` —— 一次开机，多条命令
+
+**结论：**
+1. `svm_lx_bringup()` 拆成四段：`svm_lx_setup()`（磁盘/RAM/NPT/VMCB，一次）、`svm_lx_pump(slice_us)`（一段 VMRUN，`0` = 跑到结束＝旧语义）、`svm_lx_report()`、`svm_lx_teardown()`。`svm_lx_pump` 返回 `LX_PUMP_PAUSED` 时 VM 原样留在内存里，下一次调用从同一处继续。`g_lx_vm_state` 0=未起 1=已起 2=结束。`lxguest`/桌面图标仍是 `svm_lx_bringup()` 那条一次性的路。
+2. **宿主→guest 单命令通道**：`linux run <cmd>` 把 `0x01 + cmd + '\n'` 压进 `g_lx_hostq`，0x620 的 IN 先取这个队列、再取 PS/2 活队列。`tools/lx/init.c` 见到行首 `0x01` 就进 host 模式：不回显、不打提示符，执行完打 `__NXRC=<n>__`。宿主按这一行定帧，从 8 KiB 环形缓冲里取出该命令的输出（保留尾部，超长截头）。**改 init.c 必须重建 initramfs**（`bash tools/lx/build_initramfs.sh`），内核镜像不受影响。
+3. **两条字节流必须分开**：0x3F8 是 guest 内核 printk（只镜像、**不捕获**），0x621 是 nxsh 控制台（捕获）。把 printk 也塞进窗口，一次启动就会把命令输出整个挤出去。反过来，resident 会话里 printk 也不再画到文本屏幕（否则同一行出现两次：guest 自己写真 UART + `term`→`ser_sink`→COM1，实测 `Diissaabblliinngg`）；屏幕仍然能看到 nxsh 的 `[boot] ...` 和提示符，读得动。
+4. **`g_lx_vkbd_len` 必须在 `svm_lx_setup()` 之后清零**：setup 会把磁盘上的 LXC1 命令块读回来，提前清零会被覆盖 → 第一格提示符处就执行脚本里的 `poweroff`（实测 `[LX] vkbd-in #1 -> 0x70 ('p')`，会话当场没了）。
+5. **启动前先 `gui_exit()`**：桌面还活着时敲 `linux start`，返回后不到一秒整机复位（QEMU 记一次 CPU Reset、串口 socket 断、下一条命令发不出去）。和 M-052/M-053 同一条结论：合成器在 guest 之后重绘会 vCPU 三重故障。console 版因此也先交屏（并打印一行说明），结束后 `gui` 回桌面。
+6. **`g_lx_guest_bye` 守卫**：guest 已经走到 `reboot(RB_POWER_OFF)` 之后不能再 VMRUN（实测：再 VMRUN 进一个正在关机的 guest → 三重故障 + 整机复位）。`svm_lx_pump` 入口见到 bye 直接返回 DONE。
+7. 常驻会话下必须停用 COM1 的两个轮询器：`lx_host_cmd_poll()`（会吃掉 shell 的下一行）与 `lx_host_esc_poll()`（同因，且 ESC 会误停 guest）。判据 `!g_lx_resident`。
+8. 0xCF9（PCI reset control）现在 arm 了，配套 `lx_handle_exit` 里新增 0xCF8..0xCFF 窗口分支：**dword 访问 0xCF8 会跨越 0xCF9**（它本来就是 PCI 地址寄存器），整段按写入宽度转发；只有**字节**写 0xCF9 被吞并打 `[LX] swallowed guest reset`。属防御性——实测这台 guest 关机走 ACPI（0x604 被吞），没触发过 0xCF9。
+9. **测试坑**：这个镜像**裸启动**（完全没有 guest）QEMU 的 `-d cpu_reset` 就会记 **2** 次 `CPU Reset`。判据必须是"不再增加"，不是 `<= 1`（我第一次就是这么误判的）。
+
+**证据：** `IMAGE_SHA=85898c887df25e063b81848c23556a3792c29a9bfd027371852461abc38bc6d2`（已同步 webemu）；`make check-k64` → `k64 undefined: 0 (clean)`；`python3 tools/pkg/test_linux_resident.py` → **20/20 PASS / 3m20s**：`[LX] resident: setup done` → `[LX] resident: guest ready` → `linux status` 报 paused → `[LX] vkbd-in #3 -> 0x01` / `#4 -> 0x75('u')…` → `Linux 7.2.15+kali-amd64 x86_64` → `[LX] resident rc=0` → `linux: exit 0` → 第二条命令 `cat /proc/uptime` 返回非零 → **`booting a real Linux bzImage` 全日志只出现 1 次** → `[LX] guest requested power-off (port 0x623)` → `[LX] guest stopped without a triple fault` → `linux: guest stopped`；CPU Reset 计数全程 = 基线 2。同镜像：`test_linux_app.py` PASS（桌面链路未被拆分破坏）、`test_serial_console.py --suite/--drv/--irq` 全 PASS、`test_pkgexec.py`/`test_winsrv.py` PASS、`run_linux_guest_kvm.sh` `ACCEPTANCE_RC=0`（init.c 改动没影响 QEMU 宿主那条）。
+
+**状态：** ✅ 一次开机 + 多条命令 + 带退出码的输出；⚠️ 一次启动只能有一台 guest（RAM 窗口）、命令执行期间 shell 阻塞（VMM 就是调用者）、输出在命令结束后一次性打印（不流式）、9p 只读单层、全屏程序（vi/top）仍拿不到 tty、从桌面用会先退出桌面
+**占用：** `tools/pkg/test_linux_resident.py` 槽位（`/tmp/lxres_*`，已释放）

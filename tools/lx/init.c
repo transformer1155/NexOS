@@ -409,28 +409,46 @@ int main(void){
         struct timespec tick;
         tick.tv_sec = 0; tick.tv_nsec = 20000000L;   /* 20 ms poll period */
         int got_nl = 0;
+        /* Host-injected line (the NexOS side's `linux run <cmd>`): the VMM
+         * puts a 0x01 in front of it.  Such a line is not typed by a human,
+         * so it is never echoed -- echoing it would put the command line into
+         * the output the host is about to print -- and its answer ends with
+         * __NXRC=<status>__, which is how the host frames the reply without
+         * guessing where the command's own output stops. */
+        int host_mode = 0;
         while (!got_nl){
             nanosleep(&tick, 0);
             while (g_pf >= 0){
                 unsigned char kc = vkbd_in();
                 if (kc == 0) break;
+                if (kc == 1 && llen == 0){ host_mode = 1; continue; }
                 if (kc == '\n' || kc == '\r'){ got_nl = 1; break; }
                 if (kc == 8 || kc == 127){          /* backspace */
+                    if (host_mode){ if (llen) llen--; continue; }
                     if (llen){ llen--; vch('\b'); vch(' '); vch('\b'); }
                     continue;
                 }
                 if (kc < 32 && kc != '\t') continue;   /* drop control keys */
                 /* Echo as it is typed: this is a terminal, not a batch
                  * submission -- the operator must see the line form. */
-                if (llen < sizeof(line) - 1){ line[llen++] = (char)kc; vch((char)kc); }
+                if (llen < sizeof(line) - 1){
+                    line[llen++] = (char)kc;
+                    if (!host_mode) vch((char)kc);
+                }
             }
         }
         line[llen] = 0;
-        vch('\r'); vch('\n');       /* echo the Enter the operator pressed */
+        if (!host_mode){ vch('\r'); vch('\n'); }  /* echo the Enter */
 
         const char* a = line;
         while (*a == ' ') a++;
-        if (*a == 0){ llen = 0; put_raw("nxsh> "); continue; }
+        int host_rc = 0;
+        if (*a == 0){
+            llen = 0;
+            if (!host_mode){ put_raw("nxsh> "); continue; }
+            put("__NXRC=0__"); flush_line();      /* never leave the host waiting */
+            continue;
+        }
 
         /* Complex lines (redirects, pipes, &&, expansion, quoting) belong to
          * the busybox sh proxy, not to the built-in echo.  '$' matters as
@@ -520,10 +538,21 @@ int main(void){
              * from five built-ins into a full userland: whatever static
              * busybox ships (ls, cat, dd, head, ...) is one line away. */
             int rc = run_sh(line);
-            put("[exit="); put_dec((unsigned long)(rc < 0 ? 127 : rc));
-            put("]"); flush_line();
+            host_rc = rc;
+            /* The framed host path prints the status itself, one line later;
+             * this "[exit=N]" is the interactive shell's own marker. */
+            if (!host_mode){
+                put("[exit="); put_dec((unsigned long)(rc < 0 ? 127 : rc));
+                put("]"); flush_line();
+            }
+        }
+        if (host_mode){
+            put("__NXRC=");
+            put_dec((unsigned long)(host_rc < 0 ? 127 : host_rc));
+            put("__"); flush_line();
+        } else {
+            put_raw("nxsh> ");
         }
         llen = 0;
-        put_raw("nxsh> ");
     }
 }

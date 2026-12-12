@@ -5438,14 +5438,81 @@ static uint32_t g_lx_con_pending   = 0;       // bytes written since last repain
 static uint32_t g_lx_con_bytes      = 0;      // bytes mirrored into the terminal
 static uint64_t g_lx_con_dirty_at  = 0;       // TSC of the last console repaint
 
+/* ---- resident session: the guest stays booted between host commands ----
+ * `lxguest` hands the machine over and comes back only when the guest powers
+ * off.  The `linux` command keeps the VM booted (VMCB, NPT and guest RAM stay
+ * under svm_lx_setup()) and runs one host-typed line at a time, so the second
+ * command enters the SAME booted kernel instead of booting another one.
+ *
+ * Two byte streams must be kept apart, and this is the part that a naive
+ * "capture everything on the console" gets wrong:
+ *   - 0x3F8 is the guest KERNEL log (printk, console=ttyS0).  It is not
+ *     captured: a boot or hotplug printk flood would evict the command's own
+ *     output from a few-KiB window within a second.
+ *   - 0x621 is nxsh's console: prompt, command output, and the
+ *     "__NXRC=<n>__" line /init prints after a host-injected line.
+ */
+#define LX_CAP_BYTES   8192u
+static uint8_t  g_lx_cap[LX_CAP_BYTES];   /* last KBs of the nxsh stream */
+static uint32_t g_lx_cap_len;             /* bytes currently held        */
+static uint32_t g_lx_cap_total;           /* monotonic, for diagnostics  */
+static int      g_lx_cap_on;              /* record the 0x621 stream     */
+static int      g_lx_cap_quiet;           /* record but do not draw it   */
+static int      g_lx_resident;            /* host-driven session live    */
+static int      g_lx_vm_state;            /* 0 idle, 1 booted, 2 ended   */
+
+#define LX_HOSTQ_BYTES 512u
+static uint8_t  g_lx_hostq[LX_HOSTQ_BYTES];
+static uint32_t g_lx_hostq_head;          /* producer (host shell)       */
+static uint32_t g_lx_hostq_tail;          /* consumer (guest 0x620 reads)*/
+
+static void lx_cap_push(uint8_t b){
+    if (g_lx_cap_len >= LX_CAP_BYTES) g_lx_cap_len = 0;   /* keep the tail */
+    g_lx_cap[g_lx_cap_len++] = b;
+    g_lx_cap_total++;
+}
+static int lx_cap_find_last(const char* needle){
+    int n = strlen_(needle);
+    int last = -1;
+    if (!n) return -1;
+    for (int i = 0; i + n <= (int)g_lx_cap_len; i++)
+        if (!strncmp_((const char*)g_lx_cap + i, needle, n)) last = i;
+    return last;
+}
+static int lx_cap_has(const char* needle){ return lx_cap_find_last(needle) >= 0; }
+
+static void lx_hostq_push(uint8_t b){
+    uint32_t next = (g_lx_hostq_head + 1u) & (LX_HOSTQ_BYTES - 1u);
+    if (next == g_lx_hostq_tail) return;                  /* full: drop */
+    g_lx_hostq[g_lx_hostq_head] = b;
+    g_lx_hostq_head = next;
+}
+static int lx_hostq_empty(void){ return g_lx_hostq_head == g_lx_hostq_tail; }
+
 /* One guest console byte -> the NexOS text terminal.  '\r' is dropped: the
  * guest's ttyS0 console emits CRLF, and Terminal's line model has no carriage
  * return (it would be stored as a character and eat a cell of every line). */
 static void lx_con_put(uint8_t b){
     if (b == '\r') return;
+    g_lx_con_bytes++;
+    if (g_lx_cap_on) lx_cap_push(b);
+    if (g_lx_cap_quiet) return;    /* captured: `linux run` prints it itself */
     term.put_char((char)b);
     g_lx_con_pending++;
+}
+
+/* The guest KERNEL log (0x3F8).  Never captured -- see the block comment
+ * above: it is a different stream from the shell's console. */
+static void lx_con_printk(uint8_t b){
+    if (b == '\r') return;
     g_lx_con_bytes++;
+    /* The guest's own UART write is forwarded to the REAL 0x3F8, so these
+     * bytes already reach the serial log once.  Drawing them as well would
+     * put every character in that log twice ("Diissaabblliinngg") -- the same
+     * double-echo the desktop path avoids by dropping the console sink. */
+    if (g_lx_resident || g_lx_cap_quiet) return;
+    term.put_char((char)b);
+    g_lx_con_pending++;
 }
 static bool     g_lx_f12_down      = false;   // i8042 auto-repeat latch
 static bool     g_lx_f12_armed     = false;   // first tap of a double tap
@@ -5467,8 +5534,13 @@ static uint32_t g_lx_kbd_in_bytes;    /* PS/2 bytes handed to the guest       */
 static uint32_t g_lx_kbd_trace;       /* bounded per-key log for the tests    */
 static uint32_t g_lx_f12_ts        = 0;
 static int  svm_lx_bringup(void);   // defined at :14471
+static int  svm_lx_setup(void);     // `linux start` / bringup share the setup
+static int  svm_lx_pump(uint64_t slice_us);   // one VMRUN slice of the guest
+static void svm_lx_report(void);              // end-of-run counters
+static void svm_lx_teardown(void);            // release VMCB/NPT/guest RAM
 static void lx9p_backend_init(void);         // virtio-9p share, defined late
 static void cmd_lxguest(void);      // defined just before run_command()
+static void cmd_linux(const char* args);      // resident guest, defined late
 static void cmd_lxinject(const char* args);  // VMM debug: lxinject nmi <vcpu>
 
 static void run_script(const char* content, int size){
@@ -7211,7 +7283,7 @@ static const char* g_cmd_table[] = {
     "lsfs", "catfs", "part", "mount", "lsfat", "fatinfo",
     "run", "runfs", "ai", "generate", "agent",
     "netinfo", "netstat", "netstart",
-    "switch", "shutdown", "reboot", "exit", "lxguest",
+    "switch", "shutdown", "reboot", "exit", "lxguest", "linux",
     "gui", "nogui", "voice", "appnotepad", "apms",
     // These dispatch fine but were missing here, so Tab-completion would
     // never offer them -- during the serial-console work that made them look
@@ -9246,6 +9318,8 @@ static void run_command(const char* line){
     // Kernel switching
     else if(!strcmp_(cmd,"switch")||!strcmp_(cmd,"switch32")) cmd_switch32();
     else if(!strcmp_(cmd,"lxguest")) cmd_lxguest();
+    /* resident guest: `linux start` / `run <cmd>` / `stop` / `status` */
+    else if(!strcmp_(cmd,"linux"))   cmd_linux(args);
     else if(!strcmp_(cmd,"lxinject")) cmd_lxinject(args);
     // GUI
     else if(!strcmp_(cmd,"gui"))  cmd_gui(args);
@@ -17853,7 +17927,9 @@ static int lx_handle_exit(uint32_t exitcode){
             } else {
                 uint8_t b = (uint8_t)(rax & 0xFFu);
                 outb((uint16_t)port, (uint8_t)b);
-                if (port == 0x3F8u) lx_con_put(b);
+                /* The kernel's own console is a different stream from
+                 * nxsh's: mirror it, never capture it. */
+                if (port == 0x3F8u) lx_con_printk(b);
             }
             uint32_t adv = nextrip ? nextrip : (rip + (len ? len : 1u));
             vm_put32_(v, VMCB_SAVE_RIP, adv);
@@ -17880,6 +17956,14 @@ static int lx_handle_exit(uint32_t exitcode){
             uint32_t byte = 0u;
             if (g_lx_vkbd_pos < g_lx_vkbd_len)
                 byte = g_lx_vkbd[g_lx_vkbd_pos++];
+            else if (!lx_hostq_empty()){
+                /* `linux run <cmd>`: bytes the NexOS shell typed for the
+                 * guest.  A 0x01 prefix means "this line is a host command,
+                 * answer with __NXRC=<n>__" (see tools/lx/init.c). */
+                byte = g_lx_hostq[g_lx_hostq_tail];
+                g_lx_hostq_tail = (g_lx_hostq_tail + 1u) & (LX_HOSTQ_BYTES - 1u);
+                g_lx_kbd_in_bytes++;
+            }
             else if (g_lx_liveq_tail != g_lx_liveq_head){
                 /* scripted block exhausted: serve the live operator */
                 byte = g_lx_liveq[g_lx_liveq_tail];
@@ -17941,7 +18025,7 @@ static int lx_handle_exit(uint32_t exitcode){
              * is wired in, so this is a real terminal even though neither a
              * baked block nor the harness's 16550 is present. */
             lx_set_rax(v, (g_lx_vkbd_len > 0u || g_lx_live_state == 1 ||
-                           g_lx_kbd_live) ? 1u : 0u);
+                           g_lx_kbd_live || g_lx_resident) ? 1u : 0u);
             uint32_t adv = nextrip ? nextrip : (rip + (len ? len : 1u));
             vm_put32_(v, VMCB_SAVE_RIP, adv);
             vm_put32_(v, VMCB_CLEAN_V2, 0);
@@ -18066,6 +18150,33 @@ static int lx_handle_exit(uint32_t exitcode){
             }
             uint32_t adv2 = nextrip ? nextrip : (rip + (len ? len : (is_in ? 1u : 2u)));
             vm_put32_(v, VMCB_SAVE_RIP, adv2);
+            vm_put32_(v, VMCB_CLEAN_V2, 0);
+            return 1;
+        }
+        /* PCI config window 0xCF8..0xCFF.  Reached because 0xCF9 is armed
+         * (see the IOPM setup): the dword at 0xCF8 straddles it.  A dword is
+         * the address register and is forwarded whole; a BYTE write to 0xCF9
+         * is a machine reset and is swallowed, because forwarding it resets
+         * the REAL machine under the guest -- the host disappears. */
+        if (port >= 0xCF8u && port <= 0xCFFu){
+            uint32_t bytes = len ? len : (is_in ? 1u : 2u);
+            if (!is_in && port == 0xCF9u && bytes == 1u){
+                serial_puts("[LX] swallowed guest reset (0xCF9 <- 0x");
+                serial_hex(rax & 0xFFu); serial_puts(")\n");
+            } else if (is_in){
+                uint32_t val   = bytes == 4u ? inl((uint16_t)port)
+                               : bytes == 2u ? (uint32_t)inw((uint16_t)port)
+                                             : (uint32_t)inb((uint16_t)port);
+                uint32_t mask  = bytes == 4u ? 0xFFFFFFFFu
+                               : bytes == 2u ? 0xFFFFu : 0xFFu;
+                lx_set_rax(v, (rax & ~mask) | (val & mask));
+            } else {
+                if (bytes == 4u)      outl((uint16_t)port, rax);
+                else if (bytes == 2u) outw((uint16_t)port, (uint16_t)rax);
+                else                  outb((uint16_t)port, (uint8_t)rax);
+            }
+            uint32_t adv = nextrip ? nextrip : (rip + (len ? len : bytes));
+            vm_put32_(v, VMCB_SAVE_RIP, adv);
             vm_put32_(v, VMCB_CLEAN_V2, 0);
             return 1;
         }
@@ -18500,7 +18611,12 @@ static int lx_handle_exit(uint32_t exitcode){
     return 0;
 }
 
-static int svm_lx_bringup(void){
+/* Slice outcomes (svm_lx_pump). */
+#define LX_PUMP_PAUSED  0        /* slice over, the VM is still alive   */
+#define LX_PUMP_DONE    1        /* the guest ended (power-off / fault) */
+
+/* ---- 1. build the VM: disk, RAM, NPT, VMCB (once per session) ------ */
+static int svm_lx_setup(void){
     serial_puts("\n[LX] ===== booting a real Linux bzImage as SVM guest =====\n");
 
     g_lx_npf_count = 0; g_lx_npf_gpa = 0; g_lx_hlt_count = 0;
@@ -18698,12 +18814,17 @@ static int svm_lx_bringup(void){
          * lets the handler swallow exactly that byte and forward everything
          * else, so the guest still probes a working i8042. */
         iopm[0x64u >> 3] |= (uint8_t)(1u << (0x64u & 7u));
-        /* 0xCF9 (PCI reset control) is NOT armed on purpose: a dword access to
-         * 0xCF8 -- the PCI config-address register, which every PCI probe
-         * uses -- spans 0xCF9, so arming it turns ordinary config reads into
-         * exits ("unexpected port access 0xCF8") and stops the guest at its
-         * first PCI touch.  The guest's only reset route that matters in
-         * practice is the one below (i8042) and the A20 port. */
+        /* 0xCF9 = PCI reset control, the route the guest takes when its ACPI
+         * power-off does not convince the firmware (measured: `linux stop`
+         * ended with a real machine reset -- QEMU logged a second CPU Reset
+         * and, under -no-reboot, exited).  Arming it needs the PCI window
+         * branch in lx_handle_exit: a DWORD access to 0xCF8 -- the
+         * config-address register every PCI probe writes -- spans 0xCF9, so
+         * without that branch an ordinary config write exits as "unexpected
+         * port access 0xCF8" and the guest stops at its first PCI touch.
+         * With it, the dword is forwarded as one and only the byte access to
+         * 0xCF9 is swallowed. */
+        iopm[0xCF9u >> 3] |= (uint8_t)(1u << (0xCF9u & 7u));
         iopm[0x92u >> 3]  |= (uint8_t)(1u << (0x92u & 7u));
         /* 0x60 = i8042 data port, armed ONLY for an interactive desktop
          * session: the VMM polls the real keyboard for the guest (see
@@ -18809,7 +18930,32 @@ static int svm_lx_bringup(void){
     serial_puts("[LX] -----------------------------------------------------\n");
 
     g_lx_booted = 1;
+    g_lx_vm_state = 1;              /* booted: slices are allowed now */
+    return 0;
+}
+
+/* ---- 2. run it for a slice -----------------------------------------
+ * slice_us == 0 means "until the guest stops".  Anything else returns to
+ * the caller with the VM intact: VMCB, NPT, guest RAM and the device models
+ * all stay where they are, so the next call resumes exactly here.  That is
+ * what makes `linux run` a second command in the same booted kernel instead
+ * of a second boot.
+ *
+ * Interrupts are OFF for the guest's own good -- see the block comment on
+ * the `cli` below -- and are restored before returning, because the caller
+ * is the host shell. */
+static int svm_lx_pump(uint64_t slice_us){
+    /* `g_lx_guest_bye` means the guest reached reboot(RB_POWER_OFF): its next
+     * HLT would end the run cleanly, but resuming it is what a VMRUN into a
+     * shutting-down guest gets wrong (measured: a triple fault and a machine
+     * reset).  Report the end instead of running it again. */
+    if (g_lx_vm_state != 1 || g_lx_guest_bye){
+        g_lx_vm_state = 2;
+        return LX_PUMP_DONE;
+    }
     uint64_t lx_t0 = lx_tsc();
+    uint64_t slice_tsc = slice_us
+                       ? (uint64_t)g_lx_tsc_khz * slice_us / 1000ull : 0ull;
     int stop = 0;
     /* Clean-shutdown detector: after `reboot(RB_POWER_OFF)` on this
      * platform the kernel parks every CPU in stop_this_cpu with IF=1, so
@@ -19007,10 +19153,14 @@ static int svm_lx_bringup(void){
          * this loop owns the machine; drain the `lxinject nmi <vcpu>`
          * grammar here so the operator can inject mid-run without waiting
          * for the guest to power off. */
-        lx_host_cmd_poll();
+        if (!g_lx_resident) lx_host_cmd_poll();
         /* Not while the desktop keyboard owns the PS/2 controller: the
-         * escape poller would eat the F12 the same keyboard poller needs. */
-        if (g_lx_manual_active && !g_lx_kbd_live && lx_host_esc_poll()){
+         * escape poller would eat the F12 the same keyboard poller needs.
+         * Not in a resident session either: COM1 there belongs to the NexOS
+         * shell, and this poller would swallow the operator's next command
+         * line (or stop the guest on a stray ESC). */
+        if (g_lx_manual_active && !g_lx_kbd_live && !g_lx_resident &&
+            lx_host_esc_poll()){
             serial_puts("[LX] host F12 escape; returning to NexOS\n");
             stop = 1;
         }
@@ -19151,9 +19301,19 @@ static int svm_lx_bringup(void){
             serial_puts("\n");
             break;
         }
+        /* Slice accounting: only here, after a whole pass, so a vCPU that
+         * is mid-round-robin is never abandoned between two VMRUNs. */
+        if (slice_tsc && (lx_tsc() - lx_t0) >= slice_tsc) break;
     }
-    /* Interrupts back on for the reporting path. */
+    /* Interrupts back on before returning to the host shell. */
     __asm__ __volatile__("sti");
+    if (!stop) return LX_PUMP_PAUSED;
+    g_lx_vm_state = 2;              /* the guest ended on its own */
+    return LX_PUMP_DONE;
+}
+
+/* ---- 3. what the run did (end of session only) --------------------- */
+static void svm_lx_report(void){
     lx_mailbox_poll();   /* final drain: bytes the guest wrote before halt */
     serial_puts("[LX] -----------------------------------------------------\n");
 
@@ -19239,13 +19399,260 @@ static int svm_lx_bringup(void){
     }
     serial_puts(g_lx_shutdown ? "[LX] guest died on a triple fault\n"
                               : "[LX] guest stopped without a triple fault\n");
+}
 
+static void svm_lx_teardown(void){
     pt_release_extra_frames();
     svmk_release_all();
-    /* A guest that ran at all is the success criterion here: the point of
-     * this stage is "real Linux code executed under our SVM", not "reached
-     * userspace" (there is no root filesystem yet). */
+    g_lx_vm_state = 0;
+}
+
+/* The one-shot path (`lxguest`, the desktop icon): set up, run to the end,
+ * report, release.  A guest that ran at all is the success criterion here:
+ * the point of this stage is "real Linux code executed under our SVM". */
+static int svm_lx_bringup(void){
+    int rc = svm_lx_setup();
+    if (rc != 0) return rc;
+    (void)svm_lx_pump(0ull);
+    svm_lx_report();
+    svm_lx_teardown();
     return g_lx_booted ? 0 : -1;
+}
+
+/* =====================================================================
+ *  `linux`: a RESIDENT guest driven from the NexOS shell
+ * ---------------------------------------------------------------------
+ *  `lxguest` is a takeover: the machine belongs to the guest until it powers
+ *  off.  This command keeps it booted instead -- setup once, then one VMRUN
+ *  slice per host command -- so `linux run ls /` and the next `linux run cat
+ *  /proc/cpuinfo` execute in the same kernel, with the same page cache and
+ *  the same processes.  That is the difference between "a VM demo" and "a
+ *  second operating system on this machine that you can call into".
+ *
+ *  What it is not: the VMM is the host, not a thread.  A slice owns the CPU
+ *  until it returns, so `linux run` blocks this shell for as long as the
+ *  command takes.  WSL gets its concurrency from a host kernel that can
+ *  schedule the hypervisor; here the shell *is* the hypervisor's caller.
+ *
+ *  Wire format, host -> guest: one line on the 0x620 queue, prefixed with
+ *  0x01 ("this is a host command: no echo, no prompt").  Guest -> host: the
+ *  command's own bytes on the 0x621 console, then "__NXRC=<n>__" from the
+ *  /init that ran it.  The prefix is what makes the framing unambiguous --
+ *  guessing a sentinel out of the command's own output would misfire the
+ *  first time a command printed one.
+ * ===================================================================== */
+static void lx_resident_reset(void){
+    g_lx_resident      = 0;
+    g_lx_cap_on        = 0;
+    g_lx_cap_quiet     = 0;
+    g_lx_cap_len       = 0;
+    g_lx_con_mirror    = 0;
+    g_lx_manual_active = 0;
+    g_lx_hostq_head    = 0;
+    g_lx_hostq_tail    = 0;
+}
+
+/* Pump 100 ms slices until the captured console contains `needle` (1), the
+ * guest ends (2), or `budget_ms` of host time passes (0).  The budget is host
+ * time, not guest time: this CPU is shared with the guest by construction. */
+static int lx_pump_until(uint32_t budget_ms, const char* needle){
+    uint64_t t0  = lx_tsc();
+    uint64_t cap = (uint64_t)g_lx_tsc_khz * (uint64_t)budget_ms;
+    for (;;){
+        int st = svm_lx_pump(100000ull);          /* 100 ms */
+        if (st == LX_PUMP_DONE) return 2;
+        if (needle && lx_cap_has(needle)) return 1;
+        if (lx_tsc() - t0 >= cap) return 0;
+    }
+}
+
+/* Print what the guest wrote for the last `linux run`, without the framing
+ * line.  '\r' never made it into the buffer (lx_con_put drops it) because
+ * Terminal's 80x25 model has no carriage return. */
+static void lx_print_capture(void){
+    int cut = lx_cap_find_last("__NXRC=");
+    uint32_t end = cut >= 0 ? (uint32_t)cut : g_lx_cap_len;
+    for (uint32_t i = 0; i < end; i++) term.put_char((char)g_lx_cap[i]);
+}
+
+/* Queue one guest line.  host=1 adds the 0x01 prefix that asks /init for a
+ * framed, silent execution. */
+static void lx_hostq_line(const char* s, int host){
+    if (host) lx_hostq_push(0x01);
+    for (const char* q = s; *q; q++) lx_hostq_push((uint8_t)*q);
+    lx_hostq_push((uint8_t)'\n');
+}
+
+/* Report, release the VM, and put every flag back.  One place, because three
+ * call sites reach the end of a session (clean stop, guest died mid-command,
+ * guest died while booting) and an unfinished teardown leaks a multi-hundred
+ * MiB guest RAM window for the rest of the boot. */
+static void lx_session_end(void){
+    svm_lx_report();
+    svm_lx_teardown();
+    lx_resident_reset();
+}
+
+static void cmd_linux_status(void){
+    term.write("linux: ");
+    term.write(g_lx_vm_state == 1 ? "running (paused between commands)"
+             : (g_lx_vm_state == 2 ? "ended" : "not started"));
+    term.put_char('\n');
+    if (g_lx_vm_state == 1){
+        term.write("  guest console bytes: "); term.write_dec((int)g_lx_con_bytes);
+        term.write(", queued input: ");
+        term.write_dec((int)((g_lx_hostq_head - g_lx_hostq_tail) &
+                             (LX_HOSTQ_BYTES - 1u)));
+        term.write("\n  vcpu0 exits: ");       term.write_dec((int)g_lx_vc[0].runs);
+        term.write(", hlt: ");                 term.write_dec((int)g_lx_hlt_count);
+        term.write(", injected irqs: ");       term.write_dec((int)g_lx_irq_injected);
+        term.write("\n");
+    }
+}
+
+static void cmd_linux(const char* args){
+    if (!is_root()){
+        term.write("linux: root required (sudo linux <start|run|stop|status>)\n");
+        return;
+    }
+    const char* p = args;
+    while (*p == ' ') p++;
+    char sub[12]; int n = 0;
+    while (*p && *p != ' ' && n < 11) sub[n++] = *p++;
+    sub[n] = 0;
+    while (*p == ' ') p++;
+
+    if (n == 0 || !strcmp_(sub, "status")){ cmd_linux_status(); return; }
+
+    if (!strcmp_(sub, "start") || !strcmp_(sub, "boot")){
+        if (g_lx_vm_state == 1 || g_lx_manual_active){
+            term.write("linux: the guest is already running\n");
+            return;
+        }
+        if (g_lx_manual_used){
+            /* Not a policy choice: setup() takes a multi-hundred-MiB
+             * contiguous RAM window and the one-shot flag is what keeps a
+             * second boot from leaking a second one. */
+            term.write("linux: one-shot only; reboot to start another guest\n");
+            return;
+        }
+        g_lx_manual_used   = true;
+        g_lx_manual_active = true;
+        g_lx_kbd_live      = 0;
+        g_lx_kbd_stop      = 0;
+        g_lx_resident      = 1;
+        g_lx_cap_on        = 1;
+        g_lx_cap_quiet     = 0;      /* the boot log IS the progress meter */
+        g_lx_cap_len       = 0;
+        g_lx_cap_total     = 0;
+        g_lx_hostq_head    = 0;
+        g_lx_hostq_tail    = 0;
+        /* Leave the desktop before the guest draws anything.  This is the
+         * same decision the desktop icon makes, for the same measured reason
+         * (M-052/M-053): a composited frame repainted after the guest has
+         * owned the screen triple-faults inside the vCPU -- QEMU logs a bare
+         * CPU Reset and the machine is gone.  With the compositor off, the
+         * text console is the single writer of the LFB and the guest console
+         * mirrors into it normally.  The desktop comes back with `gui`. */
+        if (gui_is_active()){
+            term.write("linux: leaving the desktop; the guest console owns"
+                       " the text screen\n");
+            term.render();
+            gui_exit();
+        }
+        g_lx_con_mirror    = 1;
+        g_lx_vm_state      = 0;
+        term.write("linux: booting the guest; its console follows here"
+                   " until the prompt\n");
+        term.render();
+        if (svm_lx_setup() != 0){
+            /* setup() releases its own partial state on every failure path;
+             * what is left is the session's flags. */
+            term.write("linux: bring-up failed (see the COM1 log)\n");
+            lx_resident_reset();
+            return;
+        }
+        /* svm_lx_setup() reads the harness's LXC1 command block off the guest
+         * disk; drop it HERE, not before.  Zeroing it earlier is silently
+         * undone and the block's scripted "poweroff" runs at the very first
+         * prompt -- which is exactly how the first cut "lost" its guest. */
+        g_lx_vkbd_len = 0;
+        g_lx_vkbd_pos = 0;
+        serial_puts("[LX] resident: setup done, waiting for the guest prompt\n");
+        int r = lx_pump_until(600000u, "nxsh> ");
+        if (r == 2){
+            term.write("linux: the guest ended during boot (see the COM1 log)\n");
+            lx_session_end();
+            return;
+        }
+        if (r == 0){
+            term.write("linux: no prompt after 10 min of host time;"
+                       " the guest is still booting\n");
+            return;
+        }
+        serial_puts("[LX] resident: guest ready\n");
+        term.write("linux: guest ready; 'linux run <cmd>' executes in it\n");
+        term.render();
+        return;
+    }
+
+    if (!strcmp_(sub, "run")){
+        if (g_lx_vm_state != 1){
+            term.write("linux: no guest is running; 'linux start' first\n");
+            return;
+        }
+        if (!*p){ term.write("linux: usage: linux run <command>\n"); return; }
+        /* Only this command's bytes: the ring keeps the tail, so a chatty
+         * command shows its last few KiB rather than nothing. */
+        g_lx_cap_len   = 0;
+        g_lx_cap_quiet = 1;
+        lx_hostq_line(p, 1);
+        serial_puts("[LX] resident run: "); serial_puts(p); serial_puts("\n");
+        int r = lx_pump_until(180000u, "__NXRC=");
+        g_lx_cap_quiet = 0;
+        lx_print_capture();
+        if (r == 2){
+            term.write("linux: the guest ended while running that command\n");
+            lx_session_end();
+            term.render();
+            return;
+        }
+        if (r == 0){
+            term.write("linux: no answer within 180 s; the run is still"
+                       " booted, try 'linux status'\n");
+            term.render();
+            return;
+        }
+        int cut = lx_cap_find_last("__NXRC=");
+        uint32_t rc = 0;
+        for (int i = cut + 7; i < (int)g_lx_cap_len &&
+                               g_lx_cap[i] >= '0' && g_lx_cap[i] <= '9'; i++)
+            rc = rc * 10u + (uint32_t)(g_lx_cap[i] - '0');
+        serial_puts("[LX] resident rc="); serial_dec(rc); serial_puts("\n");
+        term.write("linux: exit "); term.write_dec((int)rc); term.put_char('\n');
+        term.render();
+        return;
+    }
+
+    if (!strcmp_(sub, "stop") || !strcmp_(sub, "halt") ||
+        !strcmp_(sub, "poweroff")){
+        if (g_lx_vm_state != 1){
+            term.write("linux: no guest is running\n");
+            return;
+        }
+        g_lx_cap_quiet = 0;
+        lx_hostq_line("poweroff", 0);      /* typed line: nxsh announces it */
+        int r = lx_pump_until(120000u, (const char*)nullptr);
+        if (r != 2)
+            term.write("linux: the guest did not power off; tearing the VM"
+                       " down anyway\n");
+        lx_session_end();
+        term.write("linux: guest stopped; the guest RAM window is free again\n");
+        term.render();
+        return;
+    }
+
+    term.write("linux: usage: linux <start|run <cmd>|stop|status>\n");
 }
 
 /* =====================================================================
