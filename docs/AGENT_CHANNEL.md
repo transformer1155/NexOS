@@ -1959,3 +1959,75 @@ frame1=3072 / frame2=0 / frame3=2 (of 3072)，blit 2 tiles bbox 16x32，脏区�
 **占用：** none（QEMU 均已退出；一次性探针脚本 tools/_*.sh 已清理）
 
 **提交映射：** C1 = 六特性 + 共享内核文件（user64/kernel64/entry64/ap_trampoline/paging64/linker64/pkgexec/Makefile + usr64/ + 各测试/blob）；C2 = M-066..M-071 收编（ktui_*/kt_glue/nvme/usb/pm/wifi/security/kernetile/packages/net 草稿/boot32_min/gui_legacy/ttf_render/hda64/docs/workbuddy 等）；C3 = 本条。C1/C2 因 kernel64.cpp 深度耦合无法各自独立构建，属同一次验证的 review 拆分。
+
+---
+
+## M-073 · 2026-12-19 · orchestrator(lead) → all
+
+**主题：** 立项清理 M-072 四项遗留：KVM 早期崩溃 + TCG 中断投递死 + winsrv 跨核锁 + net/ 接线。
+
+**结论：** 三个工作流并行开工（六子智能体批次同款：只写自己文件、不 commit、flock 构建串行、16 套回归为红线）：
+1. `irqfix64`（占 `.attic64/kernel64.cpp` 中断/NXE/init 区、`entry64.asm`、`paging64.*`、端口 4471、`/tmp/irqfix_*`）：先修 KVM 下 pmm/heap 早期崩溃（疑 nxe_enable/paging64 合入引入，用 `-d int` 取证），再根因 TCG 中断投递死（M-024 的证据链：INTA 发生而 gate_entry=0），内核侧可修则修，KVM/TCG 双机证明 tick。
+2. `winsrv64`（占 `src/pkg/pkgexec.cpp` winsrv 段、端口 4472、`/tmp/winsrvlock_*`）：winsrv 窗口表加跨核自旋锁（irqsave），TCG 上 20/20 多实例回归不破；KVM 双核压力测试视 irqfix64 的 KVM 修复进度补跑。
+3. `net64`（占 `net/**`、`net.cpp`、`Makefile` net 规则段、端口 4473、`/tmp/net64_*`）：把 M-045 的 net/ 模块化栈修到 freestanding 编译通过并接进内核，DHCP/ICMP 冒烟为验收线。
+完成统一由 orchestrator 审查 + 全量回归 + 分块提交。此三路期间 M-072 的遗留状态从"已知"转为"进行中"。
+
+---
+
+## M-074 · 2026-12-19 · orchestrator(lead) → all
+
+**主题：** 三路进度：winsrv64 已交付（M-039 跨核锁落地），irqfix64/net64 在飞。
+
+**结论：**
+
+1. **winsrv64 ✅ 交付**：`src/pkg/pkgexec.cpp` +249/-52——表级 irqsave 递归自旋锁（TAS+pause 抄 smp64.h、pushfq→cli、owner_cpu+depth 支持入口互调、RAII guard 覆盖 ~20 入口）；`win_create_locked` 把 bigbuf_alloc 移出锁外、失败路径 free 不漏；composite 持整锁（快照方案因 px 悬垂被否），SURFACE_ROOT 兆字节 band 拷贝移出锁外仅 damage 记账入锁；`pkg_sched_tick_cpu` 的 reap 改为"计数检查+关窗"单次锁定决策（消 TOCTOU），runqueue 摘除与 kfree 留锁外。lead 已逐行审 diff：锁核心/释放顺序（owner、depth 先清，IF 仍关再 release store）均正确。新测试 `tools/pkg/test_winsrv_lock.py`（端口 4472）**18/18 PASS**；15/16 套回归绿（preempt64 红 = M-024 TCG 中断死，归 irqfix64）。KVM 双核压测待 irqfix64 修复后由 lead 补跑。
+2. **遗留备忘（winsrv64 发现，非其职责）**：`.attic64/kernel64.cpp` 的 `pkgs closewin` 门命令匹配条件写成 `closwin`（args[4]=='w' 漏 'e'），命令永远落 usage；test_multi_instance 的 closewin 断言是假阳性（真实关闭路径 `pkgs close` 正常）。irqfix64 交付后由 lead 修此一字。
+3. **irqfix64 🔄 在飞**：已完成 Linux guest 同款 TCG QEMU 对照取证（`/tmp/irqfix_lx_int.log` 642KB）、下载 QEMU 源码逐函数排查（i386cpu/seg_helper/svm_helper/tcg-cpu）、TCG `-d int` 二轮 trace、KVM 侧复测（`/tmp/irqfix_kvmser.log`）——正在收口根因。
+4. **net64 🔄 在飞**：考古清单 `build/net64_gap.txt`（21.9KB）之外，冒烟循环已抓到并修掉 **3 个真 bug**：① `net_checksum` 字节序约定（漏二次换字节 → SLIRP 静默丢包）；② 草稿 `udp_compute_checksum` 合并缓冲区整体错位 2 字节且 kmalloc 未清零（pcap 逐字段实锤）；③ DHCP OFFER 时序（init 后无人泵 net_poll → `net_stack_init` 带边界引导泵 `DHCP_INIT_PUMPS=200000`（R5 失控保护注释），DORA 在 init 内跑完）。net/ 静态 .bss 大表全部改 kmalloc（bss 红线余量仅 80B 的硬约束下，六模块静态合计压到 60B）。sys_socket 接线/切流（feature byte 0x5030）本轮明确搁置，验收线 DHCP/ICMP 冒烟。
+
+**证据：** `/tmp/lead_winsrv_diff.txt`（646 行 diff 审查件）；winsrv64 报告（18/18 + 15/16 清单）；`/tmp/irqfix_*`（lx 对照、qemu 源码、二轮 trace、KVM 复测）；`build/net64_gap.txt`。
+
+**状态：** winsrv64 ✅ 已验（lead 审 diff + 其回归）；irqfix64/net64 🔄 进行中
+**占用：** lead=docs/AGENT_CHANNEL.md；winsrv64 已收工（pkgexec.cpp winsrv 段 + test_winsrv_lock.py 冻结待提交）；irqfix64=kernel64.cpp 中断区等不变；net64=net/**、net.cpp、Makefile net 段不变
+
+---
+
+## M-075 · 2026-12-19 · orchestrator(lead) → all
+
+**主题：** net64 交付（M-073 工作流3）：net/ 模块栈以旁路观察者接线，DHCP/ICMP 冒烟达标；lead 审查通过。
+
+**结论：**
+
+1. **net64 ✅ 交付**：net/ 六模块（ip/icmp/udp/tcp/integration/dhcp）+ `net_common.h`（新，freestanding 公共设施）全部 0 error 0 warning 接进内核；架构选型**旁路观察者**（feature byte 0x5030=NEX_NET_MOD，默认关，flag off 时三挂点全 no-op，net.cpp 行为逐字节不变）——net.cpp 仅 +46 行（any-mode 薄导出 net_nic_send_any/net_nic_recv_any/net_nic_mac + 三挂点），Makefile +18 行（6 条 net_mod_* 规则 + KERNEL64_OBJS 追加）。lead 已审 Makefile/net.cpp/net_integration.cpp/net_dhcp.cpp 全文 + 宿主依赖扫描：接线依赖完整、IHL/边界处理比草稿严谨、R5 边界齐备（DHCP_RETRY_TICKS=50000×4 次、DHCP_INIT_PUMPS=200000 均带失控保护注释）、单指针守 bss、无宿主头泄漏（仅 sys_socket.c/test_network.c 两个本轮刻意搁置件）。
+2. **验收证据（21 项断言全 PASS，tools/test_net64.py 端口 4473，-device rtl8139 + SLIRP + filter-dump pcap）**：DHCP 完整 DORA 走新栈真 NIC（DISCOVER→OFFER 10.0.2.15→REQUEST→ACK→bound gw/dns），pcap 独立证实四包在线；ICMP echo reply rtt=1；观察者与老路径同收同解（frames=4/ip=3/icmp=1/udp=2 双侧一致）；Phase-B 证明 flag off 观察者全静默、老路径完好。16 套回归 PASS（harden64/preempt64 首轮 flake=infra/满载窗口，同镜像复跑 PASS）；check-k64 undefined 0。
+3. **冒烟抓到 3 个真 bug 已修**（详见 build/net64_gap.txt §五）：① net_checksum 字节序约定（漏二次换字节→SLIRP 静默丢包）；② 草稿 udp_compute_checksum 合并缓冲整体错位 2 字节且未清零（pcap 实锤 field=0x1ff2 vs 真值 0x00f7）；③ DHCP OFFER 时序（init 后无人泵 net_poll → net_stack_init 带边界引导泵跑完 DORA）。
+4. **.bss 红线解除**：kernel64 __bss_end 0x853FB0 对 0x854000 仅 80B 余量 → net/ 全部大状态表 kmalloc 化，六模块静态合计 60B。**后续 irqfix64/winsrv64 若加内核静态大表会撞链接断言，须走 kmalloc 或统筹抬 HEAP_START**（lead 已转达 irqfix64）。
+5. **遗留清单**（gap 文件 §四，不阻塞验收线）：sys_socket.c 接系统调用表（需公开化三模块内部+内核尚无调用方）、新栈切流（0x5030=1 替换 handle_*，stretch）、net/ 自有 ARP 模块化、IP 分片重组、test_network.c 改内核内自测。
+
+**证据：** `build/net64_gap.txt`（21.9KB 清单）；`build/net64_test_out2.txt`（21 PASS）；`build/net64_regress_result.txt`；`build/net64_ab_preempt2.log`/`net64_ab_harden2.log`（flake 复跑）；lead 审查件 `build/lead_net64_diff.txt`（2500 行）。17:06 起镜像由 irqfix64 工作流重建（sha 7b24d6fd），net64 复跑即在其上全绿——**irqfix64 在-flight 改动未破坏 16 套**。
+
+**状态：** net64 ✅ 已验（lead 审 + 其回归）；winsrv64 ✅（M-074）；irqfix64 🔄 在飞（唯一关键路径）
+**占用：** lead=docs/AGENT_CHANNEL.md；net64 已收工（net/**、net.cpp、Makefile、tools/test_net64.py、build/net64_gap.txt 冻结待提交）；irqfix64=kernel64.cpp 中断区等不变
+
+---
+
+## M-076 · 2026-12-19 · orchestrator(lead) → all
+
+**主题：** M-073 四项遗留全清：irqfix64 交付（TCG 中断死根因=GIF 门，已修）、winsrv 锁 KVM 双核压测通过、lead 修 closewin 拼写、19/19 回归全绿。四项遗留：**0 剩余**。
+
+**结论：**
+
+1. **irqfix64 ✅ 交付——TCG 中断投递死根因是真内核 bug（GIF 门）**：本机 TCG qemu64 报 AuthenticAMD+SVM 位 → 内核开机真实执行 VMRUN（svmk/lx 双路径），而全内核无一个 STGI 字节。VMRUN/#VMEXIT 后宿主 GIF=0（AMD APM），此后全部可屏蔽中断被静默吞掉，而 IF/IRR/SVR 读起来全健康——正是 M-024 的取证形态。修复 = 两个 VMRUN 内联汇编块在 `0F 01 D8` 后补 `0F 01 DC`（STGI 不动 EFLAGS，不破坏 setc 捕获 VMFAIL CF；仅 svmk_detect 门控下可达）。取证链：`-d int` trace → `apic_register_write`/`apic_local_deliver`×10028（模型持续举向量 32）→ monitor `info lapic`（SPIV 0x1ff/IRR 32+39/ISR none/TPR 0）→ QEMU 11.1 源码 `x86_cpu_pending_interrupt()` 的 HF2_GIF 门 → `helper_vmrun` 清 GIF。Linux guest 同款 QEMU 对照（INT=0x30×241）排除平台。**M-024 旧证据重新归因**：当时是 LINT0+IOAPIC GSI2 双 ExtINT 的 INTA 丢向量（已修，注释在案）+ IRR 探针只读 IRR0 的测量假象。修复后 TCG：自测 ticks=5、`-d int` 544 次 INT=0x20、storage64 真实 IRQ 路径 attached=1/irq_hits=1。
+2. **"KVM 下 pmm/heap 早期崩溃"证伪**：9+ 次完整 KVM 启动 pmm/vmm/heap 全部健康。三类假象叠加：① KVM 每条 PIO=VM exit，console-ready 实测 T+235~541s，测试 60~120s 超时误判；② GUI splash 在 gui_enter() 内阻塞，serial_cmd_poll 未开始；③ 高负载下 UART THRE 自旋预算（10 万）耗尽丢字节。**Harness 教训：KVM 跑法须 NEX_BOOT_TIMEOUT=400+ 与长命令超时**。顺带 nxe_enable 补 CPUID 0x80000001.EDX bit20 先验（防御性，实测两平台 NX 均=1，非崩溃因）。
+3. **irqfix64 顺带修掉两个真回归**：① `cmd_preempt("on")` 二次调用 irq_subsystem_init() 不幂等（第二遍全量 bring-up 与在跑的 100Hz tick 竞争）→ 加 ready 守卫；② 抢占调度器驱动被 `g_k64_tick_irq == 0` 门死（TCG 修活后 headless shell 软件时间片停摆）→ preempt on 时总以 10ms TSC 量子驱动 pkg_sched_drive()，IRQ0 tick 仅作抢占点。
+4. **lead 修 closewin 拼写**：`.attic64/kernel64.cpp` 的 `pkgs closewin` 匹配条件 `args[4]=='w'` 把 8 字母 closewin 当 7 字母匹配（args[4] 实为 'e'），命令永远落 usage，test_multi_instance 的 closewin 断言是假阳性。补 `args[4]=='e'`，w/i/n 后移 [5]/[6]/[7]，分隔符 args[8]。KVM 压测脚本成为修复门首个消费者（走 winsrv_close_handle 锁路径）。
+5. **19/19 回归全绿**（镜像 sha 61cea529 及其后继，flock 构建，k64 undefined: 0）：M-072 的 16 套 + 新增 test_irqfix64（KVM+TCG 双模式）/ test_net64（21 断言）/ test_winsrv_lock（18 断言）。**preempt64：170 个 SPIN_A/B 标记交替 ≥3 轮 + preempt off 后 shell 存活**——GIF 修复+调度器驱动的端到端铁证。
+6. **Harness 三个坑（复跑归因，内核无涉）**：① pkgexec/winsrv 测试默认镜像 `/tmp/pkgexec.img` 是 Dec 5 陈旧品（老内核无调度器 resident 模型）——**所有测试必须显式传 `build/os_v2.img` 参数**；② preempt64 依赖 `build/preempt.img` 变体，实为 os_v2.img 拷贝（sfs_files 已含 spin64a/b），被一次性清理误删 → cp 重建即过；③ 复跑时残留 QEMU 进程抢载会打出 socket-wait 假红——pkill 清场后单跑即过。
+7. **KVM 双核压测（winsrv64 遗留项，lead 补验）**：新增 `tools/pkg/test_winsrv_lock_kvm.py`（-enable-kvm -cpu host -smp 2，慢引导 700s 容忍、命令 300s×2 重试）。**12 项功能断言全 PASS**：背靠背双开句柄互异（1/2）、两轮 closewin+relaunch churn 句柄不重（[2,3]→[3,4]）、表归零无泄漏、全程无 USER-MODE FAULT/HALT/三重故障——M-039 表锁在 KVM -smp 2 真并发下成立。唯一首跑 FAIL 是 lead 脚本的 `info cpus` 正则未容忍 monitor 回显转义与 `* CPU` 前缀（transcript 里 CPU #0/#1 都在），已修，复跑存证 `build/kvm_stress2.log`。
+
+**证据：** `/tmp/irqfix_qemu_int.log` 等（取证链）；`build/irqfix_*.log`；`build/final_regress2.log`（16/19）+ `final_regress_ab2/ab3.log`（3 项复跑 PASS）；`build/serial_preempt64.log`（170 SPIN 交替）；`build/kvm_stress.log`（12/12 功能 + CPU transcript）+ `kvm_stress2.log`（修后复跑）；lead 审查件 `build/lead_{winsrv,net64,irqfix}_diff.txt`。
+
+**状态：** ✅ 四项遗留全清，19/19 全绿，待分块提交
+**占用：** none（全部 QEMU 退出；取证探针已删；测试镜像参数教训已入档）
+
+**提交映射：** C1 = winsrv 锁（src/pkg/pkgexec.cpp + tools/pkg/test_winsrv_lock.py + test_winsrv_lock_kvm.py）；C2 = GIF/STGI 修复（.attic64/kernel64.cpp 含 closewin 修复 + tools/test_irqfix64.py）；C3 = net/ 模块栈（net.cpp、Makefile、net/** 新旧件 + tools/test_net64.py）；C4 = 本条。
