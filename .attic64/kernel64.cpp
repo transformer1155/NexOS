@@ -1776,6 +1776,14 @@ static int g_irq0_src = IRQ_SRC_PIC;
 enum { IRQ_ROUTE_LINT0 = 0, IRQ_ROUTE_IOAPIC = 1, IRQ_ROUTE_IOAPIC_FIXED = 2, IRQ_ROUTE_LEGACY_PIC = 3 };
 static int g_irq_pic_route = IRQ_ROUTE_LINT0;
 static int g_irq0_gsi = 2;
+// GIF (Global Interrupt Flag) bookkeeping, as a DIAGNOSTIC for the one host
+// gate that cannot be read back from any register.  GIF is SET at CPU reset;
+// every VMRUN clears it (AMD APM) and only STGI re-arms it.  A kernel that
+// VMRUNs without a following STGI therefore looks exactly like a dead
+// interrupt platform from the self-test's point of view -- IF=1, IRR armed,
+// nothing ever delivered.  svmk_vmrun()/lx_vmrun() set this to 1 after each
+// VMRUN because their VMRUN blocks now execute STGI on the way out.
+int g_svm_host_gif = 1;
 static void irq0_probe_handler(void* ctx){ (void)ctx; }
 
 // Open a measurement window: the caller has already armed the source, this
@@ -2017,9 +2025,23 @@ static void irq_delivery_selftest(void){
         return;
     }
     g_irq0_src = IRQ_SRC_NONE;
+    // Quantified deferral: name the reasons this machine can be silent, so a
+    // "no delivery" verdict is diagnosable without re-running a kerneldebug
+    // session.  The GIF hint matters because a VMRUN without a following
+    // STGI clears the host's Global Interrupt Flag and blocks every maskable
+    // interrupt while IF, IRR and SVR all read perfectly healthy (this exact
+    // bug was found and fixed here; see svmk_vmrun_raw's STGI).
     serial_puts("[K64-IRQ] self-test: NO interrupt source delivers on this "
                 "machine (8259 and LAPIC timer both silent with IF=1). "
-                "Lines can still be booked; delivery will not happen.\n");
+                "gif_hint=");
+    serial_putdec((uint32_t)g_svm_host_gif);
+    serial_puts(g_svm_host_gif
+        ? " (every VMRUN was followed by STGI, so a host GIF gate is not "
+          "the cause)\n"
+        : " (a VMRUN ran WITHOUT a following STGI: the host GIF is clear and "
+          "blocks every maskable interrupt -- this is the bug class)\n");
+    serial_puts("[K64-IRQ] self-test: lines can still be booked; delivery "
+                "will not happen until the reason above is fixed.\n");
 
     // Last discriminator: a self-IPI.  No device, no 8259, no IOAPIC -- the
     // LAPIC is asked to inject vector 32 into this very CPU.  This separates
@@ -2171,6 +2193,16 @@ static void irq_enable_virtual_wire(void){
 }
 
 static void irq_subsystem_init(void){
+    // Idempotent FOR REAL.  cmd_preempt("on") calls this again to "ensure"
+    // the subsystem is up, but a second full run repeats the boot self-test
+    // and re-arms the clock WHILE the first init's 100 Hz tick is already
+    // live -- the self-test's handler swap then races the running tick
+    // (measured: the whole [K64-IRQ] block printed twice under `preempt on`,
+    // and with delivery actually working the re-entry could corrupt a live
+    // handler).  One bring-up per boot is exactly what every caller needs.
+    static int ready = 0;
+    if (ready) return;
+    ready = 1;
     hs_pic_remap_mask(0xFF, 0xFF);           // remapped, but nothing may fire
 
     // Drain a stale in-service interrupt left over from bring-up.
@@ -10327,9 +10359,9 @@ static void cmd_pkgs(const char* args){
     //  Verb is `closewin`, NOT `close ...`: the package-wide branch above
     //  matches `close` only when followed by a space or NUL.
     if (args[0]=='c' && args[1]=='l' && args[2]=='o' && args[3]=='s' &&
-        args[4]=='w' && args[5]=='i' && args[6]=='n' &&
-        (args[7]==' ' || args[7]==0)){
-        const char* p = args + 7;
+        args[4]=='e' && args[5]=='w' && args[6]=='i' && args[7]=='n' &&
+        (args[8]==' ' || args[8]==0)){
+        const char* p = args + 8;
         while (*p == ' ') p++;
         int handle = 0;
         while (*p >= '0' && *p <= '9'){ handle = handle * 10 + (*p - '0'); p++; }
@@ -13146,6 +13178,18 @@ __asm__(
     "movl  %edi, %eax\n\t"
     "clc\n\t"
     ".byte 0x0f, 0x01, 0xd8\n\t"        /* VMRUN (rAX = VMCB physical addr) */
+    ".byte 0x0f, 0x01, 0xdc\n\t"        /* STGI.  VMRUN cleared GIF on the HOST
+                                         * side (AMD APM: the #VMEXIT handler
+                                         * runs with GIF=0) and this kernel is
+                                         * its own host, so without STGI the
+                                         * kernel never receives a maskable
+                                         * interrupt again -- measured on QEMU
+                                         * TCG (emulates the GIF gate) and true
+                                         * on real AMD silicon too.  STGI does
+                                         * not modify EFLAGS, so the VMFAIL CF
+                                         * captured below is unaffected.  Only
+                                         * reached when VMRUN itself executed
+                                         * (svm64_detect gates the callers). */
     "setc  %cl\n\t"
     "movzbl %cl, %ecx\n\t"
     "movl  %ecx, g_vmrun_fail(%rip)\n\t"
@@ -13216,6 +13260,11 @@ __asm__(
     "movq  g_lx_gpr+120(%rip), %r15\n\t"
     "clc\n\t"
     ".byte 0x0f, 0x01, 0xd8\n\t"              /* VMRUN */
+    ".byte 0x0f, 0x01, 0xdc\n\t"              /* STGI: VMRUN/#VMEXIT leaves the host
+                                               * with GIF=0 (AMD APM).  Re-arm it
+                                               * here or the kernel stops seeing
+                                               * every maskable interrupt (same
+                                               * rationale as svmk_vmrun_raw). */
     /* ---- back from the guest: snapshot first, interpret second ---- */
     "movq  %rax, g_lx_gpr+0(%rip)\n\t"
     "movq  %rbx, g_lx_gpr+24(%rip)\n\t"
@@ -13256,6 +13305,9 @@ static long svmk_vmrun(void){
 
     svmk_vmrun_raw(g_svm64.vmcb_pa);
     flags = g_vmrun_fail;          /* 1 = VMFAIL (CF set) */
+    /* The VMRUN block re-arms GIF with STGI before returning; record it so
+     * irq_delivery_selftest's deferred verdict can name the GIF gate. */
+    g_svm_host_gif = 1;
 
     {
         const uint8_t* v = (const uint8_t*)(uintptr_t)g_svm64.vmcb_pa;
@@ -17944,6 +17996,8 @@ static long lx_vmrun(void){
      * the vCPU we are about to run, every single time. */
     svmk_wrmsr(MSR_VM_HSAVE_PA, (uint64_t)c->hsave_pa);
     lx_run_guest(g_lx_vmcb_pa);
+    /* lx_run_guest's VMRUN block re-arms GIF with STGI on the way out. */
+    g_svm_host_gif = 1;
     /* lx_run_guest already wrote RAX back; re-mirror from the VMCB anyway so
      * the two can never drift if one path forgets. */
     g_lx_gpr[XR_RAX] = (uint64_t)vm_get32_(v, VMCB_SAVE_RAX) |
@@ -22122,6 +22176,26 @@ static int k64_read_file_cb(int fs_type, const char* name, uint8_t* buf, int buf
 //  ap_trampoline.asm (which also loads the BSP page tables).
 // =====================================================================
 static void nxe_enable(void){
+    // Architectural precondition first: IA32_EFER.NXE is only writable when
+    // the CPU reports the NX feature (CPUID 0x80000001.EDX bit 20).  Every
+    // platform this kernel runs on measures NX=1 (qemu64 and -cpu host alike,
+    // TCG and KVM), so this is defence in depth -- a #GP from the wrmsr below
+    // would otherwise fire BEFORE build_idt() exists and triple-fault with no
+    // diagnostic at all.
+    uint32_t a = 0, b = 0, c = 0, d = 0;
+    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                         : "a"(0x80000000u));
+    if (a < 0x80000001u){
+        serial_puts("[K64-NXE] CPUID 0x80000001 unavailable; NXE left 0\n");
+        return;
+    }
+    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                         : "a"(0x80000001u));
+    if (!(d & (1u << 20))){
+        serial_puts("[K64-NXE] CPUID NX bit clear; NXE left 0 (W^X execute-"
+                    "disable stays inactive on this CPU)\n");
+        return;
+    }
     uint32_t lo, hi;
     __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000080u));
     lo |= (1u << 11);                       // EFER.NXE
@@ -22963,18 +23037,22 @@ extern "C" void kmain64(){
             // Handle a staged 32-bit `ask64` question even with no keypress.
             auto_ask_backdoor();
 
-            // ---- Preemptive scheduler software timeslice driver ----
+            // ---- Resident scheduler driver (headless text shell) ----
             //  The GUI frame loop calls pkg_shell_tick() -> pkg_sched_drive()
             //  once per frame.  On a `-vga none` headless text-shell boot the
-            //  GUI never runs, so the resident scheduler would never advance
-            //  and `preempt on` would do nothing.  When preemption is enabled
-            //  and NO hardware IRQ0 delivers (TCG: the irq_delivery_selftest
-            //  prints "NO interrupt source delivers"), use a TSC-based
-            //  timeslice (quantum ~10 ms) to drive the scheduler directly.
-            //  When hardware IRQ0 DOES deliver (KVM), the interrupt handler is
-            //  the preemption point and this software driver stays idle
-            //  (g_k64_tick_irq != 0), so there is never double counting.
-            if (g_preempt_enabled && g_k64_tick_irq == 0){
+            //  GUI never runs, so the resident scheduler must be driven from
+            //  here or `preempt on` does nothing: the process BODIES only run
+            //  inside user64_res_tick(), which pkg_sched_tick_cpu() calls.
+            //  The IRQ0 tick (when hardware delivery works -- KVM always, and
+            //  TCG since the GIF fix) is only the preemption POINT: it swaps
+            //  the ring-3 frame the scheduler nominated.  The old gate
+            //  (g_k64_tick_irq == 0) silently disabled the whole scheduler on
+            //  a headless boot with working ticks, which is exactly the
+            //  failure preempt64 caught (SPIN markers never appeared).
+            //  The TSC quantum still paces this loop, so there is no double
+            //  counting: ticks advance the clock, this loop advances the
+            //  processes, the tick switches the frames.
+            if (g_preempt_enabled){
                 static uint64_t s_sw_last = 0;
                 uint32_t lo = 0, hi = 0;
                 __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
