@@ -24,6 +24,9 @@ extern "C" int  ktui_input_selftest(void);
 extern "C" void ktui_input_status(void);
 extern "C" int  ktui_input_demo(void);
 extern "C" void ktui_input_unbind(void);
+extern "C" int  ktui_desktop_selftest(void);
+extern "C" void ktui_desktop_status(void);
+extern "C" int  ktui_desktop_demo(void);
 
 // 内核没有全局 operator new/delete（grep 全仓确认）。KTUI 的虚析构会生成
 // sized delete，必须提供，否则链接期静默缺符号。
@@ -239,6 +242,16 @@ extern "C" void ktui_cmd(const char* args) {
         s_puts("[KTUI] usage: ktui input [selftest|status|demo|unbind]\n");
         return;
     }
+    if (p[0]=='d' && p[1]=='e' && p[2]=='s' && p[3]=='k' && p[4]=='t' && p[5]=='o' && p[6]=='p') {
+        const char* q = p + 7;
+        while (*q==' ') ++q;
+        if (*q=='-') ++q;
+        if (q[0]=='s' && q[1]=='e') { ktui_desktop_selftest(); return; }
+        if (q[0]=='s' && q[1]=='t') { ktui_desktop_status(); return; }
+        if (q[0]=='d') { ktui_desktop_demo(); return; }
+        s_puts("[KTUI] usage: ktui desktop [selftest|status|demo]\n");
+        return;
+    }
     if (p[0]=='c' && p[1]=='o' && p[2]=='m' && p[3]=='p') {
         const char* q = p + 4;
         while (*q==' ') ++q;
@@ -251,5 +264,5 @@ extern "C" void ktui_cmd(const char* args) {
         s_puts("[KTUI] usage: ktui comp [selftest|status|demo]\n");
         return;
     }
-    s_puts("[KTUI] usage: ktui [selftest|status|comp ...|input ...]\n");
+    s_puts("[KTUI] usage: ktui [selftest|status|comp ...|input ...|desktop ...]\n");
 }

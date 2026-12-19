@@ -17,9 +17,10 @@
 //  switch32to64.o + this file.  That also frees kernel.bin from the
 //  EBDA/576-KiB ceiling that the old monolith kept bumping into.
 //
-//  Staging buffer: fixed physical address 0x400000 (4 MiB).  Rationale:
-//    - the blit destination window is 0x100000..0x300000 (2 MiB image),
-//      so anything at >= 0x400000 is never overwritten by the blit;
+//  Staging buffer: fixed physical address 0x500000 (5 MiB).  Rationale:
+//    - the blit destination window is 0x100000..0x500000 (4 MiB image),
+//      so anything at >= 0x500000 is never overwritten by the blit;
+//      raised from 0x400000 in M-071 for the L9 desktop compositor;
 //    - the long-mode page tables live in linker.ld's .lmboot region
 //      (>= 0x1800000), also clear of the staging buffer;
 //    - the old kernel's heap (kmalloc) was at 0x10000000 -- far above
@@ -38,11 +39,12 @@ typedef uint32_t uintptr_t;
 //   4096 (2 MiB)  -> 5632 (2.75 MiB, LBA 7680)  : FreeType + HarfBuzz linked in
 //   5632          -> 5760 (2.81 MiB, LBA 7808)  : 6 hw/security modules (M-066)
 //   5760          -> 6272 (3.06 MiB, LBA 8320)  : KerneTile CPU rasterizer (M-067)
+//   6272          -> 6400 (3.13 MiB, LBA 8448)  : L9 desktop compositor (M-071)
 // MUST equal Makefile SFS_LBA - 2048, and MUST be a multiple of 128 because the
 // staging loop below walks it in 128-sector blocks.
-// 8320 - 2048 = 6272 = 128 * 49.
-#define KERNEL64_SECTORS    6272          // 3.06 MiB window at LBA 2048..8320
-#define K64_STAGING_ADDR    0x00400000u   // 4 MiB physical
+// 8448 - 2048 = 6400 = 128 * 50.
+#define KERNEL64_SECTORS    6400          // 3.13 MiB window at LBA 2048..8448
+#define K64_STAGING_ADDR    0x00500000u   // 5 MiB physical; blit target < 0x500000
 #define K64_MAGIC           0x03F8BA66u   // first dword of kernel64.bin
 
 // ---------------------------------------------------------------------

@@ -49,13 +49,13 @@ PART_GUID = b'\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' 
 # Disk layout
 DISK_SECTORS = 262144  # 128 MB
 KERNEL64_LBA = 2048    # same LBA the 32-bit kernel's `switch64` reads from
-# SFS_LBA MUST equal the Makefile's SFS_LBA (8320), because Sfs::init() probes
+# SFS_LBA MUST equal the Makefile's SFS_LBA (8448), because Sfs::init() probes
 # that hard-coded LBA no matter which boot path brought us here.  It used to be
 # 4096 here when kernel64 was ~1600 sectors; the 64-bit kernel has since grown
-# past 5395 sectors, then to 5760 (M-066 hw/security modules), and now to 6272
-# (M-067 KerneTile CPU rasterizer, +120.6 KiB text).  Two different SFS offsets
-# for the same filesystem is not a thing you can debug.
-SFS_LBA = 8320         # == Makefile SFS_LBA; the UEFI path *also* RAM-stages
+# past 5395 sectors, then to 5760 (M-066 hw/security modules), 6272 (M-067
+# KerneTile CPU rasterizer), and now 6400 (M-071 L9 desktop compositor).
+# Two different SFS offsets for the same filesystem is not a thing you can debug.
+SFS_LBA = 8448         # == Makefile SFS_LBA; the UEFI path *also* RAM-stages
                        # SFS (0x0900 handoff), so this raw copy is a fallback
 ESP_LBA_START = 20480  # FLOOR, not the final answer: the ESP is placed at
                        # max(this, past the end of the SFS + a 128 KiB gap).

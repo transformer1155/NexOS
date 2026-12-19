@@ -119,6 +119,8 @@ struct View {
 
 View g_views[kMaxViews];
 int  g_overlay_view = 0;     // 1-based; 0 = none
+int  g_desktop_view = 0;     // L9: 1-based full-screen desktop view; 0 = none
+int  g_desktop_dirty = 0;    // last frame's tile count, for status/selftest
 int  g_overlay_x = -1, g_overlay_y = -1;
 int  g_overlay_dmg[4] = {0,0,0,0};
 
@@ -199,6 +201,38 @@ void blit_dirty_tiles(View& v) noexcept {
             }
         }
     }
+}
+
+// L9: 桌面主体按脏瓦片贴回 backbuffer。首帧全屏脏，之后控件不动时 0 写入；
+// 点击一个按钮只刷它覆盖的少数瓦片。dmg 返回脏瓦片合并 bbox，供 present 翻屏。
+int desktop_blit(View& v, uint32_t* bb, int w, int h, int* dmg) noexcept {
+    if (!v.dst || !v.dirty) return 0;
+    const uint32_t nx = v.grid.get_num_tiles_x();
+    const uint32_t total = static_cast<uint32_t>(v.dirty->size());
+    if (!total) return 0;
+    int bx0 = w, by0 = h, bx1 = 0, by1 = 0;
+    for (uint32_t k = 0; k < total; ++k) {
+        const uint32_t tid = (*v.dirty)[k];
+        const uint32_t tx = tid % nx, ty = tid / nx;
+        const int x0 = static_cast<int>(tx * kTile);
+        const int y0 = static_cast<int>(ty * kTile);
+        const int x1 = x0 + static_cast<int>(kTile);
+        const int y1 = y0 + static_cast<int>(kTile);
+        if (x0 < bx0) bx0 = x0;
+        if (y0 < by0) by0 = y0;
+        if (x1 > bx1) bx1 = x1;
+        if (y1 > by1) by1 = y1;
+        for (int y = y0; y < y1 && y < v.h && y < h; ++y) {
+            const uint32_t* s = v.dst + static_cast<size_t>(y) * v.w + x0;
+            uint32_t* d = bb + static_cast<size_t>(y) * w + x0;
+            for (int x = x0; x < x1 && x < v.w && x < w; ++x) d[x] = s[x];
+        }
+    }
+    if (dmg && bx1 > bx0 && by1 > by0) {
+        dmg[0] = bx0; dmg[1] = by0;
+        dmg[2] = bx1 - bx0; dmg[3] = by1 - by0;
+    }
+    return static_cast<int>(total);
 }
 
 } // namespace
@@ -314,6 +348,17 @@ extern "C" int ktui_comp_frame(int id) {
 // 并把覆盖矩形作为 damage 返回（调用方 dirty_add 它）。
 extern "C" int ktui_comp_overlay(uint32_t* bb, int w, int h, int* dmg) {
     if (!bb || w <= 0 || h <= 0) return 0;
+
+    // L9: 桌面主体绑定后走全屏脏瓦片路径；未绑定时维持 L7 右上角 overlay。
+    if (g_desktop_view >= 1 && g_desktop_view <= kMaxViews) {
+        View& dv = g_views[g_desktop_view - 1];
+        if (dv.used && dv.dst) {
+            ktui_comp_frame(g_desktop_view);
+            g_desktop_dirty = static_cast<int>(dv.last_dirty);
+            return desktop_blit(dv, bb, w, h, dmg);
+        }
+    }
+
     if (g_overlay_view < 1 || g_overlay_view > kMaxViews) return 0;
     View& v = g_views[g_overlay_view - 1];
     if (!v.used || !v.dst) return 0;
@@ -348,20 +393,37 @@ extern "C" void ktui_comp_set_overlay(int id) {
     g_overlay_view = (id >= 1 && id <= kMaxViews) ? id : 0;
 }
 
+// L9: 桌面主体视图。绑定后 ktui_comp_overlay() 走全屏脏瓦片路径，L8 输入
+// 路由也自动指向桌面控件树（overlay_rect 返回全屏矩形）。
+extern "C" void ktui_comp_desktop_bind(int id) {
+    g_desktop_view = (id >= 1 && id <= kMaxViews) ? id : 0;
+}
+extern "C" int ktui_comp_desktop_active(void) { return g_desktop_view; }
+
 // L8 input routing：把 overlay 的屏幕矩形和控件树根交给路由层。
 // out == nullptr 时只回答"当前是否有可路由的 overlay"（供热路径快速判断）。
 extern "C" int ktui_comp_overlay_rect(int* out) {
-    if (g_overlay_view < 1 || g_overlay_view > kMaxViews) return 0;
-    View& v = g_views[g_overlay_view - 1];
-    if (!v.used || !v.dst || g_overlay_x < 0 || g_overlay_y < 0) return 0;
+    const int id = (g_desktop_view >= 1 && g_desktop_view <= kMaxViews)
+                   ? g_desktop_view : g_overlay_view;
+    if (id < 1 || id > kMaxViews) return 0;
+    View& v = g_views[id - 1];
+    if (!v.used || !v.dst) return 0;
+    if (g_desktop_view >= 1) {
+        // 桌面主体：左上 (0,0)，尺寸即 view 尺寸。
+        if (out) { out[0] = 0; out[1] = 0; out[2] = v.w; out[3] = v.h; }
+        return 1;
+    }
+    if (g_overlay_x < 0 || g_overlay_y < 0) return 0;
     if (out) { out[0] = g_overlay_x; out[1] = g_overlay_y;
                out[2] = v.w; out[3] = v.h; }
     return 1;
 }
 
 extern "C" void* ktui_comp_overlay_root(void) {
-    if (g_overlay_view < 1 || g_overlay_view > kMaxViews) return nullptr;
-    View& v = g_views[g_overlay_view - 1];
+    const int id = (g_desktop_view >= 1 && g_desktop_view <= kMaxViews)
+                   ? g_desktop_view : g_overlay_view;
+    if (id < 1 || id > kMaxViews) return nullptr;
+    View& v = g_views[id - 1];
     return v.used ? static_cast<void*>(v.root) : nullptr;
 }
 
@@ -414,6 +476,8 @@ extern "C" void ktui_comp_stats(int* out) {
     out[1] = g_overlay_view;
     out[2] = g_overlay_x;
     out[3] = g_overlay_y;
+    out[4] = g_desktop_view;
+    out[5] = g_desktop_dirty;
 }
 
 // ---- 自测：验证脏瓦片收益 + 真实像素 ----------------------------------------
