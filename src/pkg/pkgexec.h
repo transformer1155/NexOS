@@ -68,7 +68,11 @@ int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2);
  *  handlers.  A window SURVIVES its package exiting (no scheduler yet:
  *  a new run of the same package starts a fresh window set).
  * ------------------------------------------------------------------- */
-#define WINSRV_MAX_WINDOWS 8
+/* Multi-instance desktop (M-061): every package may run several times, so
+ * the window table has to hold more than the 8 it did when one package
+ * could only ever own one window.  12 = 8 windows + the pinned/taskbar
+ * headroom the shell itself opens (dialogs, About). */
+#define WINSRV_MAX_WINDOWS 12
 #define WINSRV_TITLE_MAX   64
 #define WINSRV_EVQ         16
 
@@ -117,6 +121,10 @@ int  winsrv_owner_window_count(const char* id);   // P2d: scheduler reap
  * round-robin pass per frame; PROC_EXIT (or a real exit / fault / last
  * window closed) reaps the process. */
 long pkg_sched_launch(const char* id);
+/* M-061: same, but `allow_multi` lets a package run a SECOND and further
+ * concurrent instance (separate address space, kernel stack and windows).
+ * The desktop shell sets it so every icon tap opens a new window. */
+long pkg_sched_launch_ex(const char* id, int allow_multi);
 int  pkg_sched_count(void);
 unsigned pkg_sched_ticks(void);
 int  pkg_sched_ps(void* out, int max);   /* 72 bytes per row: id+ticks+slot */

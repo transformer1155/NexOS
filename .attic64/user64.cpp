@@ -43,6 +43,25 @@
 #define PG_USER    0x4ull
 #define PG_MASK    0x000FFFFFFFFFF000ull
 #define PG_PS      0x80ull                 // 1 GiB / 2 MiB leaf
+// W^X (agent: harden64): long-mode no-execute bit in the leaf PTE.  It is
+// only ENFORCED while IA32_EFER.NXE=1 (kmain64 sets it at boot; the AP
+// trampoline sets it for the APs).  With NXE=0 bit 63 is silently ignored,
+// so a kernel that has not enabled NXE keeps working, it just loses the
+// execute-disable guarantee.  Existing kernel PTEs only ever set bits 0-2
+// (+PS/PCD in the boot tables), so enabling NXE cannot mark any kernel
+// page non-executable by accident.
+#define PG_NX      0x8000000000000000ull
+// Leaf permission policies for the user window:
+//   * CODE: P|U only -- RW cleared (ring-3 stores #PF: the W half of W^X)
+//     and NX cleared (the page is executable).  Ring-3 reads still work.
+//     Kernel-side stores through the window (the blob copy in probe64) are
+//     CPL0 writes, which bypass RW while CR0.WP=0 (the kernel never sets
+//     WP), so loading the blob still works.
+//   * DATA: P|RW|U|NX -- writable, never executable (zero-filled .bss /
+//     heap pages and the stack page).  A ring-3 instruction fetch from one
+//     of these #PFs exactly like a write to a code page does.
+#define LEAF_CODE  (PG_PRESENT | PG_USER)
+#define LEAF_DATA  (PG_PRESENT | PG_RW | PG_USER | PG_NX)
 
 #define SEL_USER_CODE 0x3B                     // 0x38 | RPL3
 #define SEL_USER_DATA 0x43                     // 0x40 | RPL3
@@ -51,6 +70,11 @@
 #define SYS64_EXIT   1
 #define SYS64_WRITE  4
 #define SYS64_GETPID 20
+#define SYS64_YIELD  21
+// Process syscalls (procsys64):
+#define SYS64_FORK   50
+#define SYS64_WAIT   51
+#define SYS64_EXEC   52
 
 // ---------------------------------------------------------------------
 //  Self-contained COM1 output
@@ -211,8 +235,12 @@ static uint64_t* next_level(uint64_t* tbl, int idx, uint64_t flags){
     return (uint64_t*)(tbl[idx] & 0x000FFFFFFFFFF000ull);
 }
 
-// Map one 4 KiB page inside the user subtree rooted at `root`.
-static int map_in(uint64_t* root, uint64_t va, uint64_t pa){
+// Map one 4 KiB page inside the user subtree rooted at `root`.  `leaf` is
+// the leaf-PTE permission set (LEAF_CODE / LEAF_DATA, W^X policy).  The
+// INTERMEDIATE levels stay P|RW|U on purpose: NX and RW on a non-leaf entry
+// would apply to the whole subtree below it, and code/data pages share
+// those tables.
+static int map_in(uint64_t* root, uint64_t va, uint64_t pa, uint64_t leaf){
     uint64_t f = PG_PRESENT | PG_RW | PG_USER;
     uint64_t* pdpt = next_level(root, (int)((va >> 39) & 511), f);
     if (!pdpt) return -1;
@@ -220,9 +248,7 @@ static int map_in(uint64_t* root, uint64_t va, uint64_t pa){
     if (!pd) return -1;
     uint64_t* pt = next_level(pd, (int)((va >> 21) & 511), f);
     if (!pt) return -1;
-    pt[(va >> 12) & 511] = pa | PG_PRESENT | PG_RW | PG_USER;
-    // Drop any stale translation for THIS page now, so the caller's very
-    // next store to `va` cannot land in the frame this PTE just replaced.
+    pt[(va >> 12) & 511] = pa | leaf;
     __asm__ __volatile__("invlpg (%0)" :: "r"(va) : "memory");
     return 0;
 }
@@ -363,6 +389,123 @@ static void space_destroy(USpace* s){
 }
 
 // ---------------------------------------------------------------------
+//  Fork support: deep-copy a USpace (page tables + data pages).
+//  Returns 0 on success, -1 on OOM.  Both src and dst must be valid
+//  USpace objects (src already populated, dst zeroed).  The copy runs
+//  with dst CR3 active so writes land in the new address space.
+// ---------------------------------------------------------------------
+static int space_copy(USpace* dst, USpace* src){
+    if (!dst || !src) return -1;
+    if (!src->pml4) return -1;
+    if (space_create(dst) != 0) return -1;
+
+    const uint64_t kernel_cr3 = u64_cr3();
+    space_switch(dst->cr3);
+
+    // Walk src's user subtree (PML4[1]) and replicate every present leaf.
+    // We must preserve the exact leaf PTE flags (W^X: LEAF_CODE vs LEAF_DATA)
+    // so that code pages stay executable and data pages stay NX.
+    uint64_t src_e = src->pml4[1];
+    if ((src_e & PG_PRESENT) && !(src_e & PG_PS)){
+        uint64_t* src_pdpt = (uint64_t*)(src_e & PG_MASK);
+        uint64_t* dst_pdpt = next_level(dst->pml4, 1, PG_PRESENT | PG_RW | PG_USER);
+        if (!dst_pdpt){ space_switch(kernel_cr3); space_destroy(dst); return -1; }
+
+        for (int i = 0; i < 512; i++){
+            uint64_t src_e1 = src_pdpt[i];
+            if (!(src_e1 & PG_PRESENT)) continue;
+            if (src_e1 & PG_PS){ space_switch(kernel_cr3); space_destroy(dst); return -1; } // no 2MiB in user window
+
+            uint64_t* src_pd = (uint64_t*)(src_e1 & PG_MASK);
+            uint64_t* dst_pd = next_level(dst_pdpt, i, PG_PRESENT | PG_RW | PG_USER);
+            if (!dst_pd){ space_switch(kernel_cr3); space_destroy(dst); return -1; }
+
+            for (int j = 0; j < 512; j++){
+                uint64_t src_e2 = src_pd[j];
+                if (!(src_e2 & PG_PRESENT)) continue;
+                if (src_e2 & PG_PS){ space_switch(kernel_cr3); space_destroy(dst); return -1; }
+
+                uint64_t* src_pt = (uint64_t*)(src_e2 & PG_MASK);
+                uint64_t* dst_pt = next_level(dst_pd, j, PG_PRESENT | PG_RW | PG_USER);
+                if (!dst_pt){ space_switch(kernel_cr3); space_destroy(dst); return -1; }
+
+                for (int k = 0; k < 512; k++){
+                    uint64_t src_e3 = src_pt[k];
+                    if (!(src_e3 & PG_PRESENT)) continue;
+                    if (src_e3 & PG_PS){ space_switch(kernel_cr3); space_destroy(dst); return -1; }
+
+                    uint64_t src_pa = src_e3 & PG_MASK;
+                    uint64_t leaf_flags = src_e3 & 0xFFFull;  // preserve W^X flags
+
+                    // Check if page content is all zeros (zero page / .bss / heap)
+                    // If so, leave child PTE not-present; demand paging will zero-fill on first access.
+                    uint8_t* src_ptr = (uint8_t*)(uintptr_t)src_pa;
+                    bool is_zero_page = true;
+                    for (int b = 0; b < 4096; b++){
+                        if (src_ptr[b] != 0){ is_zero_page = false; break; }
+                    }
+
+                    if (is_zero_page){
+                        // Zero page: leave child PTE not-present (0).
+                        // First access will #PF -> paging64_page_fault -> zero-fill with LEAF_DATA.
+                        uint64_t* dst_pt = next_level(dst_pd, j, PG_PRESENT | PG_RW | PG_USER);
+                        if (!dst_pt){ space_switch(kernel_cr3); space_destroy(dst); return -1; }
+                        dst_pt[k] = 0;  // not present
+                        continue;
+                    }
+
+                    // Mask leaf_flags to permission bits only (drop A/D/PAT bits)
+                    uint64_t perm_flags = leaf_flags & 0xFFFull;
+
+                    // Non-zero page: allocate fresh frame and copy
+                    uint64_t dst_pa = alloc_low_frame();
+                    if (!dst_pa){ space_switch(kernel_cr3); space_destroy(dst); return -1; }
+
+                    // Map in the child's page tables with permission flags only
+                    uint64_t page_va = USER_BASE64 | (((uint64_t)i << 30) | ((uint64_t)j << 21) | ((uint64_t)k << 12));
+                    if (map_in(dst->pml4, page_va, dst_pa, perm_flags) != 0){
+                        pmm_free_page((uint32_t)dst_pa);
+                        space_switch(kernel_cr3); space_destroy(dst); return -1;
+                    }
+
+                    // Copy page content via identity mapping (CPL0 writes bypass RW)
+                    uint8_t* dst_ptr = (uint8_t*)(uintptr_t)dst_pa;
+                    for (int b = 0; b < 4096; b++) dst_ptr[b] = src_ptr[b];
+                }
+            }
+        }
+    }
+
+    // Also copy the stack page (USER_STACK_VA)
+    // It's always LEAF_DATA. Check if present in src and replicate.
+    if (mapped_in(src->pml4, USER_STACK_VA)){
+        uint64_t src_pa = 0;
+        // Walk to get the PA
+        uint64_t e = src->pml4[1];
+        uint64_t* pdpt = (uint64_t*)(e & PG_MASK);
+        e = pdpt[(USER_STACK_VA >> 30) & 511];
+        uint64_t* pd = (uint64_t*)(e & PG_MASK);
+        e = pd[(USER_STACK_VA >> 21) & 511];
+        uint64_t* pt = (uint64_t*)(e & PG_MASK);
+        src_pa = pt[(USER_STACK_VA >> 12) & 511] & PG_MASK;
+
+        uint64_t dst_pa = alloc_low_frame();
+        if (!dst_pa){ space_switch(kernel_cr3); space_destroy(dst); return -1; }
+        if (map_in(dst->pml4, USER_STACK_VA, dst_pa, LEAF_DATA) != 0){
+            pmm_free_page((uint32_t)dst_pa);
+            space_switch(kernel_cr3); space_destroy(dst); return -1;
+        }
+        uint8_t* src_ptr = (uint8_t*)(uintptr_t)src_pa;
+        uint8_t* dst_ptr = (uint8_t*)(uintptr_t)dst_pa;
+        for (int b = 0; b < 4096; b++) dst_ptr[b] = src_ptr[b];
+    }
+
+    space_switch(kernel_cr3);
+    tlb_flush_all();
+    return 0;
+}
+
+// ---------------------------------------------------------------------
 //  Lazy init: TSS.RSP0 (the ring-transition kernel stack), now PER CPU.
 // ---------------------------------------------------------------------
 static uint64_t g_kstack_top[MAX_CPUS];       // default RSP0 stack per CPU
@@ -485,6 +628,22 @@ struct Sys64Regs {                    // built by sys64_entry (entry64.asm)
     uint64_t rip, cs, rflags, rsp, ss; // CPU frame (informational)
 };
 
+// ---------------------------------------------------------------------
+//  Resident process table (procsys64 fork/wait support).
+//  Must be declared before sys64_dispatch because the fork/wait syscalls
+//  access these variables directly.
+// ---------------------------------------------------------------------
+#define RES_MAX 12
+static USpace g_res_sp[RES_MAX];
+static int    g_res_live[RES_MAX];
+static int    g_res_exit_code[RES_MAX];
+static uint8_t g_res_state[RES_MAX];  // 0=free, 1=live, 2=exited, 3=reaped
+
+// Forward declarations for syscalls
+extern "C" int user64_res_alloc(void);
+extern "C" void user64_res_free(int slot);
+extern "C" long user64_res_tick(int slot);
+
 extern "C" void sys64_dispatch(Sys64Regs* r){
     const int cpu = u64_cpu();   // syscall unwinds THIS CPU's exec stack
     switch (r->rax){
@@ -562,6 +721,154 @@ extern "C" void sys64_dispatch(Sys64Regs* r){
         r->rax = 4242;                  // stable marker value for tests
         return;
 
+    case SYS64_YIELD:
+        // Explicit yield from a ring-3 process.  In preemptive mode this
+        // immediately gives up the rest of the time slice; in cooperative
+        // mode it returns -2 so the scheduler treats it as a yield.
+        longjmp64_asm(&g_uctx[u64_cpu()][g_uctx_sp[u64_cpu()] - 1], 2);
+        /* not reached */
+
+    case SYS64_FORK: {
+        // Fork (Phase 1 serial execution model):
+        // 1. Allocate child slot and copy CURRENT address space (page tables + data).
+        // 2. Allocate a kernel stack for the child.
+        // 3. Copy parent's Sys64Regs (on TSS.RSP0 stack) to child's kernel stack, set rax=0.
+        // 4. Push a setjmp context for the child into g_uctx.
+        // 5. Switch to child CR3 and child RSP0, then iretq to user mode with child's regs.
+        // 6. Child runs to completion; its SYS_EXIT longjmps back to our setjmp (v=1).
+        // 7. We capture child's exit code, restore parent CR3/RSP0, return child_slot to parent.
+        const int cpu = u64_cpu();
+        int child_slot = user64_res_alloc();
+        if (child_slot < 0){
+            r->rax = (uint64_t)-12;  // -ENOMEM
+            return;
+        }
+        uint64_t cur_cr3 = u64_cr3();
+        uint64_t* cur_pml4 = (uint64_t*)(cur_cr3 & PG_MASK);
+        // Create a temporary USpace pointing to current PML4 for copying
+        USpace tmp_src = { cur_pml4, cur_cr3 };
+        if (space_copy(&g_res_sp[child_slot], &tmp_src) != 0){
+            user64_res_free(child_slot);
+            r->rax = (uint64_t)-12;  // -ENOMEM
+            return;
+        }
+        // Allocate child kernel stack
+        uint64_t child_kstack = u64_alloc_kstack();
+        if (!child_kstack){
+            user64_res_free(child_slot);
+            r->rax = (uint64_t)-12;
+            return;
+        }
+        // Copy parent's Sys64Regs to child stack, set rax=0 (child return value)
+        Sys64Regs* child_regs = (Sys64Regs*)(child_kstack - sizeof(Sys64Regs));
+        *child_regs = *r;
+        child_regs->rax = 0;
+        // Push a setjmp frame for child into g_uctx
+        if (g_uctx_sp[cpu] >= UCTX_MAX){
+            pmm_free_page((uint32_t)(child_kstack & PG_MASK));
+            user64_res_free(child_slot);
+            r->rax = (uint64_t)-11;  // -EAGAIN (nesting overflow)
+            return;
+        }
+        UCtx child_uctx;
+        int v = setjmp64_asm(&child_uctx);
+        if (v == 0){
+            // First time: install child's uctx, switch to child CR3/RSP0, iretq to user mode
+            g_uctx[cpu][g_uctx_sp[cpu]] = child_uctx;
+            g_uctx_sp[cpu]++;
+            u64_serial("[fork] switching to child CR3\n");
+            space_switch(g_res_sp[child_slot].cr3);
+            user64_set_tss_rsp0(child_kstack);
+            // The user iret frame is on the KERNEL stack ABOVE Sys64Regs (at r+160).
+            // Sys64Regs layout: r15..rax (15 regs = 120 bytes), then CPU frame space (5 regs = 40 bytes).
+            // The CPU's actual iret frame is at &r->r15 + 15 = r + 120 bytes.
+            uint64_t* iret_src = (uint64_t*)((uint8_t*)r + sizeof(Sys64Regs) - 40);
+            uint64_t user_ss  = iret_src[0];
+            uint64_t user_rsp = iret_src[1];
+            uint64_t user_rflags = iret_src[2];
+            uint64_t user_cs  = iret_src[3];
+            uint64_t user_rip = iret_src[4];
+            // Build child stack frame on child_kstack:
+            // [high addr] iret frame: ss, rsp, rflags, cs, rip
+            //              Sys64Regs: r15..rax (15 regs)
+            // [low addr]  rsp points here (child_regs_stack)
+            uint64_t* iret_frame = (uint64_t*)(child_kstack - 40);  // 5*8=40
+            iret_frame[0] = user_ss;
+            iret_frame[1] = user_rsp;
+            iret_frame[2] = user_rflags | 0x2;  // ensure reserved bit 1
+            iret_frame[3] = user_cs;
+            iret_frame[4] = user_rip;
+            // child_regs just below iret_frame
+            Sys64Regs* child_regs_stack = (Sys64Regs*)((uint8_t*)iret_frame - sizeof(Sys64Regs));
+            *child_regs_stack = *r;  // copy all regs including kernel ones (child will use user iret frame)
+            child_regs_stack->rax = 0;  // fork returns 0 in child
+            // Switch to child stack and iretq
+            __asm__ __volatile__(
+                "mov %0, %%rsp\n"        // rsp = child_regs_stack
+                "popq %%r15\n"
+                "popq %%r14\n"
+                "popq %%r13\n"
+                "popq %%r12\n"
+                "popq %%r11\n"
+                "popq %%r10\n"
+                "popq %%r9\n"
+                "popq %%r8\n"
+                "popq %%rdi\n"
+                "popq %%rsi\n"
+                "popq %%rbp\n"
+                "popq %%rbx\n"
+                "popq %%rdx\n"
+                "popq %%rcx\n"
+                "popq %%rax\n"
+                "iretq\n"
+                :: "r"(child_regs_stack)
+                : "memory");
+            __builtin_unreachable();
+        }
+        // v == 1: child SYS_EXIT longjmp'd back here
+        // g_exit_code[cpu] holds child's exit code
+        g_res_exit_code[child_slot] = (int)g_exit_code[cpu];
+        g_res_state[child_slot] = 2;  // exited, waitable
+        // Restore parent CR3 and RSP0
+        space_switch(cur_cr3);
+        user64_set_tss_rsp0(*(uint64_t*)(gdt64_tss + cpu * USER64_TSS_STRIDE + 4));
+        g_uctx_sp[cpu]--;  // pop child's uctx
+        // Free child's kernel stack
+        pmm_free_page((uint32_t)(child_kstack & PG_MASK));
+        // Parent returns child slot (>0)
+        r->rax = (uint64_t)child_slot;
+        return;
+    }
+
+    case SYS64_WAIT: {
+        // wait(slot): if child already exited (state 2), return exit code immediately.
+        // Encoding: low 32 bits = exit code (sign-extended), high 32 bits = state.
+        uint64_t slot = r->rdi;
+        if (slot >= (uint64_t)RES_MAX || !g_res_live[slot]){
+            r->rax = (uint64_t)-10;  // -ECHILD
+            return;
+        }
+        if (g_res_state[slot] != 2){
+            // Child not yet exited (should not happen in serial model)
+            r->rax = (uint64_t)0xFFFFFFFFFFFFFFFFull;
+            return;
+        }
+        int code = g_res_exit_code[slot];
+        uint64_t state = (uint64_t)g_res_state[slot];
+        u64_serial("\n");
+        r->rax = (state << 32) | (uint64_t)(uint32_t)code;
+        // Reap the slot
+        user64_res_free((int)slot);
+        return;
+    }
+
+    case SYS64_EXEC: {
+        // exec(path): replace current process image with new blob from SFS.
+        // Phase 1: not implemented, return -ENOSYS.
+        r->rax = (uint64_t)-38;  // -ENOSYS
+        return;
+    }
+
     default:
         // ---- Package segment (0x0100-0x01FF): dispatched to pkgexec ----
         if (r->rax >= 0x0100 && r->rax < 0x0200){
@@ -596,8 +903,7 @@ extern "C" void user64_fault_exit(uint32_t vec){
 // NEX_SYS_PROC_EXIT (P2d): cooperative exit of a RESIDENT process with a
 // payload-chosen code.  Same unwind as a real SYS_EXIT -- the scheduler
 // reaps the slot when the tick returns anything but the yield sentinel.
-__attribute__((noreturn))
-extern "C" void user64_exit_request(long code){
+extern "C" __attribute__((noreturn)) void user64_exit_request(long code){
     const int cpu = u64_cpu();
     g_exit_code[cpu] = code;
     longjmp64_asm(&g_uctx[cpu][g_uctx_sp[cpu] - 1], 1);
@@ -646,6 +952,62 @@ extern "C" long user64_exec(uint64_t entry, uint64_t stack_top){
 }
 
 // ---------------------------------------------------------------------
+//  NXB2 trailer parsing (shared by probe64_run and user64_res_map)
+// ---------------------------------------------------------------------
+//  tools/pkg/payload_pages.py appends a trailer to every package
+//  payload:
+//    legacy  (8 B) : magic u32 | window_bytes u32
+//    current (12 B): magic u32 | window_bytes u32 | code_bytes u32
+//  window_bytes = ELF window size (code + .data + .bss) page-rounded;
+//  code_bytes   = offset where the executable sections end (NOT rounded).
+//
+//  The W^X policy maps blob FILE pages RX and the zero-filled tail
+//  (.bss/heap) RW+NX.  With only the file size to go on, file-backed
+//  .data landed in an RX page and any payload writing a global died
+//  with #PF err=7 (observed: hello_win, rc=0xF00E at cr2=0x80000002EC0
+//  -- "a user fault escaped" in test_pkgexec).  code_bytes splits the
+//  file: pages below it stay CODE, everything above (.rodata tail,
+//  .data) becomes DATA.  Raw fixtures without a trailer keep the old
+//  all-file-pages-CODE behaviour.
+// ---------------------------------------------------------------------
+static void parse_nxb2(const uint8_t* sbuf, uint64_t n,
+                       uint64_t* win_out, uint64_t* code_bytes_out){
+    // Defaults = no trailer: map the file, all of it CODE (RX).
+    *win_out = n;
+    *code_bytes_out = n;
+    if (n < 12) return;
+
+    // Current 12-byte form first.
+    const uint8_t* t = sbuf + n - 12;
+    uint32_t m = (uint32_t)t[0] | ((uint32_t)t[1] << 8) |
+                 ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
+    if (m == 0x3242584Eull){                            // "NXB2"
+        uint32_t w = (uint32_t)t[4] | ((uint32_t)t[5] << 8) |
+                     ((uint32_t)t[6] << 16) | ((uint32_t)t[7] << 24);
+        uint32_t c = (uint32_t)t[8] | ((uint32_t)t[9] << 8) |
+                     ((uint32_t)t[10] << 16) | ((uint32_t)t[11] << 24);
+        if (w >= n - 12 && w <= (uint32_t)(USER_STACK_VA - USER_BASE64)){
+            *win_out = w;
+            *code_bytes_out = (c <= w) ? c : w;
+        }
+        return;
+    }
+
+    // Legacy 8-byte form: magic + window_bytes, no code_bytes.
+    if (n >= 12){
+        const uint8_t* t8 = sbuf + n - 8;
+        uint32_t m8 = (uint32_t)t8[0] | ((uint32_t)t8[1] << 8) |
+                      ((uint32_t)t8[2] << 16) | ((uint32_t)t8[3] << 24);
+        if (m8 == 0x3242584Eull){
+            uint32_t w8 = (uint32_t)t8[4] | ((uint32_t)t8[5] << 8) |
+                          ((uint32_t)t8[6] << 16) | ((uint32_t)t8[7] << 24);
+            if (w8 >= n && w8 <= (uint32_t)(USER_STACK_VA - USER_BASE64))
+                *win_out = w8;                          // code stays = n
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 //  Shell command:  probe64 <sfs-file>
 // ---------------------------------------------------------------------
 //  Loads a flat 64-bit blob from SFS into the user window, maps its
@@ -690,6 +1052,14 @@ static long probe64_run(const char* name){
         return -14;
     }
 
+    // W^X code/data split point (see parse_nxb2 above): pages below
+    // code_pages are CODE (RX), pages above are DATA (RW+NX).  Raw
+    // fixtures without an NXB2 12-byte trailer keep the old
+    // every-file-page-is-CODE behaviour (code_bytes defaults to n).
+    uint64_t nxb_win = 0, code_bytes = 0;
+    parse_nxb2(buf, (uint64_t)n, &nxb_win, &code_bytes);
+    const uint64_t code_pages = (code_bytes + 4095) / 4096;
+
     // ---- give this run its OWN address space -------------------------
     // The payload no longer shares the kernel CR3 with every other run, so
     // whatever it maps dies with it and nothing it leaves behind is
@@ -717,7 +1087,13 @@ static long probe64_run(const char* name){
         for (uint64_t i = 0; i < win_pages; i++){
             uint64_t pa = alloc_low_frame();
             if (!pa) break;                 //失控保护: partial heap is
-            if (map_in(sp.pml4, USER_BASE64 + i * 4096, pa) != 0) break;
+            // W^X split: executable pages are CODE (RX); the file's
+            // data tail (.rodata tail, .data) and the zero-filled
+            // window above the file (.bss / heap) are DATA (RW+NX).
+            // The split point comes from the NXB2 code_bytes field
+            // (payload_pages.py) so file-backed globals stay writable.
+            uint64_t leaf = (i < code_pages) ? LEAF_CODE : LEAF_DATA;
+            if (map_in(sp.pml4, USER_BASE64 + i * 4096, pa, leaf) != 0) break;
             uint8_t* dst = (uint8_t*)(USER_BASE64 + i * 4096);
             for (int k = 0; k < 4096; k++)
                 dst[k] = ((uint64_t)(i * 4096 + k) < (uint64_t)n) ? buf[i * 4096 + k] : 0;
@@ -734,7 +1110,7 @@ static long probe64_run(const char* name){
     }
     // One stack page at the top of the window.
     uint64_t spa = alloc_low_frame();
-    if (!spa || map_in(sp.pml4, USER_STACK_VA, spa) != 0){
+    if (!spa || map_in(sp.pml4, USER_STACK_VA, spa, LEAF_DATA) != 0){
         u64_serial("[probe64] stack map failed\n");
         space_switch(kernel_cr3); space_destroy(&sp);
         return -18;
@@ -767,6 +1143,145 @@ static long probe64_run(const char* name){
 
 extern "C" void cmd_probe64(const char* name){ (void)probe64_run(name); }
 
+// ---------------------------------------------------------------------
+//  probe64p <sfs-file> <pages>  — demand-paging test variant
+// ---------------------------------------------------------------------
+//  Same as probe64 but maps ONLY the first <pages> pages of the user
+//  window (plus the stack page).  Pages beyond that are left unmapped,
+//  so a user-mode access beyond <pages> triggers #PF -> demand fill.
+//  This is the minimal change to create a demand-paging opportunity
+//  without altering the existing probe64 contract (used by ring64ok,
+//  badptr64_*, etc.).
+// ---------------------------------------------------------------------
+static long probe64p_run(const char* name, uint64_t max_mapped_pages){
+    user64_init();
+
+    if (!name || !name[0]){
+        u64_serial("[probe64p] usage: probe64p <sfs-file> <pages>\n");
+        return -11;
+    }
+    if (max_mapped_pages == 0 || max_mapped_pages > 511){
+        u64_serial("[probe64p] <pages> must be 1..511\n");
+        return -12;
+    }
+
+    uint8_t* buf = (uint8_t*)kmalloc(BLOB_MAX);
+    if (!buf){
+        u64_serial("[probe64p] no memory for load buffer\n");
+        return -13;
+    }
+    int n = kern_fs_read(name, buf, (int)BLOB_MAX);
+    if (n <= 0){
+        u64_serial("[probe64p] file not found in SFS: ");
+        u64_serial(name);
+        u64_serial("\n");
+        return -14;
+    }
+    u64_serial("[probe64p] loaded ");
+    u64_serial(name);
+    u64_serial(" bytes=");
+    u64_dec((uint64_t)n);
+    u64_serial("\n");
+
+    uint64_t blob_pages = ((uint64_t)n + 4095) / 4096;
+    if (blob_pages > max_mapped_pages){
+        u64_serial("[probe64p] blob needs "); u64_dec(blob_pages);
+        u64_serial(" pages but max_mapped="); u64_dec(max_mapped_pages); u64_serial("\n");
+        return -15;
+    }
+
+    USpace sp;
+    if (space_create(&sp) != 0){
+        u64_serial("[probe64p] out of memory for a private address space\n");
+        return -16;
+    }
+    const uint64_t kernel_cr3 = u64_cr3();
+    space_switch(sp.cr3);
+
+    // Map ONLY the first max_mapped_pages pages (plus stack page).
+    // Zero-fill the rest up to max_mapped_pages.
+    // W^X (agent: harden64): file-backed pages are CODE (RX), the zeroed
+    // tail is DATA (RW+NX).  Code pages are always eagerly mapped here
+    // (blob_pages <= max_mapped_pages is enforced above), so the demand
+    // fill only ever serves DATA pages -- paging64.cpp's zero-fill path
+    // maps RW|U|NX, which keeps the policy consistent end to end.
+    uint64_t mapped = 0;
+    for (uint64_t i = 0; i < max_mapped_pages; i++){
+        uint64_t pa = alloc_low_frame();
+        if (!pa) break;
+        uint64_t leaf = ((uint64_t)i * 4096 < (uint64_t)n)
+                            ? LEAF_CODE : LEAF_DATA;
+        if (map_in(sp.pml4, USER_BASE64 + i * 4096, pa, leaf) != 0) break;
+        uint8_t* dst = (uint8_t*)(USER_BASE64 + i * 4096);
+        for (int k = 0; k < 4096; k++)
+            dst[k] = ((uint64_t)(i * 4096 + k) < (uint64_t)n) ? buf[i * 4096 + k] : 0;
+        mapped++;
+    }
+    if (mapped < blob_pages){
+        u64_serial("[probe64p] out of low frames\n");
+        space_switch(kernel_cr3); space_destroy(&sp);
+        return -17;
+    }
+    u64_serial("[probe64p] window pages mapped=");
+    u64_dec(mapped);
+    u64_serial(" (demand-fill beyond this)\n");
+
+    // One stack page at the top of the window (DATA: RW+NX under W^X).
+    uint64_t spa = alloc_low_frame();
+    if (!spa || map_in(sp.pml4, USER_STACK_VA, spa, LEAF_DATA) != 0){
+        u64_serial("[probe64p] stack map failed\n");
+        space_switch(kernel_cr3); space_destroy(&sp);
+        return -18;
+    }
+    for (int k = 0; k < 4096; k++) ((uint8_t*)USER_STACK_VA)[k] = 0;
+    tlb_flush_all();
+
+    u64_serial("[probe64p] exec entry=");
+    u64_hex(USER_BASE64);
+    u64_serial(" stack=");
+    u64_hex(USER_STACK_TOP);
+    u64_serial(" cr3=");
+    u64_hex(sp.cr3);
+    u64_serial("\n");
+
+    long rc = user64_exec(USER_BASE64, USER_STACK_TOP);
+
+    space_switch(kernel_cr3);
+
+    u64_serial("[probe64p] returned rc=");
+    u64_hex((uint64_t)rc);
+    u64_serial("\n");
+
+    space_destroy(&sp);
+    tlb_flush_all();
+    return rc;
+}
+
+// Shell command: probe64p <blob> <pages>
+extern "C" void cmd_probe64p(const char* args){
+    char name[64] = {0};
+    char pages_str[16] = {0};
+    int i = 0;
+    while (args[i] && args[i] == ' ') i++;
+    int j = 0;
+    while (args[i] && args[i] != ' ' && j < 63){ name[j++] = args[i++]; }
+    name[j] = 0;
+    while (args[i] && args[i] == ' ') i++;
+    j = 0;
+    while (args[i] && args[i] != ' ' && j < 15){ pages_str[j++] = args[i++]; }
+    pages_str[j] = 0;
+
+    uint64_t pages = 0;
+    if (pages_str[0]){
+        char* end = pages_str;
+        while (*end >= '0' && *end <= '9'){
+            pages = pages * 10 + (*end - '0');
+            end++;
+        }
+    }
+    (void)probe64p_run(name, pages);
+}
+
 // Package-side entry (M-021 request #2): same trip through the Stage 22
 // gate, but the caller gets the exit code.  pkgexec_run() forwards it so
 // `pkgs run` prints what the payload actually returned.
@@ -788,16 +1303,23 @@ extern "C" long user64_run_blob(const char* name){ return probe64_run(name); }
 //  the shell became slot 0.  Same mapping contract as probe64_run:
 //  whole 2 MiB window mapped (blob at the base, zeroed .bss/heap above
 //  it), one stack page on top.
-#define RES_MAX 4
-static USpace g_res_sp[RES_MAX];
-static int    g_res_live[RES_MAX];
+//  M-061: a package may run several instances, so the resident table is
+//  sized for the scheduler's slot count (SCHED_MAX 8) plus slot 0 (shell)
+//  plus headroom for a one-shot foreground probe.  Each slot is a 2 MiB
+//  user window (see space_create) backed by lazily mapped pages.
+// procsys64: fork/wait support - exit code + state per resident slot.
+// State: 0=free, 1=live (running/scheduled), 2=exited (waitable), 3=reaped.
+// (table declarations are above sys64_dispatch)
 
 extern "C" int user64_res_alloc(void){
     user64_init();                      // idempotent (TSS.RSP0)
-    for (int i = 0; i < RES_MAX; i++){
+    // Slot 0 is reserved for the desktop shell; fork children start from 1.
+    for (int i = 1; i < RES_MAX; i++){
         if (g_res_live[i]) continue;
         if (space_create(&g_res_sp[i]) != 0) return -1;
         g_res_live[i] = 1;
+        g_res_state[i] = 1;  // live
+        g_res_exit_code[i] = 0;
         return i;
     }
     u64_serial("[res64] no free resident slot\n");
@@ -833,30 +1355,28 @@ extern "C" int user64_res_map(int slot, const char* name){
     // How much of the window does this payload need?  The flat blob only
     // contains the file-backed LOAD bytes -- .bss is filesz==0 in the ELF
     // and dropped by objcopy, yet the payload expects it mapped and
-    // zeroed (static buffers live there).  The build appends an 8-byte
-    // "NXB2" trailer (magic u32 + window_bytes u32, tools/pkg/
-    // payload_pages.py) carrying the ELF window size; with it we map
+    // zeroed (static buffers live there).  The build appends an NXB2
+    // trailer (8-byte legacy: magic + window_bytes; 12-byte current:
+    // + code_bytes -- see parse_nxb2 above, tools/pkg/payload_pages.py)
+    // carrying the ELF window size; with it we map
     // exactly code+bss (+ the stack page) instead of the whole 2 MiB
     // window, which exhausted the sub-32-MiB frame pool at the third
     // scheduler slot.  No trailer (legacy fixtures) -> file size only.
     uint64_t win_bytes = (uint64_t)n;
-    if (n > 8){
-        const uint8_t* t = sbuf + n - 8;
-        uint32_t magic      = (uint32_t)t[0] | ((uint32_t)t[1] << 8) |
-                              ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
-        uint32_t trailer_sz = (uint32_t)t[4] | ((uint32_t)t[5] << 8) |
-                              ((uint32_t)t[6] << 16) | ((uint32_t)t[7] << 24);
-        if (magic == 0x3242584Eull && trailer_sz >= (uint32_t)n &&   // "NXB2"
-            trailer_sz <= (uint32_t)(USER_STACK_VA - USER_BASE64)){
-            win_bytes = trailer_sz;
-        }
-    }
+    uint64_t code_bytes = (uint64_t)n;      // no trailer -> all file pages CODE
+    parse_nxb2(sbuf, (uint64_t)n, &win_bytes, &code_bytes);
     uint64_t pages = ((uint64_t)win_bytes + 4095) / 4096;
     uint64_t mapped = 0;
     for (uint64_t i = 0; i < pages; i++){
         uint64_t pa = alloc_low_frame();
         if (!pa) break;
-        if (map_in(g_res_sp[slot].pml4, USER_BASE64 + i * 4096, pa) != 0) break;
+        // Same W^X policy as probe64: executable pages are CODE (RX),
+        // the file's data tail and the zero-filled NXB2 window
+        // (.bss/heap) are DATA (RW+NX).  The split point comes from the
+        // NXB2 code_bytes field so file-backed globals stay writable.
+        const uint64_t code_pages = (code_bytes + 4095) / 4096;
+        uint64_t leaf = (i < code_pages) ? LEAF_CODE : LEAF_DATA;
+        if (map_in(g_res_sp[slot].pml4, USER_BASE64 + i * 4096, pa, leaf) != 0) break;
         uint8_t* dst = (uint8_t*)(USER_BASE64 + i * 4096);
         for (int k = 0; k < 4096; k++)
             dst[k] = ((uint64_t)(i * 4096 + k) < (uint64_t)n) ? sbuf[i * 4096 + k] : 0;
@@ -864,7 +1384,7 @@ extern "C" int user64_res_map(int slot, const char* name){
     }
     uint64_t spa = (mapped >= pages) ? alloc_low_frame() : 0;
     if (mapped < pages || !spa ||
-        map_in(g_res_sp[slot].pml4, USER_STACK_VA, spa) != 0){
+        map_in(g_res_sp[slot].pml4, USER_STACK_VA, spa, LEAF_DATA) != 0){
         u64_serial("[res64] window map failed\n");
         space_switch(kernel_cr3);
         tlb_flush_all();
@@ -898,6 +1418,8 @@ extern "C" void user64_res_free(int slot){
     space_destroy(&g_res_sp[slot]);
     tlb_flush_all();
     g_res_live[slot] = 0;
+    g_res_state[slot] = 0;
+    g_res_exit_code[slot] = 0;
 }
 
 extern "C" int user64_res_live(int slot){
@@ -948,7 +1470,8 @@ extern "C" void cmd_ringspace(const char*){
     uint64_t pa = alloc_low_frame();
     if (!pa){ u64_serial("[ringspace] frame alloc failed\n"); space_destroy(&b); space_destroy(&a); return; }
 
-    int mapA = (map_in(a.pml4, va, pa) == 0);
+    // The magic page is plain DATA (RW+NX): nothing executes from it.
+    int mapA = (map_in(a.pml4, va, pa, LEAF_DATA) == 0);
     int inA  = mapped_in(a.pml4, va);
     int inB  = mapped_in(b.pml4, va);
     int kshared   = (a.pml4[0] == b.pml4[0]) && (a.pml4[0] != 0);

@@ -238,19 +238,60 @@ section .text
 global isr_common
 global isr_stub_0
 isr_common:
-    mov rdi, [rsp + 0]             ; intno
-    mov rsi, [rsp + 8]             ; errcode
-    mov rdx, [rsp + 16]            ; rip
-    mov rcx, [rsp + 24]            ; cs
-    mov r8,  [rsp + 32]            ; rflags
+    ; Save every GP register so a handled #PF can iretq back to the faulting
+    ; instruction with the interrupted context intact.  The legacy path
+    ; never returns, so these were not needed before demand paging.
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    ; frame now at rsp + 15*8 = rsp+120:
+    ;   [intno, errcode, rip, cs, rflags, rsp, ss]
+    mov rdi, [rsp + 120]           ; intno
+    mov rsi, [rsp + 128]           ; errcode
+    mov rdx, [rsp + 136]           ; rip
+    mov rcx, [rsp + 144]           ; cs
+    mov r8,  [rsp + 152]           ; rflags
     mov rax, cr2
     mov r9,  rax                   ; cr2
     call fault_common
-    ; fault_common never returns (it halts).  If it does, halt hard.
+    ; fault_common returns 0 when it resolved a #PF (via paging64) and the
+    ; faulting instruction must be retried; any other value is fatal.
+    test eax, eax
+    jz .resume
 .halt:
     cli
     hlt
     jmp .halt
+.resume:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16                    ; drop intno + errcode -> [rip,cs,flags,rsp,ss]
+    iretq
 
 section .data
 align 8

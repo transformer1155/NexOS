@@ -161,6 +161,47 @@ extern "C" int enter_user(uint32_t entry, uint32_t stack_top){
 extern "C" void sys_dispatch(SysRegs* r){
     // ----- ring-3 user process -----
     if (g_current && g_current->ring == 3){
+        // Check capabilities before processing any syscall.
+        // Each syscall requires specific capability bits.
+        bool caps_ok = true;
+
+        switch (r->eax){
+            case SYS_EXIT:
+                caps_ok = caps_check(NEX_CAP_SYS_EXIT);
+                break;
+            case SYS_READ:
+                caps_ok = caps_check(NEX_CAP_SYS_READ);
+                break;
+            case SYS_WRITE:
+                caps_ok = caps_check(NEX_CAP_SYS_WRITE);
+                break;
+            case SYS_OPEN:
+                caps_ok = caps_check(NEX_CAP_SYS_READ); // read capability for opening
+                break;
+            case SYS_BRK:
+                caps_ok = caps_check(NEX_CAP_SYS_BRK);
+                break;
+            default:
+                // Unknown syscalls require no specific capability but are still denied
+                // if the process doesn't have general syscall rights.
+                caps_ok = (g_current->caps & NEX_CAP_SYS_READ) != 0;
+                break;
+        }
+
+        if (!caps_ok) {
+            serial_puts("[usys] capability denied: pid=");
+            serial_putdec((int)g_current->pid);
+            serial_puts(" sys=");
+            serial_putdec((int)r->eax);
+            serial_puts("\n");
+            r->eax = (uint32_t)-1;    // -NEX_EPERM
+            // Log the security event
+            char msg[64];
+            snprintf_(msg, sizeof(msg), "syscall denied caps=0x%08x sys=%d", g_current->caps, r->eax);
+            audit_log(AUDIT_SYSCALL, msg);
+            return;
+        }
+
         switch (r->eax){
             case SYS_EXIT: {
                 serial_puts("[usys] exit pid=");

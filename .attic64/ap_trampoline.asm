@@ -81,9 +81,12 @@ enter64:
     mov cr3, eax
 
     ; --- set EFER.LME (MSR 0xC0000080) ---
+    ; Also set EFER.NXE (bit 11): the APs run the same user W^X policy as
+    ; the BSP (user64.cpp puts NX on data/stack PTEs).  EFER is per-CPU, so
+    ; the trampoline must arm NXE here too -- the BSP does it in kmain64.
     mov ecx, 0xC0000080
     rdmsr
-    or  eax, (1 << 8)      ; EFER.LME
+    or  eax, (1 << 8) | (1 << 11)   ; EFER.LME | EFER.NXE
     wrmsr
 
     ; --- enable paging -> long mode active ---

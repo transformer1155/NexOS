@@ -56,7 +56,7 @@ def type_line(mon, s):
     for ch in s:
         k = f"shift-{ch.lower()}" if 'A' <= ch <= 'Z' else km.get(ch, ch)
         mon.sendall(f"sendkey {k}\n".encode())
-        time.sleep(0.07)
+        time.sleep(0.12)
     mon.sendall(b"sendkey ret\n")
     time.sleep(0.35)
 
@@ -121,7 +121,15 @@ def main():
             print("FAIL: never logged into the 64-bit shell")
             return 1
         print("[*] logged in; running probe64 payloads")
-        time.sleep(1.0)
+        # Login is acknowledged before the text shell has finished printing;
+        # keys typed into that window are dropped by the PS/2 path and the
+        # FIRST payload silently loses a character (observed: "badptr64_null"
+        # arriving as "adptr64_null", which reads as a payload failure).  Send
+        # a bare newline and let the shell settle so the first real line is
+        # typed into an idle prompt.
+        time.sleep(2.0)
+        mon.sendall(b"sendkey ret\n")
+        time.sleep(1.5)
 
         payloads = ["badptr64_null", "badptr64_low",
                     "badptr64_high", "badptr64_kernel",

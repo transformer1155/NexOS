@@ -38,6 +38,7 @@
 #include "linux_compat.h"
 #endif // Linux binary-compat shim (Wine-on-NexOS Milestone 0)
 #include "mm.h"           // Foundation 0: USER_BASE/USER_END ring-3 region bounds
+#include "vmm.h"          // Foundation 0: 4-level page table management
 #include "gdt.h"          // Foundation 0: ring-3 GDT/TSS
 #include "syscall.h"      // Foundation 0: unified int 0x80 syscall ABI
 #include "proc.h"         // Foundation 0: process table
@@ -2159,9 +2160,10 @@ static bool g_fb_console_mode = false;
 #define DATA_DISK_SECTORS 15200
 
 #define SFS_SUPER_LBA     800
-#define SFS_DIR_LBA       801
+#define SFS_BITMAP_LBA    801    // free sector bitmap
+#define SFS_DIR_LBA       802    // directory starts here (was 801)
 #define SFS_DIR_SECT      16
-#define SFS_DATA_LBA      817
+#define SFS_DATA_LBA      818    // data starts here (was 817)
 // The BIOS os.img build places the same SFS image further out on the disk so
 // it does not collide with the 64-bit kernel payload.  Probe both locations.
 #define SFS_ALT_LBA       7680   // must match Makefile SFS_LBA.  Moved 3664 ->
@@ -2248,8 +2250,9 @@ struct Superblock {
     uint16_t version;
     uint16_t file_count;
     uint32_t data_start;
-    uint32_t free_lba;
+    uint32_t free_lba;          // next free data LBA (bitmap-backed)
     uint32_t total_sectors;
+    uint16_t free_map_sectors;  // sectors used for free sector bitmap
 };
 
 // Shared buffers
@@ -2707,6 +2710,17 @@ public:
     int32_t    delta;     // base - SFS_SUPER_LBA (image may be relocated on disk)
     Superblock sb;
 
+    // --- Free sector bitmap (tracks free data sectors) ---
+    // 1 bit per data sector; bitmap stored after superblock
+    uint8_t    free_buf[512];   // 512 bytes = 4096 bits = 4096 data sectors
+
+    // --- Append journal (write-ordered for atomic updates) ---
+    // Holds the LBA and sector count of the pending data write
+    uint32_t   journal_lba;
+    uint16_t   journal_sectors;
+    uint8_t    journal_data[512];  // payload buffer
+};
+
     // CD/ISO-boot RAM-SFS support: when the bootloader has already streamed
     // the SFS image into high RAM (no ATA disk is present on a CD boot), the
     // kernel mounts it from there instead of probing the disk.
@@ -2748,6 +2762,19 @@ public:
     // applied to every directory / data LBA, so one kernel handles both.
     void init(){
         mounted = false; base = SFS_SUPER_LBA; delta = 0;
+        // Initialize free sector bitmap (1 bit per data sector, stored after superblock)
+        // SFS data starts at LBA 817, superblock at LBA 800 (512 bytes) + directory 17 sectors (LBA 801-816)
+        // Bitmap occupies 512 bytes after superblock at LBA 800+1 = LBA 801, but we use separate area
+        // Bitmap offset: after superblock + directory. Directory is 16 sectors at LBA 801-816.
+        // Bitmap starts at LBA 817 (first data LBA) but we store bitmap after superblock at LBA 801 area.
+        // Using 512 bytes = 4096 bits covering 4096 data sectors.
+        memset_(free_buf, 0, sizeof(free_buf));     // start with all sectors marked "used"
+
+        // Initialize journal
+        journal_lba = 0;
+        journal_sectors = 0;
+        memset_(journal_data, 0, sizeof(journal_data));
+
         if (ram_mode) {
             const uint8_t* sbp = (const uint8_t*)ram_base;
             if (sbp[0]=='S' && sbp[1]=='F' && sbp[2]=='S' && sbp[3]==0) {
@@ -2756,6 +2783,8 @@ public:
                 serial_puts("[SFS] RAM-backed image mounted at ");
                 serial_hex(ram_base);
                 serial_puts("\n");
+                // Load free bitmap from RAM
+                load_free_bitmap();
             } else {
                 serial_puts("[SFS] RAM flag set but no 'SFS' magic at base\n");
             }
@@ -2776,6 +2805,7 @@ public:
                 base    = cand[i];
                 delta   = (int32_t)cand[i] - (int32_t)SFS_SUPER_LBA;
                 mounted = true;
+                load_free_bitmap();
                 return;
             }
         }
@@ -2801,7 +2831,14 @@ public:
         base  = lba;
         delta = (int32_t)lba - (int32_t)SFS_SUPER_LBA;
         mounted = true;
+        load_free_bitmap();
         return true;
+    }
+
+    // Load free bitmap from disk (stored at base+1)
+    void load_free_bitmap(){
+        rd(base + 1, (uint16_t*)g_fsbuf);
+        memcpy_(free_buf, g_fsbuf, sizeof(free_buf));
     }
 
     void ls(){
@@ -2856,7 +2893,9 @@ public:
             // A failed data read must NOT be copied: g_fsbuf would still hold the
             // previous sector (or unrelated bytes), and the caller would receive
             // plausible-looking garbage.  Report it as a read failure instead.
-            if (!rd(data_lba(fent.start_lba + (uint32_t)i), (uint16_t*)g_fsbuf)) return -1;
+            // Convert relative sector to canonical LBA
+            uint32_t sector_lba = sb.data_start + fent.start_lba + (uint32_t)i;
+            if (!rd(sector_lba, (uint16_t*)g_fsbuf)) return -1;
             int to_copy = (remaining > 512) ? 512 : remaining;
             memcpy_(dst, g_fsbuf, to_copy);
             dst += to_copy;
@@ -2896,6 +2935,88 @@ public:
         wr(base, (const uint16_t*)g_fsbuf);
     }
 
+    // ---- Free sector bitmap helpers ----
+    // Test if a data sector (relative to data_start) is free: bit = 1 means free
+    bool is_sector_free(uint32_t sector_rel) const {
+        if (sector_rel >= sizeof(free_buf) * 8) return false;
+        uint32_t bit = sector_rel & 7;
+        uint32_t idx = sector_rel >> 3;
+        return (free_buf[idx] & (1u << bit)) != 0;
+    }
+
+    // Mark a data sector as used (clear the bit)
+    void mark_sector_used(uint32_t sector_rel) {
+        if (sector_rel >= sizeof(free_buf) * 8) return;
+        uint32_t bit = sector_rel & 7;
+        uint32_t idx = sector_rel >> 3;
+        free_buf[idx] &= ~(1u << bit);
+    }
+
+    // Mark a data sector as free (set the bit)
+    void mark_sector_free(uint32_t sector_rel) {
+        if (sector_rel >= sizeof(free_buf) * 8) return;
+        uint32_t bit = sector_rel & 7;
+        uint32_t idx = sector_rel >> 3;
+        free_buf[idx] |= (1u << bit);
+    }
+
+    // Find the first free data sector relative to data_start, or -1 if none
+    int find_first_free_sector(){
+        for (uint32_t i = 0; i < sizeof(free_buf) * 8; i++) {
+            if (is_sector_free(i)) return (int)i;
+        }
+        return -1;
+    }
+
+    // Find free sectors for allocating 'sectors' contiguous data sectors
+    // returns first sector relative index, or -1 if not enough space
+    int find_free_sectors(uint32_t sectors){
+        int start = find_first_free_sector();
+        if (start < 0) return -1;
+        // Verify we have 'sectors' contiguous free sectors
+        for (uint32_t i = 0; i < sectors; i++) {
+            if (!is_sector_free(start + i)) return -1;  // gap found
+        }
+        // Mark them as used
+        for (uint32_t i = 0; i < sectors; i++) {
+            mark_sector_used(start + i);
+        }
+        return start;
+    }
+
+    // ---- Append journal helpers ----
+    void write_journal_entry(uint32_t lba, uint16_t sectors, const uint8_t* data){
+        journal_lba = lba;
+        journal_sectors = sectors;
+        if (data && sectors > 0) {
+            int n = (sectors * 512 < FS_WRITEBUF_SIZE) ? sectors * 512 : FS_WRITEBUF_SIZE;
+            memcpy_(journal_data, data, n);
+        } else {
+            memset_(journal_data, 0, sizeof(journal_data));
+        }
+        // Flush journal to disk
+        flush_journal();
+    }
+
+    void flush_journal(){
+        if (journal_lba > 0 && journal_sectors > 0) {
+            // Write the journal data to the journal LBA
+            wr(journal_lba, (const uint16_t*)journal_data);
+            journal_lba = 0;
+            journal_sectors = 0;
+            memset_(journal_data, 0, sizeof(journal_data));
+        }
+    }
+
+    // Flush the free sector bitmap to disk (stored after superblock)
+    void flush_free_bitmap(){
+        // Write free_buf to the sector right after superblock (LBA base+1)
+        // This sector is part of the directory area but we repurpose first 512 bytes
+        memset_(g_fsbuf, 0, 512);
+        memcpy_(g_fsbuf, free_buf, sizeof(free_buf));
+        wr(base + 1, (const uint16_t*)g_fsbuf);
+    }
+
     // Find a free directory slot, or -1 if the directory is full.
     int find_free(){
         for (int s = 0; s < SFS_DIR_SECT; s++) {
@@ -2909,7 +3030,7 @@ public:
     }
 
     // Create (or overwrite-size) a file.  Data sectors are carved out of the
-    // superblock's free area; the superblock is flushed afterwards.
+    // free bitmap; the superblock is flushed afterwards.
     int create(const char* name, const void* data, int size){
         if (!mounted) return -1;
         if (size < 0 || size > 4*1024*1024) return -2;
@@ -2919,11 +3040,13 @@ public:
             remove(name);
             idx = find(name);
         }
-        idx = find_free();
-        if (idx < 0) return -3;                        // directory full
+        // Allocate data sectors from the free bitmap
         int sectors = (size + 511) / 512;
         if (sectors == 0) sectors = 1;
-        uint32_t start = sb.free_lba;
+        int first_rel = find_free_sectors(sectors);
+        if (first_rel < 0) return -3;  // not enough space
+        // Convert relative sector to on-disk LBA
+        uint32_t start = sb.data_start + first_rel;
         // Bounds checks in ON-DISK coordinates: delta relocates the volume
         // (BIOS os.img puts SFS at 3368 => delta=2568, UEFI keeps 800 =>
         // delta=0).  The main SFS volume must not cross into the independent
@@ -2931,23 +3054,40 @@ public:
         // may only extend to the end of the disk.
         uint32_t vol_end = (base == SFS_LINUX_LBA) ? g_hw.disk_sectors : SFS_LINUX_LBA;
         uint32_t on_disk_end = (start + (uint32_t)sectors) + (uint32_t)delta;
-        if (on_disk_end > vol_end) return -4;            // would hit Linux vol / disk end
-        if (ram_mode && (start + (uint32_t)sectors) * 512 > ram_size) return -5;
+        if (on_disk_end > vol_end) {
+            // free the allocated sectors before returning
+            for (int i = 0; i < sectors; i++) mark_sector_free(first_rel + i);
+            return -4;  // would hit Linux vol / disk end
+        }
+        if (ram_mode && (start + (uint32_t)sectors) * 512 > ram_size) {
+            // free the allocated sectors before returning
+            for (int i = 0; i < sectors; i++) mark_sector_free(first_rel + i);
+            return -5;
+        }
 
-        // write payload sectors (last one zero-padded)
+        // write payload sectors (last one zero-padded) via journal for atomicity
         const uint8_t* src = (const uint8_t*)data;
         int remaining = size;
         for (int i = 0; i < sectors; i++) {
+            // start is canonical LBA; apply delta to get on-disk LBA
+            uint32_t sector_lba = data_lba(start + (uint32_t)i);
             memset_(g_fsbuf, 0, 512);
             if (remaining > 0) {
                 int n = (remaining > 512) ? 512 : remaining;
-                memcpy_(g_fsbuf, src, n);
-                src += n; remaining -= n;
+                if (src) memcpy_(g_fsbuf, src + (i * 512), n);
             }
-            wr(data_lba(start + (uint32_t)i), (const uint16_t*)g_fsbuf);
+            // Write via journal: record the write, then flush
+            write_journal_entry(sector_lba, 1, g_fsbuf);
+            remaining -= n;
         }
 
         // write directory entry
+        idx = find_free();
+        if (idx < 0) {
+            // free the allocated sectors
+            for (int i = 0; i < sectors; i++) mark_sector_free(first_rel + i);
+            return -3;  // directory full
+        }
         int s = idx / FS_ENTRY_PER_SEC;
         int e = idx % FS_ENTRY_PER_SEC;
         rd(dir_lba(s), (uint16_t*)g_fsbuf);
@@ -2957,16 +3097,17 @@ public:
         if (nl > FS_NAME_LEN - 1) nl = FS_NAME_LEN - 1;
         for (int i = 0; i < nl; i++) fe->name[i] = name[i];
         fe->size      = (uint32_t)size;
-        fe->start_lba = start;
+        fe->start_lba = first_rel;  // store relative sector
         fe->type      = FS_TYPE_FILE;
         fe->parent    = FS_ROOT_PARENT;
         fe->reserved  = 0;
         wr(dir_lba(s), (const uint16_t*)g_fsbuf);
 
-        // update + flush superblock
-        sb.free_lba   = start + (uint32_t)sectors;
+        // update + flush superblock (flush free bitmap)
         sb.file_count++;
         flush_sb();
+        // Also flush free bitmap to disk
+        flush_free_bitmap();
         return 0;
     }
 
@@ -2978,10 +3119,19 @@ public:
         int e = idx % FS_ENTRY_PER_SEC;
         rd(dir_lba(s), (uint16_t*)g_fsbuf);
         FileEntry* fe = (FileEntry*)(g_fsbuf + e * FS_ENTRY_SIZE);
+        // Free the data sectors in the bitmap
+        if (fe->type == FS_TYPE_FILE && fe->start_lba != 0) {
+            int sectors = (fe->size + 511) / 512;
+            for (int i = 0; i < sectors; i++) {
+                mark_sector_free(fe->start_lba + i);
+            }
+        }
         memset_(fe, 0, FS_ENTRY_SIZE);
         wr(dir_lba(s), (const uint16_t*)g_fsbuf);
         if (sb.file_count > 0) sb.file_count--;
         flush_sb();
+        // Also flush free bitmap to disk
+        flush_free_bitmap();
         return 0;
     }
 

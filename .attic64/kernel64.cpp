@@ -715,6 +715,22 @@ static uint8_t  g_vblk_irq = 0;    // unused (polled)
 static struct vblk_vq g_vq;
 static uint32_t g_vq_phys = 0;
 static bool g_vblk_tried = false;   // lazy init guard (after PMM is up)
+// ---- storage64: interrupt-driven completion state (declared here so
+// virtio_blk_init() can publish the PCI IRQ line before the machinery
+// below defines the handler / wait / shell command). --------------------
+static int       g_vblk_irq_line    = -1;  // 8259 line from PCI Interrupt Line
+static uint8_t   g_vblk_irq_pin     = 0;   // PCI Interrupt Pin (1=A)
+static int       g_vblk_irq_attached= 0;   // handler installed on that line
+static volatile uint32_t g_vblk_irq_hits     = 0;  // our interrupts
+static volatile uint32_t g_vblk_irq_spurious = 0;  // line raised, not ours
+static volatile int      g_vblk_done  = 0;         // completion flag
+static int               g_vblk_force_poll = 0;   // `irqstore poll` sets this
+// Set at the END of irq_subsystem_init(): until then the 8259A is still in
+// its POST state (vector base 8), so unmasking a PCI line here would route
+// a real device IRQ into a generic fault gate.  Everything below gates on
+// Device-written request status byte (hoisted out of virtio_blk_read so
+// both the submit path and the completion path can see it).
+static volatile uint8_t g_vblk_status __attribute__((aligned(8))) = 0xFF;
 
 static uint16_t vpci_read16(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg){
     uint32_t addr = 0x80000000u | ((uint32_t)bus<<16) | ((uint32_t)dev<<11) |
@@ -784,11 +800,223 @@ static bool virtio_blk_init(void){
         for (uint32_t i=0; i<total; i++) *(volatile uint8_t*)(uintptr_t)(vq+i) = 0;
         outb(base+0x12, 0x01|0x02|0x04|0x08); // DRIVER_OK
         g_vblk_io = base;   // mark ready only after full setup
+        // Storage64: read the PCI Interrupt Pin/Line the firmware routed.
+        // SeaBIOS programs the Interrupt Line register (PIIX3 PIRQ -> 8259
+        // line); that is the line nexos_irq_attach() must own so completion
+        // can be waited on with an interrupt instead of a spin.
+        uint32_t ilr = vpci_read32(0, dev, 0, 0x3C);
+        g_vblk_irq_pin  = (uint8_t)((ilr >> 8) & 0xFF);
+        int iline       = (int)(ilr & 0xFF);
+        if (iline > 15) iline = -1;
+        g_vblk_irq_line = iline;
         serial_puts("[VBLK] ready io="); serial_hex(base);
         serial_puts(" qsz="); serial_hex(qsz); serial_puts("\n");
+        serial_puts("[VBLK] STORE_IRQ_LINE=");
+        serial_dec((uint32_t)(g_vblk_irq_line < 0 ? 255 : g_vblk_irq_line));
+        serial_puts(" pin=");
+        serial_tx((uint8_t)(g_vblk_irq_pin ? ('A' + g_vblk_irq_pin - 1) : '?'));
+        serial_puts("\n");
         return true;
     }
     return false;
+}
+
+// =====================================================================
+//  Storage IRQ completion  (storage64 milestone)
+// ---------------------------------------------------------------------
+//  virtio_blk_read() used to SPIN on the used ring after every notify.
+//  This block adds interrupt-driven completion on top of the existing
+//  kernel IRQ machinery (nexos_irq_attach -> g_k64_irq[] -> the
+//  entry64.asm k64_irq_stub_table gates 32..47 -- the same pattern the
+//  PIT clock uses; nothing here touches fault_common).
+//
+//    * virtio_blk_init() reads the PCI Interrupt Pin/Line registers, so we
+//      know which 8259 line the board shares (QEMU/SeaBIOS route PCI INTA
+//      through the PIIX3 PIRQs onto lines 9/10/11).
+//    * vblk_irq_attach_once() installs vblk_irq_handler on that line.  The
+//      handler runs on the dedicated k64_irq_stack with IF=0 and ONLY
+//      reads the device ISR-status register -- which acknowledges the
+//      device and deasserts the level-triggered PIRQ, so the EOI the
+//      dispatcher sends afterwards can never re-assert the line into a
+//      storm -- and sets g_vblk_done.  No serial output (serial_puts
+//      takes a lock that is not IRQ-safe), no allocation.
+//    * vblk_wait_completion() spins on g_vblk_done with a ~5 s TSC
+//      deadline, then FALLS BACK to the original bounded poll.  The IRQ is
+//      treated as a hint only: the waiter re-checks the used ring (and the
+//      caller re-checks the status byte), so a missed/spurious interrupt
+//      can cost latency, never correctness.  Every environment therefore
+//      degrades to at least today's behaviour.
+//
+//  Re-entrancy: arm g_vblk_done BEFORE the queue kick (no lost wakeup);
+//  wait with IF explicitly enabled via pushfq/sti...popfq so the caller's
+//  IF state is restored.  The kernel is single-storage-threaded (BSP only:
+//  model load and shell commands), so one request slot and one flag are
+//  sufficient.
+// =====================================================================
+extern "C" int     nexos_irq_attach(uint8_t irq, void (*fn)(void*), void* ctx,
+                                    const char* owner);
+extern "C" void    nexos_irq_detach(uint8_t irq);
+extern "C" uint32_t nexos_tick_is_hardware(void);
+
+static void vblk_irq_handler(void* ctx){
+    (void)ctx;
+    if (!g_vblk_io) return;
+    // ISR status (BAR0+0x13): read-clears the device's interrupt cause.
+    uint8_t isr = inb((uint16_t)(g_vblk_io + 0x13));
+    if (!isr){ g_vblk_irq_spurious++; return; }   // shared line, not ours
+    g_vblk_irq_hits++;
+    g_vblk_done = 1;
+}
+
+static void vblk_irq_attach_once(void){
+    if (g_vblk_irq_attached || g_vblk_irq_line < 0) return;
+    // Never touch the timer/cascade lines; PCI INTA lands on 5,9,10,11.
+    if (g_vblk_irq_line == 0 || g_vblk_irq_line == 2) return;
+    // Two gates: (1) PIC already remapped (irq_subsystem_init ran),
+    //          (2) boot self-test PROVED delivery (nexos_tick_is_hardware==1).
+    // If (2) is false we skip attach and fall back to pure poll -- never
+    // worse than the original spin.  Avoids the headless stage-2 trap where
+    // hlt would hang forever on platforms that fail the self-test.
+    if (!nexos_tick_is_hardware()){
+        serial_puts("[VBLK] irq attach deferred (no delivery proven by selftest)\n");
+        return;
+    }
+    if (nexos_irq_attach((uint8_t)g_vblk_irq_line, vblk_irq_handler, 0,
+                         "vblk") == 0)
+        g_vblk_irq_attached = 1;
+    serial_puts("[VBLK] irq attach line=");
+    serial_dec((uint32_t)g_vblk_irq_line);
+    serial_puts(" attached=");
+    serial_dec((uint32_t)g_vblk_irq_attached);
+    serial_puts("\n");
+}
+
+static inline uint64_t vblk_rdtsc(void){
+    uint32_t lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+// Wait for one submitted request (avail index `idx`) to land in the used
+// ring.  1) IRQ wait with a ~5 s deadline (15000000000 TSC cycles ~ 5 s at
+// 3 GHz); 2) on timeout print STORE_IRQ_FALLBACK and poll exactly like the
+// original code (bounded 200M iterations).  Returns false only on a full
+// timeout; the caller re-checks g_vblk_status.
+static bool vblk_wait_completion(uint16_t idx, int allow_irq){
+    volatile uint8_t* us = g_vq.used;
+    if (allow_irq && !g_vblk_force_poll && g_vblk_io && g_vblk_irq_attached){
+        uint64_t f;
+        __asm__ __volatile__("pushfq; sti; pop %0" : "=r"(f) :: "memory");
+        uint64_t t0 = vblk_rdtsc();
+        // ~5 s IRQ wait with TSC deadline; a working interrupt completes
+        // inside the first few microseconds.  The deadline is the hard
+        // fallback boundary: if delivery truly is dead (despite the selftest
+        // verdict) we fall through to the pure poll below -- never worse.
+        while (!g_vblk_done){
+            if ((vblk_rdtsc() - t0) > 15000000000ull) break;   // ~5 s timeout
+            __asm__ __volatile__("pause" ::: "memory");
+        }
+        __asm__ __volatile__("push %0; popfq" :: "r"(f) : "memory");
+        if (g_vblk_done){
+            // The IRQ is a hint: the used ring is the truth.  If the flag
+            // is set but the ring has not advanced, treat it as stale and
+            // fall through to the poll.
+            if (*(volatile uint16_t*)(us+2) != idx) return true;
+            g_vblk_done = 0;
+        }
+        serial_puts("[VBLK] STORE_IRQ_FALLBACK poll (irq wait timed out)\n");
+    }
+    // ---- original bounded poll (behaviour unchanged) -------------------
+    uint32_t t = 0;
+    while (*(volatile uint16_t*)(us+2) == idx){
+        if (++t > 200000000u){
+            serial_puts("[VBLK] TIMEOUT devstat="); serial_hex(inb(g_vblk_io+0x12));
+            serial_puts(" isr="); serial_hex(inb(g_vblk_io+0x14));
+            serial_puts(" usedidx="); serial_hex(*(volatile uint16_t*)(us+2));
+            serial_puts(" availidx="); serial_hex(*(volatile uint16_t*)(g_vq.avail+2));
+            serial_puts("\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool virtio_blk_read(uint32_t lba, uint8_t* buf, uint32_t nsect);
+
+static void vblk_print_hex(const uint8_t* p, int n){
+    const char* h = "0123456789ABCDEF";
+    serial_puts(" hex=");
+    for (int i = 0; i < n; i++){
+        serial_tx((uint8_t)h[(p[i] >> 4) & 0xF]);
+        serial_tx((uint8_t)h[p[i] & 0xF]);
+    }
+    serial_puts("\n");
+}
+
+// `irqstore test|poll|stat` -- interrupt-driven storage completion demo.
+//   test : read LBA 64 through the IRQ path (5 s timeout -> poll fallback)
+//          and print VBLK_IRQ_READ_OK + the first 32 bytes as hex.
+//   poll : force the pure-poll wait (deterministic coverage of the
+//          fallback path) and print VBLK_POLL_READ_OK.
+//   stat : virtqueue + IRQ counters.
+// All output is on COM1 (serial_puts) so headless runs can assert on it.
+static void cmd_irqstore(const char* args){
+    const char* sub = "test";
+    if (args){ while (*args == ' ') args++; if (*args) sub = args; }
+    if (strcmp_(sub, "stat") == 0){
+        serial_puts("[IRQSTORE] io="); serial_hex(g_vblk_io);
+        serial_puts(" qsz="); serial_dec(g_vq.qsz);
+        serial_puts(" line=");
+        serial_dec((uint32_t)(g_vblk_irq_line < 0 ? 255 : g_vblk_irq_line));
+        serial_puts(" attached="); serial_dec((uint32_t)g_vblk_irq_attached);
+        serial_puts(" hits="); serial_dec(g_vblk_irq_hits);
+        serial_puts(" spurious="); serial_dec(g_vblk_irq_spurious);
+        serial_puts("\n");
+        return;
+    }
+    bool want_poll = (strcmp_(sub, "poll") == 0);
+    if (!g_vblk_io && !g_vblk_tried){
+        g_vblk_tried = true;
+        virtio_blk_init();
+    }
+    if (g_vblk_io) vblk_irq_attach_once();
+    if (!g_vblk_io){
+        serial_puts("[IRQSTORE] no virtio-blk device\n");
+        serial_puts("VBLK_IRQ_READ_FAIL\n");
+        return;
+    }
+    // Honest reporting: if selftest didn't prove delivery, the IRQ path
+    // is unavailable and we use pure poll (same as original behavior).
+    if (!g_vblk_irq_attached && !want_poll && !nexos_tick_is_hardware()){
+        serial_puts("[IRQSTORE] irq path unavailable (delivery not proven by platform self-test); using poll\n");
+    }
+    static uint8_t sec[512] __attribute__((aligned(16)));
+    for (int i = 0; i < 512; i++) sec[i] = 0xEE;   // poison: device must fill
+    uint32_t hits0 = g_vblk_irq_hits;
+    serial_puts("[IRQSTORE] read lba=64 nsect=1 via=");
+    serial_puts(want_poll ? "poll" : "irq");
+    serial_puts("\n");
+    int saved = g_vblk_force_poll;
+    g_vblk_force_poll = want_poll ? 1 : 0;
+    bool ok = virtio_blk_read(64, sec, 1);
+    g_vblk_force_poll = saved;
+    if (!ok){
+        serial_puts("VBLK_IRQ_READ_FAIL\n");
+        return;
+    }
+    serial_puts(want_poll ? "VBLK_POLL_READ_OK\n" : "VBLK_IRQ_READ_OK\n");
+    vblk_print_hex(sec, 32);
+    serial_puts("[IRQSTORE] irq_hits=");
+    serial_dec(g_vblk_irq_hits - hits0);
+    serial_puts(" total=");
+    serial_dec(g_vblk_irq_hits);
+    serial_puts(" spurious=");
+    serial_dec(g_vblk_irq_spurious);
+    serial_puts("\n");
+    if (sec[0]=='N' && sec[1]=='E' && sec[2]=='X' && sec[3]=='I')
+        serial_puts("[IRQSTORE] content magic NEXISTORE64 OK\n");
+    else
+        serial_puts("[IRQSTORE] content differs from host pattern\n");
 }
 
 // Read `nsect` sectors from `lba` into physically-contiguous `buf` in ONE
@@ -796,10 +1024,10 @@ static bool virtio_blk_init(void){
 static bool virtio_blk_read(uint32_t lba, uint8_t* buf, uint32_t nsect){
     if (!g_vblk_io) return false;
     uint16_t base = g_vblk_io;
+    vblk_irq_attach_once();        // idempotent: arm the line if IRQs are live
     // Request header: type(4) + reserved(4) + sector(8) = 16 bytes.
     static uint8_t hdr[16] __attribute__((aligned(16)));
-    static volatile uint8_t status __attribute__((aligned(8)));   // volatile: the device writes it via DMA
-    status = 0xFF;
+    g_vblk_status = 0xFF;
     *(volatile uint32_t*)(hdr+0) = VIRTIO_BLK_T_IN;
     *(volatile uint32_t*)(hdr+4) = 0;
     *(volatile uint64_t*)(hdr+8) = (uint64_t)lba;
@@ -817,7 +1045,7 @@ static bool virtio_blk_read(uint32_t lba, uint8_t* buf, uint32_t nsect){
     *(volatile uint16_t*)(d+doff+28) = (1u<<1) | 1u; // WRITE | NEXT
     *(volatile uint16_t*)(d+doff+30) = 2;          // next = 2
     // desc2: status (device writes) -> no NEXT, WRITE flag
-    *(volatile uint64_t*)(d+doff+32) = (uint64_t)(uintptr_t)&status;
+    *(volatile uint64_t*)(d+doff+32) = (uint64_t)(uintptr_t)&g_vblk_status;
     *(volatile uint32_t*)(d+doff+40) = 1;
     *(volatile uint16_t*)(d+doff+44) = (1u<<1);    // WRITE
     *(volatile uint16_t*)(d+doff+46) = 0;
@@ -827,34 +1055,23 @@ static bool virtio_blk_read(uint32_t lba, uint8_t* buf, uint32_t nsect){
     uint16_t idx = *(volatile uint16_t*)(av+2);
     *(volatile uint16_t*)(av+4 + (idx % g_vq.qsz)*2) = 0;   // ring[idx%qsz] = head desc
     *(volatile uint16_t*)(av+2) = (uint16_t)(idx + 1);      // idx++
+    // Arm the completion flag BEFORE the kick so a device that completes
+    // immediately cannot fire the wake-up before we start waiting.
+    g_vblk_done = 0;
     outl(base+0x10, 0);                            // notify queue 0 (32-bit write)
     // tiny delay so the device can pick up the notification
     for (volatile uint32_t d=0; d<1000; d++){}
 
-    // Poll used ring idx until it advances past our submission.
-    volatile uint8_t* us = g_vq.used;
-    uint32_t t = 0;
-    while (*(volatile uint16_t*)(us+2) == idx){
-        if (++t > 200000000u){
-            serial_puts("[VBLK] TIMEOUT devstat="); serial_hex(inb(base+0x12));
-            serial_puts(" isr="); serial_hex(inb(base+0x14));
-            serial_puts(" usedidx="); serial_hex(*(volatile uint16_t*)(us+2));
-            serial_puts(" availidx="); serial_hex(*(volatile uint16_t*)(g_vq.avail+2));
-            // used ring elem[0]: id @ us+4 (4B), len @ us+8 (4B)
-            serial_puts(" used_e0_id="); serial_hex(*(volatile uint32_t*)(us+4));
-            serial_puts(" used_e0_len="); serial_hex(*(volatile uint32_t*)(us+8));
-            serial_puts(" desc0="); serial_hex64(*(volatile uint64_t*)d);
-            serial_puts("\n");
-            return false;
-        }
-    }
-    if (status != 0){
-        serial_puts("[VBLK] done but status="); serial_hex(status);
-        serial_puts(" usedlen="); serial_hex(*(volatile uint32_t*)(us+8));
-        serial_puts(" usedidx="); serial_hex(*(volatile uint16_t*)(us+2));
+    // Completion: IRQ wait with a ~5 s timeout, falling back to the
+    // original bounded poll -- never worse than the old spin.
+    if (!vblk_wait_completion(idx, 1)) return false;
+    if (g_vblk_status != 0){
+        serial_puts("[VBLK] done but status="); serial_hex(g_vblk_status);
+        serial_puts(" usedlen="); serial_hex(*(volatile uint32_t*)(g_vq.used+8));
+        serial_puts(" usedidx="); serial_hex(*(volatile uint16_t*)(g_vq.used+2));
         serial_puts("\n");
     }
-    return status == 0;
+    return g_vblk_status == 0;
 }
 
 static void ata_write_sector_base(uint16_t base, uint32_t lba, const uint16_t* buf){
@@ -994,8 +1211,20 @@ extern "C" void diag_step(uint32_t id, const char* name){
 // the local frame -- movaps on a misaligned RSP #GP'd inside the handler
 // itself on VMware (recursive fault -> triple fault -> VM shutdown dialog).
 extern "C" __attribute__((force_align_arg_pointer))
-void fault_common(uint32_t intno, uint32_t errcode, uint64_t rip,
+// Returns 0 if the fault was resolved and the faulting instruction must be
+// retried (isr_common will iretq); non-zero means fatal (halt).  Only the
+// demand-pager path can currently return 0.
+int fault_common(uint32_t intno, uint32_t errcode, uint64_t rip,
                          uint64_t cs, uint64_t rflags, uint64_t cr2){
+#ifdef NEX_PAGING_RESUME
+    // Demand paging: a not-present access inside the ring-3 private window
+    // is serviced by paging64 (zero-fill or swap-in).  Do this BEFORE any
+    // diagnostic side effect so an ordinary page-in stays silent.
+    if (intno == 14){
+        extern int paging64_page_fault(uint64_t cr2, uint64_t err);
+        if (paging64_page_fault(cr2, errcode) == 0) return 0;
+    }
+#endif
     serial_puts("[DIAG-FAULT] vec=");
     serial_dec(intno);
     serial_puts(" err=");
@@ -1080,8 +1309,8 @@ void fault_common(uint32_t intno, uint32_t errcode, uint64_t rip,
     compat_on_fault(intno, errcode, rip, cr2);
     compat_abort_pe();
     // If compat_abort_pe() could not find a checkpoint we are still in a
-    // fault context with no safe way back: park the machine.
-    for (;;) __asm__ __volatile__("cli; hlt");
+    // fault context with no safe way back: tell isr_common to park the machine.
+    return 1;
 }
 
 // =====================================================================
@@ -1296,6 +1525,11 @@ static void k64_clock_tick(void* ctx){
 // These are written by pkgexec.cpp (scheduler) and read by kernel64.cpp (IRQ).
 volatile int g_preempt_next = 0;
 volatile uint64_t g_preempt_frame = 0;
+// Preemptive scheduling master switch (shell command: preempt on|off|status).
+// 0 = cooperative only (pure polling, IRQ0 drives clock but no preemption),
+// 1 = preemptive (IRQ0 tick triggers scheduler round-robin via k64_irq_dispatch_c).
+// Non-static: pkgexec.cpp's scheduler reads it to gate preemptive ticks.
+volatile int g_preempt_enabled = 0;
 extern "C" void k64_set_preempt_target(uint64_t frame_ptr) {
     g_preempt_frame = frame_ptr;
     g_preempt_next = 1;
@@ -2014,6 +2248,10 @@ static void irq_subsystem_init(void){
         serial_puts("[K64-IRQ] system clock is software-driven: no "
                     "deliverable interrupt on this machine\n");
     }
+    // Storage64: from here the 8259A is remapped (vectors 32..47), fully
+    // masked, and the PIT runs at 100 Hz.  Device drivers may now arm a
+    // line (see kernel64.cpp: vblk_irq_attach_once); attach is gated on
+    // the boot selftest proving delivery (nexos_tick_is_hardware==1).
 }
 
 // ---- Task 3: PCB + context switch ----------------------------------
@@ -3073,6 +3311,7 @@ extern "C" {
     int  gui_available(void);
     void gui_enter(void);
     int  gui_is_active(void);
+    void gui_open_linux_guest_window(void);   // real winsrv Linux terminal window
     void gui_mouse_move(int dx, int dy);
     void gui_mouse_down(void);
     void gui_mouse_up(void);
@@ -3311,7 +3550,16 @@ extern "C" int blk_write_sector(uint64_t lba, const void* buffer){
 #define FS_TYPE_DIR       1
 #define FS_ROOT_PARENT    0xFFFF
 
-struct FileEntry {
+// M-062: PACKED, and pinned by a static_assert.  Without the attribute the
+// compiler aligns `parent` to offset 30 (there is a one-byte hole after
+// `type`) and `reserved` to 32 -- which is INSIDE THE NEXT DIRECTORY SLOT.
+// Consequences seen for real: a freshly created entry zeroed its neighbour's
+// name byte, `parent` was read one byte high so a directory listing matched
+// nothing, and `reserved` (the permission mode used by perm_check) was
+// written over the following entry's name[0].  The 32-bit kernel has always
+// declared this struct packed with the same static_assert; this file had
+// drifted.
+struct __attribute__((packed)) FileEntry {
     char     name[FS_NAME_LEN];
     uint32_t size;
     uint32_t start_lba;
@@ -3319,6 +3567,8 @@ struct FileEntry {
     uint16_t parent;
     uint8_t  reserved;
 };
+static_assert(sizeof(FileEntry) == FS_ENTRY_SIZE,
+              "FileEntry must match the 32-byte on-disk entry");
 
 struct Superblock {
     char     magic[4];
@@ -3327,6 +3577,16 @@ struct Superblock {
     uint32_t data_start;
     uint32_t free_lba;
     uint32_t total_sectors;
+};
+
+// M-062: neutral directory row shared by the MKFS/SFS/FAT32 backends and the
+// volume layer.  28 bytes, deliberately NOT the on-disk FileEntry (FAT32 has
+// no start_lba/parent, and the payload must not see kernel sector numbers).
+struct FsEnt {
+    char     name[FS_NAME_LEN];
+    uint32_t size;
+    uint8_t  type;             // 0 = file, 1 = directory
+    uint8_t  pad[3];
 };
 
 // Shared buffers
@@ -3359,6 +3619,13 @@ static bool is_path_sep(char c){ return c=='/' || c=='\\'; }
 // =====================================================================
 //  Mkfs - Mini Kernel File System (custom, writable, with directories)
 // =====================================================================
+// Declared ahead of the volume layer: the [K64-FSV] traces below print
+// numbers, and the definition lives with the other serial helpers further
+// down the file.
+extern "C" void serial_puts_dec(int v);
+// Heap allocator: the volume layer's copy buffer comes from here, not .bss.
+extern "C" void* kmalloc(uint32_t size);
+
 class Mkfs {
 public:
     bool       mounted;
@@ -3457,6 +3724,241 @@ public:
             }
         }
         return -1;
+    }
+
+    // -----------------------------------------------------------------
+    //  M-062: parent-explicit variants
+    // -----------------------------------------------------------------
+    //  The shell commands above are rooted at the single global g_cwd, which
+    //  is fine for a text shell.  The file manager is a *ring-3 payload* that
+    //  may run in several instances at once, each sitting in its own folder --
+    //  letting them share g_cwd would make one window's "cd" silently move the
+    //  other one.  These take the parent directory as an argument instead, so
+    //  the location lives in the payload, not in the kernel.
+    //
+    //  The bodies are duplicated (rather than rewriting the g_cwd wrappers)
+    //  on purpose: the shell path is exercised by every existing test and has
+    //  to keep behaving byte-for-byte.
+    int ent(uint16_t idx, FileEntry* out){
+        if (!mounted || !out || idx == FS_ROOT_PARENT) return -1;
+        int s = idx / FS_ENTRY_PER_SEC;
+        int e = idx % FS_ENTRY_PER_SEC;
+        if (s >= MKFS_TABLE_SECT) return -1;
+        ata_fs_read_sector(MKFS_TABLE_LBA + s, (uint16_t*)g_fsbuf);
+        memcpy_(out, g_fsbuf + e * FS_ENTRY_SIZE, FS_ENTRY_SIZE);
+        return 0;
+    }
+
+    int findp(uint16_t parent, const char* name){
+        if (!mounted || !name || !name[0]) return -1;
+        for (int s = 0; s < MKFS_TABLE_SECT; s++) {
+            ata_fs_read_sector(MKFS_TABLE_LBA + s, (uint16_t*)g_fsbuf);
+            for (int e = 0; e < FS_ENTRY_PER_SEC; e++) {
+                FileEntry* fe = (FileEntry*)(g_fsbuf + e * FS_ENTRY_SIZE);
+                if (fe->name[0] != 0 && fe->parent == parent &&
+                    strcmp_(fe->name, name) == 0)
+                    return s * FS_ENTRY_PER_SEC + e;
+            }
+        }
+        return -1;
+    }
+
+    int listp(uint16_t parent, FileEntry* out, int max, int* total){
+        if (!mounted) return 0;
+        int n = 0, all = 0;
+        for (int s = 0; s < MKFS_TABLE_SECT; s++) {
+            ata_fs_read_sector(MKFS_TABLE_LBA + s, (uint16_t*)g_fsbuf);
+            for (int e = 0; e < FS_ENTRY_PER_SEC; e++) {
+                FileEntry* fe = (FileEntry*)(g_fsbuf + e * FS_ENTRY_SIZE);
+                if (fe->name[0] == 0 || fe->parent != parent) continue;
+                all++;
+                if (out && n < max){ memcpy_(&out[n], fe, FS_ENTRY_SIZE); n++; }
+            }
+        }
+        if (total) *total = all;
+        return n;
+    }
+
+    // Resolve an absolute path to the entry index of the directory it names.
+    // *ok is 0 when a component is missing or is not a directory.
+    uint16_t respath(const char* path, int* ok){
+        uint16_t cur = FS_ROOT_PARENT;
+        if (ok) *ok = 1;
+        if (!mounted){ if (ok) *ok = 0; return cur; }
+        if (!path || !path[0]) return cur;
+        const char* p = path;
+        while (*p == '/' || *p == '\\') p++;
+        while (*p){
+            char comp[FS_NAME_LEN]; int n = 0;
+            while (*p && *p != '/' && *p != '\\'){
+                if (n < FS_NAME_LEN - 1) comp[n++] = *p;
+                p++;
+            }
+            comp[n] = 0;
+            while (*p == '/' || *p == '\\') p++;
+            if (!n) continue;
+            if (strcmp_(comp, ".") == 0) continue;
+            int idx = findp(cur, comp);
+            if (idx < 0){ if (ok) *ok = 0; return cur; }
+            FileEntry fe;
+            if (ent((uint16_t)idx, &fe) != 0 || fe.type != FS_TYPE_DIR){
+                if (ok) *ok = 0; return cur;
+            }
+            cur = (uint16_t)idx;
+        }
+        return cur;
+    }
+
+    int readp_at(uint16_t parent, const char* name, int off, void* buf,
+                 int bufsize){
+        if (!mounted) return -1;
+        int idx = findp(parent, name);
+        if (idx < 0) return -1;
+        FileEntry fe;
+        if (ent((uint16_t)idx, &fe) != 0) return -1;
+        if (fe.type != FS_TYPE_FILE) return -3;
+        int size = (int)fe.size;
+        if (off < 0) off = 0;
+        if (off >= size) return 0;
+        if (off + bufsize > size) bufsize = size - off;
+        int first = off / 512, skip = off % 512;
+        // M-064: the sector count must cover the skip in the FIRST sector.
+        // Without the +skip every offset read silently reported the full
+        // length while leaving the tail of the buffer stale.
+        int sectors = (skip + bufsize + 511) / 512;
+        uint8_t* dst = (uint8_t*)buf;
+        int remaining = bufsize;
+        for (int i = 0; i < sectors && remaining > 0; i++) {
+            ata_fs_read_sector(fe.start_lba + (uint32_t)(first + i),
+                               (uint16_t*)g_fsbuf);
+            int from = (i == 0) ? skip : 0;
+            int to_copy = 512 - from;
+            if (to_copy > remaining) to_copy = remaining;
+            memcpy_(dst, g_fsbuf + from, to_copy);
+            dst += to_copy;
+            remaining -= to_copy;
+        }
+        return bufsize;
+    }
+
+    int readp(uint16_t parent, const char* name, void* buf, int bufsize){
+        return readp_at(parent, name, 0, buf, bufsize);
+    }
+
+    int createp(uint16_t parent, const char* name, const void* data, int size){
+        if (!mounted || !name || !name[0]) return -1;
+        if (size < 0) return -1;
+        int existing = findp(parent, name);
+        if (existing >= 0) removep(parent, name);
+
+        for (int s = 0; s < MKFS_TABLE_SECT; s++) {
+            ata_fs_read_sector(MKFS_TABLE_LBA + s, (uint16_t*)g_fsbuf);
+            for (int e = 0; e < FS_ENTRY_PER_SEC; e++) {
+                FileEntry* fe = (FileEntry*)(g_fsbuf + e * FS_ENTRY_SIZE);
+                if (fe->name[0] == 0) {
+                    int sectors = (size + 511) / 512;
+                    if (sectors == 0) sectors = 1;
+                    uint32_t lba = sb.free_lba;
+                    if (lba + (uint32_t)sectors > MKFS_DATA_LBA + MKFS_DATA_SECTORS)
+                        return -5;  // disk full
+
+                    const uint8_t* src = (const uint8_t*)data;
+                    for (int i = 0; i < sectors; i++) {
+                        memset_(g_fsbuf, 0, 512);
+                        int off = i * 512;
+                        int to_copy = (size - off > 512) ? 512 : (size - off);
+                        if (to_copy > 0 && src) memcpy_(g_fsbuf, src + off, to_copy);
+                        ata_fs_write_sector(lba + (uint32_t)i, (const uint16_t*)g_fsbuf);
+                    }
+
+                    ata_fs_read_sector(MKFS_TABLE_LBA + s, (uint16_t*)g_fsbuf);
+                    fe = (FileEntry*)(g_fsbuf + e * FS_ENTRY_SIZE);
+                    memset_((void*)fe, 0, FS_ENTRY_SIZE);
+                    int i = 0; while (name[i] && i < FS_NAME_LEN - 1){ fe->name[i] = name[i]; i++; }
+                    fe->name[i] = 0;
+                    fe->size = (uint32_t)size;
+                    fe->start_lba = lba;
+                    fe->type = FS_TYPE_FILE;
+                    fe->parent = parent;
+                    fe->reserved = 0;
+                    ata_fs_write_sector(MKFS_TABLE_LBA + s, (const uint16_t*)g_fsbuf);
+
+                    sb.file_count++;
+                    sb.free_lba += (uint32_t)sectors;
+                    flush_sb();
+                    return size;
+                }
+            }
+        }
+        return -4;
+    }
+
+    int mkdirp(uint16_t parent, const char* name){
+        if (!mounted || !name || !name[0]) return -1;
+        if (findp(parent, name) >= 0) return -2;
+        for (int s = 0; s < MKFS_TABLE_SECT; s++) {
+            ata_fs_read_sector(MKFS_TABLE_LBA + s, (uint16_t*)g_fsbuf);
+            for (int e = 0; e < FS_ENTRY_PER_SEC; e++) {
+                FileEntry* fe = (FileEntry*)(g_fsbuf + e * FS_ENTRY_SIZE);
+                if (fe->name[0] == 0) {
+                    memset_((void*)fe, 0, FS_ENTRY_SIZE);
+                    int i = 0; while (name[i] && i < FS_NAME_LEN - 1){ fe->name[i] = name[i]; i++; }
+                    fe->name[i] = 0;
+                    fe->size = 0;
+                    fe->start_lba = 0;
+                    fe->type = FS_TYPE_DIR;
+                    fe->parent = parent;
+                    fe->reserved = 0;
+                    ata_fs_write_sector(MKFS_TABLE_LBA + s, (const uint16_t*)g_fsbuf);
+                    sb.file_count++;
+                    flush_sb();
+                    return 0;
+                }
+            }
+        }
+        return -4;
+    }
+
+    int removep(uint16_t parent, const char* name){
+        if (!mounted) return -1;
+        int idx = findp(parent, name);
+        if (idx < 0) return -2;
+        FileEntry fe;
+        if (ent((uint16_t)idx, &fe) == 0 && fe.type == FS_TYPE_DIR) {
+            for (int s = 0; s < MKFS_TABLE_SECT; s++) {
+                ata_fs_read_sector(MKFS_TABLE_LBA + s, (uint16_t*)g_fsbuf);
+                for (int e = 0; e < FS_ENTRY_PER_SEC; e++) {
+                    FileEntry* child = (FileEntry*)(g_fsbuf + e * FS_ENTRY_SIZE);
+                    if (child->name[0] != 0 && child->parent == (uint16_t)idx)
+                        return -3;  // directory not empty
+                }
+            }
+        }
+        remove_idx(idx);
+        return 0;
+    }
+
+    int renamep(uint16_t parent, const char* oldn, const char* newn){
+        if (!mounted || !newn || !newn[0]) return -1;
+        int idx = findp(parent, oldn);
+        if (idx < 0) return -2;
+        if (findp(parent, newn) >= 0) return -2;   // target exists
+        int s = idx / FS_ENTRY_PER_SEC;
+        int e = idx % FS_ENTRY_PER_SEC;
+        ata_fs_read_sector(MKFS_TABLE_LBA + s, (uint16_t*)g_fsbuf);
+        FileEntry* fe = (FileEntry*)(g_fsbuf + e * FS_ENTRY_SIZE);
+        memset_(fe->name, 0, FS_NAME_LEN);
+        int i = 0; while (newn[i] && i < FS_NAME_LEN - 1){ fe->name[i] = newn[i]; i++; }
+        fe->name[i] = 0;
+        ata_fs_write_sector(MKFS_TABLE_LBA + s, (const uint16_t*)g_fsbuf);
+        return 0;
+    }
+
+    int kb_free(){
+        if (!mounted) return 0;
+        uint32_t end = MKFS_DATA_LBA + MKFS_DATA_SECTORS;
+        if (sb.free_lba >= end) return 0;
+        return (int)((end - sb.free_lba) / 2);
     }
 
     int read(const char* name, void* buf, int bufsize){
@@ -3830,33 +4332,61 @@ public:
         return -1;
     }
 
-    int read(const char* name, void* buf, int bufsize){
+    // M-064: byte-offset read.  FS_OP READ is capped by the 8 KiB kernel
+    // staging buffer (kFsIo), so a 474 KiB clip can only be played by
+    // walking it in chunks -- and the walk needs a start point.  Without
+    // this, every chunk came back as the file's first 8 KiB.
+    int read_at(const char* name, int off, void* buf, int bufsize){
         int idx = find(name);
         if (idx < 0) return -1;
         int s = idx / FS_ENTRY_PER_SEC;
         int e = idx % FS_ENTRY_PER_SEC;
-        // MUST go through rd(): in RAM mode (UEFI) a raw ata_read_sector here
-        // returns zeros, so fent.start_lba/size come out garbage and every
-        // file read silently produces an empty buffer.
         rd(dir_lba(s), (uint16_t*)g_fsbuf);
-        // IMPORTANT: private copy - the loop below reloads g_fsbuf with file
-        // data, so a pointer into g_fsbuf would decay into garbage after the
-        // first sector and every following LBA would be random.
         FileEntry fent;
         memcpy_(&fent, g_fsbuf + e * FS_ENTRY_SIZE, sizeof(FileEntry));
         int size = (int)fent.size;
-        if (size > bufsize) size = bufsize;
-        int sectors = (size + 511) / 512;
+        if (off < 0) off = 0;
+        if (off >= size) return 0;
+        if (off + bufsize > size) bufsize = size - off;
+        int first = off / 512;
+        int skip  = off % 512;
+        // M-064: cover the skip in the first sector (see Mkfs::readp_at).
+        int sectors = (skip + bufsize + 511) / 512;
         uint8_t* dst = (uint8_t*)buf;
-        int remaining = size;
+        int remaining = bufsize;
         for (int i = 0; i < sectors && remaining > 0; i++) {
-            rd(data_lba(fent.start_lba + (uint32_t)i), (uint16_t*)g_fsbuf);
-            int to_copy = (remaining > 512) ? 512 : remaining;
-            memcpy_(dst, g_fsbuf, to_copy);
-            dst += to_copy;   // NOT 512: the tail sector is short
+            rd(data_lba(fent.start_lba + (uint32_t)(first + i)),
+               (uint16_t*)g_fsbuf);
+            int from = (i == 0) ? skip : 0;
+            int to_copy = 512 - from;
+            if (to_copy > remaining) to_copy = remaining;
+            memcpy_(dst, g_fsbuf + from, to_copy);
+            dst += to_copy;
             remaining -= to_copy;
         }
-        return size;
+        return bufsize;
+    }
+
+    int read(const char* name, void* buf, int bufsize){
+        return read_at(name, 0, buf, bufsize);
+    }
+
+    // M-062: snapshot of the flat directory.  Returns the number of rows
+    // copied; `max` is the caller's buffer, 64 in the volume layer.  The
+    // entries are copied by value because g_fsbuf is reused per sector.
+    int list(FileEntry* out, int max){
+        if (!mounted || !out || max <= 0) return 0;
+        int n = 0;
+        for (int s = 0; s < SFS_DIR_SECT && n < max; s++) {
+            rd(dir_lba(s), (uint16_t*)g_fsbuf);
+            for (int e = 0; e < FS_ENTRY_PER_SEC && n < max; e++) {
+                FileEntry* fe = (FileEntry*)(g_fsbuf + e * FS_ENTRY_SIZE);
+                if (!fe->name[0]) continue;
+                memcpy_(&out[n], fe, FS_ENTRY_SIZE);
+                n++;
+            }
+        }
+        return n;
     }
 };
 
@@ -3929,6 +4459,7 @@ static uint32_t read_mbr_partition(int part_num, MbrPartition* out){
 class Fat32 {
 public:
     bool      mounted;
+    uint16_t  ch;               // ATA channel this partition lives on
     uint32_t  part_start;       // partition start LBA
     uint16_t  bytes_per_sector;
     uint8_t   sectors_per_cluster;
@@ -3939,11 +4470,17 @@ public:
     uint32_t  data_start;       // first data sector LBA
     uint32_t  total_sectors;
 
-    void init(){ mounted = false; }
+    void init(){ mounted = false; ch = ATA_PRIMARY; }
+
+    // M-062: the FAT partition sits on the DATA disk, not the boot disk,
+    // so the reader cannot hard-wire ata_read_sector (primary channel).
+    // `ch` is set by the volume layer before mount(); every sector read in
+    // this class goes through rd().
+    void rd(uint32_t lba, uint16_t* buf){ ata_read_sector_base(ch, lba, buf); }
 
     bool mount(uint32_t start_lba){
         part_start = start_lba;
-        ata_read_sector(start_lba, (uint16_t*)g_fsbuf);
+        rd(start_lba, (uint16_t*)g_fsbuf);
         uint8_t* bpb = g_fsbuf;
 
         // Check FAT signature
@@ -3985,7 +4522,7 @@ public:
         term.write("  Total sectors:   "); term.write_dec((int)total_sectors); term.write("\n");
 
         // Volume label (offset 71 in boot sector, 11 chars)
-        ata_read_sector(part_start, (uint16_t*)g_fsbuf);
+        rd(part_start, (uint16_t*)g_fsbuf);
         term.write("  Volume label:    ");
         for (int i = 0; i < 11; i++) {
             char c = (char)g_fsbuf[71 + i];
@@ -4006,7 +4543,7 @@ public:
             uint32_t lba = data_start + (cluster - 2) * sectors_per_cluster;
             // Read cluster into g_iobuf
             for (int s = 0; s < sectors_per_cluster && s * 512 < FS_IOBUF_SIZE; s++)
-                ata_read_sector(lba + s, (uint16_t*)(g_iobuf + s * 512));
+                rd(lba + s, (uint16_t*)(g_iobuf + s * 512));
 
             // Parse directory entries (32 bytes each)
             int entries = (sectors_per_cluster * 512) / 32;
@@ -4056,11 +4593,123 @@ public:
         if (count == 0) term.write("  (empty)\n");
     }
 
+
+    // Directory rows as FsEnt (8.3 names, lowercase preserved as stored).
+    int list(struct FsEnt* out, int max, int* total){
+        if (total) *total = 0;
+        if (!mounted) return 0;
+        int n = 0, all = 0;
+        uint32_t cluster = root_cluster;
+        for (int cl = 0; cl < 64; cl++){
+            if (cluster < 2 || cluster >= 0x0FFFFFF8) break;
+            uint32_t lba = data_start + (cluster - 2) * sectors_per_cluster;
+            for (int s = 0; s < sectors_per_cluster && s * 512 < FS_IOBUF_SIZE; s++)
+                rd(lba + s, (uint16_t*)(g_iobuf + s * 512));
+            int entries = (sectors_per_cluster * 512) / 32;
+            if (entries > FS_IOBUF_SIZE / 32) entries = FS_IOBUF_SIZE / 32;
+            bool end = false;
+            for (int e = 0; e < entries; e++){
+                uint8_t* de = g_iobuf + e * 32;
+                if (de[0] == 0x00){ end = true; break; }
+                if (de[0] == 0xE5) continue;
+                uint8_t attr = de[11];
+                if ((attr & 0x08) || (attr & 0x0F)) continue;
+                all++;
+                if (out && n < max){
+                    int k = 0;
+                    for (int i = 0; i < 8 && de[i] != ' '; i++) out[n].name[k++] = (char)de[i];
+                    if (de[8] != ' '){
+                        out[n].name[k++] = '.';
+                        for (int i = 8; i < 11 && de[i] != ' '; i++) out[n].name[k++] = (char)de[i];
+                    }
+                    for (; k < FS_NAME_LEN; k++) out[n].name[k] = 0;
+                    out[n].size = (attr & 0x10) ? 0 : *(uint32_t*)(de + 28);
+                    out[n].type = (attr & 0x10) ? 1 : 0;
+                    out[n].pad[0] = out[n].pad[1] = out[n].pad[2] = 0;
+                    n++;
+                }
+            }
+            if (end) break;
+            cluster = next_cluster(cluster);
+        }
+        if (total) *total = all;
+        return n;
+    }
+
+    int count(){ int t = 0; list(0, 0, &t); return t; }
+
+    // Whole-file read by 8.3 name (root directory only, same scope as ls).
+    int read_at(const char* name, int off, void* buf, int bufsize){
+        if (!mounted || !name || !buf || bufsize <= 0) return -1;
+        uint32_t cluster = root_cluster, start = 0, size = 0;
+        bool found = false;
+        for (int cl = 0; cl < 64 && !found; cl++){
+            if (cluster < 2 || cluster >= 0x0FFFFFF8) break;
+            uint32_t lba = data_start + (cluster - 2) * sectors_per_cluster;
+            for (int s = 0; s < sectors_per_cluster && s * 512 < FS_IOBUF_SIZE; s++)
+                rd(lba + s, (uint16_t*)(g_iobuf + s * 512));
+            int entries = (sectors_per_cluster * 512) / 32;
+            if (entries > FS_IOBUF_SIZE / 32) entries = FS_IOBUF_SIZE / 32;
+            bool end = false;
+            for (int e = 0; e < entries; e++){
+                uint8_t* de = g_iobuf + e * 32;
+                if (de[0] == 0x00){ end = true; break; }
+                if (de[0] == 0xE5) continue;
+                uint8_t attr = de[11];
+                if ((attr & 0x08) || (attr & 0x0F)) continue;
+                char nm[16]; int k = 0;
+                for (int i = 0; i < 8 && de[i] != ' '; i++) nm[k++] = (char)de[i];
+                if (de[8] != ' '){
+                    nm[k++] = '.';
+                    for (int i = 8; i < 11 && de[i] != ' '; i++) nm[k++] = (char)de[i];
+                }
+                nm[k] = 0;
+                if (strcmp_(nm, name) == 0){
+                    start = ((uint32_t)(*(uint16_t*)(de + 20)) << 16) |
+                            (uint32_t)(*(uint16_t*)(de + 26));
+                    size  = *(uint32_t*)(de + 28);
+                    found = true; break;
+                }
+            }
+            if (end || found) break;
+            cluster = next_cluster(cluster);
+        }
+        if (!found) return -1;
+        int total = (int)size;
+        if (off < 0) off = 0;
+        if (off >= total) return 0;
+        if (off + bufsize > total) bufsize = total - off;
+        uint8_t* dst = (uint8_t*)buf;
+        int left = bufsize;
+        int skip = off;
+        uint32_t cl2 = start;
+        for (int i = 0; i < 4096 && left > 0; i++){
+            if (cl2 < 2 || cl2 >= 0x0FFFFFF8) break;
+            uint32_t lba = data_start + (cl2 - 2) * sectors_per_cluster;
+            for (int s = 0; s < sectors_per_cluster; s++){
+                if (skip >= 512){ skip -= 512; continue; }
+                rd(lba + s, (uint16_t*)g_fsbuf);
+                int from = skip; skip = 0;
+                int cp = 512 - from;
+                if (cp > left) cp = left;
+                memcpy_(dst, g_fsbuf + from, cp);
+                dst += cp; left -= cp;
+                if (left <= 0) break;
+            }
+            cl2 = next_cluster(cl2);
+        }
+        return bufsize;
+    }
+
+    int read(const char* name, void* buf, int bufsize){
+        return read_at(name, 0, buf, bufsize);
+    }
+
 private:
     uint32_t next_cluster(uint32_t cluster){
         uint32_t fat_offset = cluster * 4;
         uint32_t fat_sector = part_start + reserved_sectors + fat_offset / 512;
-        ata_read_sector(fat_sector, (uint16_t*)g_fsbuf);
+        rd(fat_sector, (uint16_t*)g_fsbuf);
         uint32_t entry = *(uint32_t*)(g_fsbuf + (fat_offset % 512));
         return entry & 0x0FFFFFFF;
     }
@@ -4069,6 +4718,375 @@ private:
 static Mkfs   mkfs;
 static Sfs    sfs;
 static Fat32  fat32;
+
+// =====================================================================
+//  M-062: multi-volume view for the file manager payload
+// ---------------------------------------------------------------------
+//  Three volumes, ONE api, ids mirrored in include/nexos/abi_v1.h:
+//    0  SFS    system volume, mapped out of the boot image   READ-ONLY
+//    1  MKFS   user data disk (secondary channel)            read-write
+//    2  FAT32  FAT partition found on that same data disk    READ-ONLY
+//
+//  WHY SFS IS READ-ONLY (measured, not assumed): its superblock declares
+//  100 files over 16411 sectors while free_lba already sits at 17211 --
+//  tools/sfs_gen.py packs the volume completely full.  A "write" there
+//  would fail halfway at best and overwrite live payloads at worst, so
+//  the volume layer refuses with -EROFS and the UI draws a lock instead
+//  of a lie.  FAT32 is read-only for the mirror-image reason: the reader
+//  has no FAT-chain allocator, and adding one is a separate project.
+//
+//  WHY PATHS ARE ABSOLUTE: the payload may run several instances, each in
+//  its own folder; the kernel therefore keeps no "current directory" for
+//  it.  Every call resolves its own path from the volume root.
+//
+//  CONCURRENCY: the ATA PIO path shares g_fsbuf and is not re-entrant, so
+//  each entry point takes g_fsv_busy and a second caller gets -EBUSY
+//  instead of interleaving sector reads with the first one.
+// =====================================================================
+
+#define FSV_SFS    0
+#define FSV_MKFS   1
+#define FSV_FAT32  2
+#define FSV_N      3
+
+#define FSV_EBUSY   16
+#define FSV_EROFS   30
+#define FSV_ENOENT   2
+#define FSV_EIO      5
+#define FSV_EINVAL  22
+#define FSV_E2BIG   27
+
+static volatile int g_fsv_busy = 0;
+static FileEntry    g_fsv_ents[32];
+
+// The copy buffer is taken from the HEAP, not .bss: kernel64 .bss already
+// sits within ~40 KiB of HEAP_START (the linker script asserts it), and a
+// 64 KiB static array pushed it over the line.  Allocated once, lazily.
+static uint8_t*     g_fsv_iobuf = 0;
+static int          g_fsv_iobuf_len = 0;
+
+static uint8_t* fsv_iobuf_get(int* size){
+    if (!g_fsv_iobuf){
+        g_fsv_iobuf = (uint8_t*)kmalloc(64 * 1024);
+        g_fsv_iobuf_len = g_fsv_iobuf ? (64 * 1024) : 0;
+    }
+    if (size) *size = g_fsv_iobuf_len;
+    return g_fsv_iobuf;
+}
+
+static int  fsv_enter(void){ if (g_fsv_busy) return 0; g_fsv_busy = 1; return 1; }
+static void fsv_leave(void){ g_fsv_busy = 0; }
+
+// ---- FAT32 autoprobe -------------------------------------------------
+//  The FAT partition lives on the SAME data disk as MKFS (the boot image
+//  carries no partition table at all), so the probe only runs once MKFS
+//  has proved a secondary disk answers -- otherwise it would burn the
+//  whole ATA timeout budget reading a channel with no drive on it.
+static int fsv_fat_try(uint16_t ch){
+    ata_read_sector_base(ch, 0, (uint16_t*)g_fsbuf);
+    uint8_t* mbr = g_fsbuf;
+    if (mbr[510] != 0x55 || mbr[511] != 0xAA) return 0;
+    for (int i = 0; i < 4; i++){
+        uint8_t*  e     = mbr + 446 + i * 16;
+        uint8_t   type  = e[4];
+        uint32_t  start = *(uint32_t*)(e + 8);
+        if (!is_fat_type(type) || start == 0) continue;
+        fat32.ch = ch;
+        if (fat32.mount(start)){
+            serial_puts("[K64-FSV] FAT32 mounted at LBA ");
+            serial_puts_dec((int)start);
+            serial_puts("\n");
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// ---- path helpers ----------------------------------------------------
+//  "/docs/notes.txt" -> dir="/docs", base="notes.txt".  Returns 0 on ok.
+static int fsv_split(const char* path, char* dir, int dlen,
+                     char* base, int blen){
+    if (!path || !path[0]) return -1;
+    int last = -1, n = 0;
+    while (path[n]){ if (path[n] == '/' || path[n] == '\\') last = n; n++; }
+    int b = 0;
+    for (int i = last + 1; path[i] && b < blen - 1; i++) base[b++] = path[i];
+    base[b] = 0;
+    if (!b) return -1;
+    int d = 0;
+    for (int i = 0; i <= last && d < dlen - 1; i++) dir[d++] = path[i];
+    dir[d] = 0;
+    return 0;
+}
+
+static int fsv_base_only(const char* path, char* base, int blen){
+    char dir[96];
+    return fsv_split(path, dir, (int)sizeof(dir), base, blen);
+}
+
+// ============================ public API ==============================
+extern "C" int kfsv_vol_info(int vol, char* id, int* mounted, int* ro,
+                             int* files, int* kb_total, int* kb_free){
+    if (id)      id[0] = 0;
+    if (mounted)  *mounted  = 0;
+    if (ro)       *ro       = 1;
+    if (files)    *files    = 0;
+    if (kb_total) *kb_total = 0;
+    if (kb_free)  *kb_free  = 0;
+
+    if (vol == FSV_SFS){
+        if (id){ id[0]='S'; id[1]='F'; id[2]='S'; id[3]=0; }
+        if (!sfs.mounted) return 0;
+        if (mounted)  *mounted  = 1;
+        if (ro)       *ro       = 1;
+        if (files)    *files    = (int)sfs.sb.file_count;
+        if (kb_total) *kb_total = (int)(sfs.sb.total_sectors / 2);
+        return 1;
+    }
+    if (vol == FSV_MKFS){
+        if (id){ id[0]='M'; id[1]='K'; id[2]='F'; id[3]='S'; id[4]=0; }
+        if (!mkfs.mounted) return 0;
+        if (mounted)  *mounted  = 1;
+        if (ro)       *ro       = 0;
+        if (files)    *files    = (int)mkfs.sb.file_count;
+        if (kb_total) *kb_total = MKFS_DATA_SECTORS / 2;
+        if (kb_free)  *kb_free  = mkfs.kb_free();
+        return 1;
+    }
+    if (vol == FSV_FAT32){
+        if (id){ id[0]='F'; id[1]='A'; id[2]='T'; id[3]='3'; id[4]='2'; id[5]=0; }
+        if (!fat32.mounted) return 0;
+        if (mounted)  *mounted  = 1;
+        if (ro)       *ro       = 1;
+        if (files)    *files    = fat32.count();
+        if (kb_total) *kb_total = (int)(fat32.total_sectors / 2);
+        return 1;
+    }
+    return 0;
+}
+
+// Called once per volume-list poll so a disk attached after boot still
+// shows up.  Cheap: it returns immediately when a volume is mounted.
+extern "C" void kfsv_probe(void){
+    if (fat32.mounted) return;
+    if (mkfs.mounted){
+        fsv_fat_try(ATA_SECONDARY);
+        return;
+    }
+    fsv_fat_try(ATA_PRIMARY);
+}
+
+extern "C" int kfsv_list(int vol, const char* path, void* out, int max,
+                         int* total){
+    if (total) *total = 0;
+    if (max < 0 || max > 64) return -FSV_EINVAL;
+    if (!fsv_enter()) return -FSV_EBUSY;
+    FsEnt* dst = (FsEnt*)out;
+    int n = 0, all = 0;
+    int rc = 0;
+
+    if (vol == FSV_SFS){
+        if (!sfs.mounted){ rc = -FSV_ENOENT; goto out; }
+        const char* p = path ? path : "";
+        while (*p == '/' || *p == '\\') p++;
+        if (*p){ rc = -FSV_EINVAL; goto out; }   // flat volume: root only
+        all = sfs.list(g_fsv_ents, 32);
+        for (int i = 0; i < all && n < max; i++){
+            for (int k = 0; k < FS_NAME_LEN; k++) dst[n].name[k] = g_fsv_ents[i].name[k];
+            dst[n].size  = g_fsv_ents[i].size;
+            dst[n].type  = g_fsv_ents[i].type;
+            dst[n].pad[0] = dst[n].pad[1] = dst[n].pad[2] = 0;
+            n++;
+        }
+    } else if (vol == FSV_MKFS){
+        if (!mkfs.mounted){ rc = -FSV_ENOENT; goto out; }
+        int ok = 0;
+        uint16_t parent = mkfs.respath(path, &ok);
+        if (!ok){ rc = -FSV_ENOENT; goto out; }
+        int c = mkfs.listp(parent, g_fsv_ents, max < 32 ? max : 32, &all);
+        for (int i = 0; i < c && n < max; i++){
+            for (int k = 0; k < FS_NAME_LEN; k++) dst[n].name[k] = g_fsv_ents[i].name[k];
+            dst[n].size  = g_fsv_ents[i].size;
+            dst[n].type  = g_fsv_ents[i].type;
+            dst[n].pad[0] = dst[n].pad[1] = dst[n].pad[2] = 0;
+            n++;
+        }
+    } else if (vol == FSV_FAT32){
+        if (!fat32.mounted){ rc = -FSV_ENOENT; goto out; }
+        const char* p = path ? path : "";
+        while (*p == '/' || *p == '\\') p++;
+        if (*p){ rc = -FSV_EINVAL; goto out; }
+        n = fat32.list(dst, max, &all);
+    } else {
+        rc = -FSV_EINVAL;
+    }
+out:
+    if (total) *total = all;
+    fsv_leave();
+    return rc ? rc : n;
+}
+
+// Internal read (caller already holds g_fsv_busy).
+static int fsv_read_at_locked(int vol, const char* path, int off,
+                              unsigned char* buf, int len){
+    char base[FS_NAME_LEN + 2];
+    if (fsv_base_only(path, base, (int)sizeof(base)) != 0) return -FSV_EINVAL;
+    if (vol == FSV_SFS)
+        return sfs.mounted ? sfs.read_at(base, off, buf, len) : -FSV_ENOENT;
+    if (vol == FSV_MKFS){
+        if (!mkfs.mounted) return -FSV_ENOENT;
+        char dir[96], b2[FS_NAME_LEN + 2];
+        if (fsv_split(path, dir, (int)sizeof(dir), b2, (int)sizeof(b2)) != 0)
+            return -FSV_EINVAL;
+        int ok = 0;
+        uint16_t parent = mkfs.respath(dir, &ok);
+        if (!ok) return -FSV_ENOENT;
+        return mkfs.readp_at(parent, b2, off, buf, len);
+    }
+    if (vol == FSV_FAT32)
+        return fat32.mounted ? fat32.read_at(base, off, buf, len) : -FSV_ENOENT;
+    return -FSV_EINVAL;
+}
+
+// M-064: offset form.  A reader that has to stream (the media player) gets
+// one 8 KiB page per call from FS_OP READ, so it needs a start point.
+extern "C" int kfsv_read_at(int vol, const char* path, int off,
+                            unsigned char* buf, int len){
+    if (len <= 0) return -FSV_EINVAL;
+    if (!fsv_enter()) return -FSV_EBUSY;
+    int r = fsv_read_at_locked(vol, path, off, buf, len);
+    fsv_leave();
+    return r;
+}
+
+extern "C" int kfsv_read(int vol, const char* path, unsigned char* buf,
+                         int len){
+    return kfsv_read_at(vol, path, 0, buf, len);
+}
+
+extern "C" int kfsv_write(int vol, const char* path, const unsigned char* buf,
+                          int len){
+    if (vol != FSV_MKFS) return -FSV_EROFS;
+    if (!mkfs.mounted)   return -FSV_ENOENT;
+    int bufmax = 0;
+    if (!fsv_iobuf_get(&bufmax)) return -FSV_EIO;
+    if (len < 0 || len > bufmax) return -FSV_E2BIG;
+    if (!fsv_enter()) return -FSV_EBUSY;
+    char dir[96], base[FS_NAME_LEN + 2];
+    int r = fsv_split(path, dir, (int)sizeof(dir), base, (int)sizeof(base));
+    if (r != 0){ fsv_leave(); return -FSV_EINVAL; }
+    int ok = 0;
+    uint16_t parent = mkfs.respath(dir, &ok);
+    if (!ok){ fsv_leave(); return -FSV_ENOENT; }
+    r = mkfs.createp(parent, base, buf, len);
+    fsv_leave();
+    serial_puts("[K64-FSV] write ");
+    serial_puts(base);
+    serial_puts(" bytes=");
+    serial_puts_dec(len);
+    serial_puts(" rc=");
+    serial_puts_dec(r);
+    serial_puts("\n");
+    return r;
+}
+
+extern "C" int kfsv_delete(int vol, const char* path){
+    if (vol != FSV_MKFS) return -FSV_EROFS;
+    if (!mkfs.mounted)   return -FSV_ENOENT;
+    if (!fsv_enter()) return -FSV_EBUSY;
+    char dir[96], base[FS_NAME_LEN + 2];
+    int r = fsv_split(path, dir, (int)sizeof(dir), base, (int)sizeof(base));
+    if (r != 0){ fsv_leave(); return -FSV_EINVAL; }
+    int ok = 0;
+    uint16_t parent = mkfs.respath(dir, &ok);
+    if (!ok){ fsv_leave(); return -FSV_ENOENT; }
+    r = mkfs.removep(parent, base);
+    fsv_leave();
+    serial_puts("[K64-FSV] delete ");
+    serial_puts(path ? path : "?");
+    serial_puts(" rc=");
+    serial_puts_dec(r);
+    serial_puts("\n");
+    if (r == -3) return -39;      /* ENOTEMPTY */
+    return r;
+}
+
+extern "C" int kfsv_mkdir(int vol, const char* path){
+    if (vol != FSV_MKFS) return -FSV_EROFS;
+    if (!mkfs.mounted)   return -FSV_ENOENT;
+    if (!fsv_enter()) return -FSV_EBUSY;
+    char dir[96], base[FS_NAME_LEN + 2];
+    int r = fsv_split(path, dir, (int)sizeof(dir), base, (int)sizeof(base));
+    if (r != 0){ fsv_leave(); return -FSV_EINVAL; }
+    int ok = 0;
+    uint16_t parent = mkfs.respath(dir, &ok);
+    if (!ok){ fsv_leave(); return -FSV_ENOENT; }
+    r = mkfs.mkdirp(parent, base);
+    fsv_leave();
+    serial_puts("[K64-FSV] mkdir ");
+    serial_puts(path ? path : "?");
+    serial_puts(" rc=");
+    serial_puts_dec(r);
+    serial_puts("\n");
+    return r;
+}
+
+extern "C" int kfsv_rename(int vol, const char* path, const char* newname){
+    if (vol != FSV_MKFS) return -FSV_EROFS;
+    if (!mkfs.mounted)   return -FSV_ENOENT;
+    if (!newname || !newname[0]) return -FSV_EINVAL;
+    if (!fsv_enter()) return -FSV_EBUSY;
+    char dir[96], base[FS_NAME_LEN + 2];
+    int r = fsv_split(path, dir, (int)sizeof(dir), base, (int)sizeof(base));
+    if (r != 0){ fsv_leave(); return -FSV_EINVAL; }
+    int ok = 0;
+    uint16_t parent = mkfs.respath(dir, &ok);
+    if (!ok){ fsv_leave(); return -FSV_ENOENT; }
+    r = mkfs.renamep(parent, base, newname);
+    fsv_leave();
+    serial_puts("[K64-FSV] rename ");
+    serial_puts(base);
+    serial_puts(" -> ");
+    serial_puts(newname);
+    serial_puts(" rc=");
+    serial_puts_dec(r);
+    serial_puts("\n");
+    return r;
+}
+
+// Cross-volume copy: read the source into the kernel buffer, then create
+// it at the destination.  One copy at a time (g_fsv_busy), which is the
+// same guarantee the ATA layer gives everything else.
+extern "C" int kfsv_copy(int svol, const char* spath, int dvol,
+                         const char* dpath){
+    if (dvol != FSV_MKFS) return -FSV_EROFS;
+    if (!mkfs.mounted)    return -FSV_ENOENT;
+    char dir[96], base[FS_NAME_LEN + 2];
+    if (fsv_split(dpath && dpath[0] ? dpath : spath,
+                  dir, (int)sizeof(dir), base, (int)sizeof(base)) != 0)
+        return -FSV_EINVAL;
+    if (!fsv_enter()) return -FSV_EBUSY;
+    int bufmax = 0;
+    uint8_t* iob = fsv_iobuf_get(&bufmax);
+    if (!iob){ fsv_leave(); return -FSV_EIO; }
+    int r = fsv_read_at_locked(svol, spath, 0, iob, bufmax);
+    if (r < 0){ fsv_leave(); return r; }
+    int ok = 0;
+    uint16_t parent = mkfs.respath(dir, &ok);
+    if (!ok){ fsv_leave(); return -FSV_ENOENT; }
+    int w = mkfs.createp(parent, base, iob, r);
+    fsv_leave();
+    serial_puts("[K64-FSV] copy ");
+    serial_puts(spath ? spath : "?");
+    serial_puts(" -> ");
+    serial_puts(base);
+    serial_puts(" bytes=");
+    serial_puts_dec(r);
+    serial_puts(" rc=");
+    serial_puts_dec(w);
+    serial_puts("\n");
+    return w;
+}
 
 // =====================================================================
 //  Memory Management: Physical (PMM) + Virtual (VMM) + Heap
@@ -4094,12 +5112,26 @@ constexpr uint32_t PMM_MAX_PAGES   = 1u * 1024 * 1024 * 1024 / PAGE_SIZE; // 262
 // corrupt each other -> blank desktop).  0x400000 leaves room for the 1 MiB
 // PMM bitmap that now follows .bss (ends ~0x33ACF8) and matches the 32-bit
 // kernel's heap convention.
-// 0x800000 is the highest this can go while HEAP_SIZE is 16 MiB: HEAP_END
-// must stay at or below LMBOOT_BASE (0x1800000).  Raised from 0x610000 for
-// the FreeType + HarfBuzz + package-manager .bss (font stack, 2026-12-05);
-// linker64.ld asserts __bss_end against the same number.
-constexpr uint32_t HEAP_START      = 0x800000;     // 8 MiB
-constexpr uint32_t HEAP_SIZE       = 0x1000000;    // 16 MiB (expanded for AI engine)
+// HEAP_END must stay at or below LMBOOT_BASE (0x1800000).  Raised from
+// 0x610000 for the FreeType + HarfBuzz + package-manager .bss (font stack,
+// 2026-12-05); linker64.ld asserts __bss_end against the same number.
+// 2026-12-18: shifted HEAP_START 0x800000 -> 0x820000 (+128 KiB) and trimmed
+// HEAP_SIZE by the same amount so the new hw/security modules' .bss fits
+// while HEAP_END stays pinned at 0x1800000.  Total heap capacity is unchanged.
+// 2026-12-18 (M-067): shifted HEAP_START 0x820000 -> 0x840000 (+128 KiB) and
+// trimmed HEAP_SIZE by the same amount again.  Measured __bss_end with the
+// vendored KerneTile CPU rasterizer linked in is 0x8313B0, which overran the
+// old 0x820000 by 70,576 B.  0x840000 leaves 61,520 B of headroom.
+// HEAP_END stays pinned at 0x1800000, so total heap capacity is unchanged
+// (just 128 KiB less of it, by the same 128 KiB the kernel image grew).
+// 2026-12-19 (M-071): 0x844000 -> 0x854000 (+64 KiB) for the L9 desktop
+// render tree; HEAP_SIZE trimmed by the same amount to keep HEAP_END pinned.
+//
+// INVARIANT (break it and the build fails at link time):
+//   HEAP_START + HEAP_SIZE == 0x1800000 == LMBOOT_BASE
+//   linker64.ld ASSERT(__bss_end <= <HEAP_START>)  <- must be kept in sync
+constexpr uint32_t HEAP_START      = 0x854000;     // 8 MiB + 336 KiB (KTUI L1~L9 bss)
+constexpr uint32_t HEAP_SIZE       = 0xFAC000;     // ~15.67 MiB (trimmed to pin HEAP_END)
 constexpr uint32_t HEAP_END        = HEAP_START + HEAP_SIZE;
 
 // Boot scratch region owned by the 32-bit kernel's linker.ld (.lmboot block).
@@ -5595,16 +6627,116 @@ static void lx_hostq_push(uint8_t b){
 }
 static int lx_hostq_empty(void){ return g_lx_hostq_head == g_lx_hostq_tail; }
 
+/* ---- Real winsrv Linux terminal window --------------------------------
+ * The full-screen guest still owns the LFB by design.  For a real window we
+ * must NOT paint the LFB from the guest at all: the compositor is alive and
+ * running between VMRUN slices.  So the same 0x621 byte stream is captured
+ * into this private 80x25 buffer and rasterised into a scratch framebuffer
+ * that APP_LINUX_GUEST blits like any other guest frame.  Nothing here calls
+ * gui_exit() or fb_console_set_guest_owns() -- that is the whole point. */
+#define LXWIN_COLS      80
+#define LXWIN_ROWS      25
+#define LXWIN_FB_W      800
+#define LXWIN_FB_H      450
+#define LXWIN_CW        10
+#define LXWIN_CH        18
+static int      g_lxwin_active = 0;
+static int      g_lxwin_dirty  = 1;
+static int      g_lxwin_row    = 0;
+static int      g_lxwin_col    = 0;
+static uint8_t  g_lxwin_text[LXWIN_COLS * LXWIN_ROWS];
+static uint32_t* g_lxwin_fb   = 0;
+static int      g_lxwin_done_reported = 0;
+static void lxwin_put(uint8_t b);
+
 /* One guest console byte -> the NexOS text terminal.  '\r' is dropped: the
  * guest's ttyS0 console emits CRLF, and Terminal's line model has no carriage
  * return (it would be stored as a character and eat a cell of every line). */
 static void lx_con_put(uint8_t b){
     if (b == '\r') return;
     g_lx_con_bytes++;
+    if (g_lxwin_active){ lxwin_put(b); return; }   /* window owns this stream */
     if (g_lx_cap_on) lx_cap_push(b);
     if (g_lx_cap_stream){ lx_stream_byte(b); return; }  /* draw now */
     term.put_char((char)b);
     g_lx_con_pending++;
+}
+
+/* ---- window terminal buffer ----------------------------------------- */
+static void lxwin_clear(void){
+    for (int i = 0; i < LXWIN_COLS * LXWIN_ROWS; i++) g_lxwin_text[i] = ' ';
+    g_lxwin_row = g_lxwin_col = 0;
+    g_lxwin_dirty = 1;
+}
+static void lxwin_scroll(void){
+    for (int r = 0; r < LXWIN_ROWS - 1; r++)
+        for (int c = 0; c < LXWIN_COLS; c++)
+            g_lxwin_text[r * LXWIN_COLS + c] =
+                g_lxwin_text[(r + 1) * LXWIN_COLS + c];
+    for (int c = 0; c < LXWIN_COLS; c++)
+        g_lxwin_text[(LXWIN_ROWS - 1) * LXWIN_COLS + c] = ' ';
+    g_lxwin_row = LXWIN_ROWS - 1;
+}
+static void lxwin_newline(void){
+    g_lxwin_col = 0;
+    if (++g_lxwin_row >= LXWIN_ROWS) lxwin_scroll();
+    g_lxwin_dirty = 1;
+}
+static void lxwin_put(uint8_t b){
+    if (b == '\n'){ lxwin_newline(); return; }
+    if (b == 8){ if (g_lxwin_col) g_lxwin_col--; g_lxwin_dirty = 1; return; }
+    if (b == '\t'){
+        g_lxwin_col = (g_lxwin_col + 8) & ~7;
+        if (g_lxwin_col >= LXWIN_COLS) lxwin_newline();
+        g_lxwin_dirty = 1;
+        return;
+    }
+    if (b < 0x20 || b >= 0x7F) return;
+    g_lxwin_text[g_lxwin_row * LXWIN_COLS + g_lxwin_col] = b;
+    if (++g_lxwin_col >= LXWIN_COLS) lxwin_newline();
+    g_lxwin_dirty = 1;
+}
+
+/* Rasterise the private buffer into the scratch framebuffer with the same
+ * vector font the text console uses.  vec_glyph()'s buffer lives only until
+ * the next call, so each glyph is blended immediately -- never cached. */
+static void lxwin_render(void){
+    if (!g_lxwin_fb) return;
+    for (int i = 0; i < LXWIN_FB_W * LXWIN_FB_H; i++)
+        g_lxwin_fb[i] = 0x000D1117u;             /* deep terminal blue-black */
+    const uint32_t fg = 0x00E6EDF3u;
+    for (int r = 0; r < LXWIN_ROWS; r++){
+        for (int c = 0; c < LXWIN_COLS; c++){
+            uint32_t cp = g_lxwin_text[r * LXWIN_COLS + c];
+            if (cp == ' ') continue;
+            int gw = 0, gh = 0, xo = 0, yo = 0;
+            const uint8_t* gl = vec_glyph(cp, 16, &gw, &gh, &xo, &yo);
+            if (!gl) continue;
+            int ox = c * LXWIN_CW + 1 + xo;
+            int oy = r * LXWIN_CH + 1 + yo;
+            for (int gy = 0; gy < gh; gy++){
+                int dy = oy + gy;
+                if (dy < 0 || dy >= LXWIN_FB_H) continue;
+                for (int gx = 0; gx < gw; gx++){
+                    int dx = ox + gx;
+                    if (dx < 0 || dx >= LXWIN_FB_W) continue;
+                    uint32_t a = gl[gy * gw + gx];
+                    if (!a) continue;
+                    if (a > 255u) a = 255u;
+                    uint32_t d = g_lxwin_fb[dy * LXWIN_FB_W + dx];
+                    uint32_t rr = (((fg >> 16) & 0xFFu) * a +
+                                   ((d  >> 16) & 0xFFu) * (255u - a)) / 255u;
+                    uint32_t gg = (((fg >> 8) & 0xFFu) * a +
+                                   ((d  >> 8) & 0xFFu) * (255u - a)) / 255u;
+                    uint32_t bb = ((fg & 0xFFu) * a +
+                                   (d & 0xFFu) * (255u - a)) / 255u;
+                    g_lxwin_fb[dy * LXWIN_FB_W + dx] =
+                        (rr << 16) | (gg << 8) | bb;
+                }
+            }
+        }
+    }
+    g_lxwin_dirty = 0;
 }
 
 /* The guest KERNEL log (0x3F8).  Never captured -- see the block comment
@@ -5719,6 +6851,100 @@ static void cmd_runfs(const char* name){
 // =====================================================================
 //  Shutdown / Reboot  -  ACPI power-off + keyboard controller reset
 // =====================================================================
+// ---- New hardware/security modules ---------------------------------------
+// Self-contained TUs linked into the 64-bit kernel.  They own their own
+// serial/PIO/MMIO helpers; kernel64.cpp merely exposes them through `hw`.
+// paging64 is intentionally NOT wired into the #PF path: entry64.asm's
+// isr_common halts after fault_common (no iretq resume), and the module is a
+// skeleton (no dirty writeback / no lock).  It is exercised on demand via
+// `hw paging selftest` and `hw paging pf` only.
+extern "C" {
+    void paging64_init(void);
+    void paging64_selftest(void);
+    void paging64_get_stats(void* out);
+    int  nvme64_init(void);
+    int  nvme64_read(uint64_t lba, void* buf, uint32_t n);
+    int  nvme64_write(uint64_t lba, const void* buf, uint32_t n);
+    void nvme64_selftest(void);
+    int  usb64_init(void);
+    void usb64_poll(void);
+    void usb64_selftest(void);
+    int  usb64_controller_count(void);
+    int  usb64_keyboard_ready(void);
+    int  usb64_keyboard_last_key(void);
+    int  usb64_keyboard_consume(uint8_t* out);
+    int  pm64_init(void);
+    int  pm64_shutdown(void);
+    int  pm64_suspend(void);
+    int  pm64_reboot(void);
+    void pm64_selftest(void);
+    int  wifi64_init(void);
+    int  wifi64_scan(void);
+    void wifi64_selftest(void);
+    void sec64_init(void);
+    int  sec64_syscall_allowed(const void* cred, uint32_t syscall_nr);
+    void sec64_selftest(void);
+}
+
+// KerneTile CPU 瓦片光栅器胶水（M-067，third_party/kernetile，MIT）。
+// 自带 COM1 输出，不碰 kernel64 static；shell 入口 `kt [selftest|status]`。
+extern "C" {
+    void kt64_cmd(const char* args);
+    void kt64_status(void);
+    int  kt64_selftest(void);
+
+    // KTUI widget framework (L1..L5, third_party/ktui). 自带 COM1 输出。
+    void ktui_cmd(const char* args);
+    void ktui_status(void);
+    int  ktui_selftest(void);
+}
+
+// `hw <module> [action]` — unified probe point for the new subsystems.
+// Actions: init / selftest / status / shutdown / reboot / suspend / scan / poll.
+static void cmd_hw(const char* args){
+    char sub[24] = {0}, act[24] = {0};
+    int i = 0;
+    while (args[i] && args[i] != ' ' && i < 23){ sub[i] = args[i]; i++; }
+    int j = i; while (args[j] == ' ') j++;
+    int k = 0;
+    while (args[j] && args[j] != ' ' && k < 23){ act[k] = args[j]; j++; k++; }
+    if (!sub[0]){
+        serial_puts("[HW] usage: hw <paging|nvme|usb|pm|wifi|security|all> [init|selftest|status|shutdown|reboot|suspend|scan|poll]\n");
+        return;
+    }
+    bool all = !strcmp_(sub, "all");
+    bool s_paging = all || !strcmp_(sub, "paging");
+    bool s_nvme   = all || !strcmp_(sub, "nvme");
+    bool s_usb    = all || !strcmp_(sub, "usb");
+    bool s_pm     = all || !strcmp_(sub, "pm");
+    bool s_wifi   = all || !strcmp_(sub, "wifi");
+    bool s_sec    = all || !strcmp_(sub, "security");
+    bool do_init = !act[0] || !strcmp_(act, "init");
+    bool do_self = !strcmp_(act, "selftest") || !strcmp_(act, "status");
+
+    if (do_init){
+        if (s_pm)     serial_puts("[HW] pm init rc="), serial_dec(pm64_init()),   serial_puts("\n");
+        if (s_sec)    sec64_init();
+        if (s_paging) paging64_init();
+        if (s_nvme)   { serial_puts("[HW] nvme controllers="); serial_dec(nvme64_init()); serial_puts("\n"); }
+        if (s_usb)    { serial_puts("[HW] usb xhci controllers="); serial_dec(usb64_init()); serial_puts("\n"); }
+        if (s_wifi)   { serial_puts("[HW] wifi nics="); serial_dec(wifi64_init()); serial_puts("\n"); }
+    }
+    if (s_pm && !strcmp_(act, "shutdown")){ pm64_shutdown(); return; }
+    if (s_pm && !strcmp_(act, "reboot")){ pm64_reboot(); return; }
+    if (s_pm && !strcmp_(act, "suspend")){ pm64_suspend(); return; }
+    if (s_usb && !strcmp_(act, "poll")){ for (int n=0;n<16;n++) usb64_poll(); serial_puts("[HW] usb polled 16x\n"); return; }
+    if (s_wifi && !strcmp_(act, "scan")){ serial_dec(wifi64_scan()); serial_puts("\n"); return; }
+    if (do_self){
+        if (s_paging) paging64_selftest();
+        if (s_nvme)   nvme64_selftest();
+        if (s_usb)    usb64_selftest();
+        if (s_pm)     pm64_selftest();
+        if (s_wifi)   wifi64_selftest();
+        if (s_sec)    sec64_selftest();
+    }
+}
+
 static void cmd_shutdown(){
     term.set_color(make_color(YELLOW, BLACK));
     term.write("\nShutting down...\n");
@@ -7396,7 +8622,8 @@ static const char* g_cmd_table[] = {
     // like non-commands.
     "winapp", "probe64", "ringspace", "pkgs",
     "drvlist", "drvload", "drvunload", "drvreload", "drvstat",
-    "irqstat", "irqprobe", "smpstat", "smpipi", "pkgcur"
+    "irqstat", "irqprobe", "irqstore", "smpstat", "smpipi", "pkgcur",
+    "spawn64", "preempt"
 };
 static const int g_cmd_count = sizeof(g_cmd_table)/sizeof(g_cmd_table[0]);
 
@@ -8628,6 +9855,7 @@ static void cmd_irqstat(const char* args){
 
 // ring-3 probe command (user64.cpp): runs a flat 64-bit blob in ring 3
 extern "C" void cmd_probe64(const char* args);
+extern "C" void cmd_probe64p(const char* args);
 extern "C" void pkgexec_init(void);
 extern "C" long pkgexec_run(const char* id);
 extern "C" int  pkgexec_count(void);
@@ -8637,10 +9865,19 @@ extern "C" int  winsrv_window_count(void);
 extern "C" int  winsrv_owner_window_count(const char* id);
 extern "C" int  winsrv_drag_test(int handle, int x, int y);  // pkgs drag
 extern "C" void winsrv_mouse_button(int x, int y, int down, int right); // P2f
+extern "C" void winsrv_mouse(int x, int y, int down);   // M-062: pkgs pdrag
+extern "C" int  winsrv_motion(int x, int y, int left);  // M-062: pointer motion
+extern "C" int  winsrv_key(char ch);                    // M-062: pkgs key
+extern "C" int  winsrv_win_rect(int handle, int* out);  // M-062: pkgs winpos
+extern "C" int  winsrv_drag_probe(int* out);            // M-063: pkgs dragstat
+extern "C" int  winsrv_win_probe(int idx, int* out);     // M-064: pkgs winenum
+extern "C" const char* winsrv_win_owner(int idx);        // M-064
+extern "C" int  winsrv_focus_handle(void);               // M-064
 extern "C" int  winsrv_minimize(int handle);            // P2g: taskbar
 extern "C" int  winsrv_restore(int handle);             // P2g: taskbar
 extern "C" int  winsrv_close_handle(int handle);        // P2g: taskbar CLOSE
 extern "C" long pkg_sched_launch(const char* id);            // pkgs launch
+extern "C" long pkg_sched_launch_ex(const char* id, int multi);
 extern "C" int  pkg_sched_count(void);
 extern "C" unsigned pkg_sched_ticks(void);
 extern "C" int  pkg_sched_ps(void* out, int max);            // pkgs ps
@@ -8708,8 +9945,8 @@ static void cmd_pkgs(const char* args){
         term.write(" live\n");
         // P2d: live scheduler processes (resident ring-3 programs).
         {
-            static unsigned char psbuf[3 * 72];   // >= 3 rows: id[64]+u32+u32
-            int pn = pkg_sched_ps(psbuf, 3);
+            static unsigned char psbuf[8 * 72];   // >= SCHED_MAX rows: id[64]+u32+u32
+            int pn = pkg_sched_ps(psbuf, 8);
             term.write("processes: ");
             {
                 char b[12]; int k = 0, v = pkg_sched_count();
@@ -8748,7 +9985,11 @@ static void cmd_pkgs(const char* args){
         term.write("desktop: ");
         term.write_dec(winsrv_desktop_get() + 1);
         term.write(" of 4\n");
-        term.write("usage: pkgs list | pkgs run <id> | pkgs close <id> | pkgs drag <handle> <x> <y> | pkgs click <x> <y> | pkgs rclick <x> <y> | pkgs minimize <handle> | pkgs restore <handle> | pkgs closewin <handle>\n");
+        term.write("usage: pkgs list | pkgs run <id> | pkgs launch <id> [new] | pkgs close <id> |\n"
+                   "       pkgs drag <handle> <x> <y> | pkgs click <x> <y> | pkgs rclick <x> <y> |\n"
+                   "       pkgs key <ch> | pkgs pdrag <x0> <y0> <x1> <y1> |\n"
+                   "       pkgs draghold <x0> <y0> <x1> <y1> | pkgs dragrelease <x> <y> |\n"
+                   "       pkgs dragstat | pkgs winenum | pkgs minimize <handle> | pkgs restore <handle> | pkgs closewin <handle>\n");
         return;
     }
     if (args[0] == 'r' && args[1] == 'u' && args[2] == 'n' &&
@@ -8792,15 +10033,26 @@ static void cmd_pkgs(const char* args){
         term.write("\n");
         return;
     }
-    // ---- pkgs launch <id>: the scheduler directly (P2d) --------------
+    // ---- pkgs launch <id> [new]: the scheduler directly (P2d) --------
+    //  `new` starts a SECOND instance of a package that is already
+    //  resident (M-061).  Without it the old focus-instead-of-duplicate
+    //  behaviour stays, which is what `pkgs run` and the boot set want.
     if (args[0]=='l' && args[1]=='a' && args[2]=='u' && args[3]=='n' &&
         args[4]=='c' && args[5]=='h' && (args[6]==' ' || args[6]==0)){
         const char* id = args + 6;
         while (*id == ' ') id++;
         if (!id[0]){ term.write("pkg launch: missing bundle id\n"); return; }
-        long pid = pkg_sched_launch(id);
+        char idbuf[64];
+        int k = 0;
+        while (id[k] && id[k] != ' ' && k < 63){ idbuf[k] = id[k]; k++; }
+        idbuf[k] = 0;
+        const char* rest = id + k;
+        while (*rest == ' ') rest++;
+        int multi = (rest[0]=='n' && rest[1]=='e' && rest[2]=='w');
+        long pid = pkg_sched_launch_ex(idbuf, multi);
         term.write("pkgs launch: ");
-        term.write(id);
+        term.write(idbuf);
+        term.write(multi ? " (new instance)" : "");
         term.write(pid > 0 ? " -> pid " : " -> rc ");
         if (pid > 0) term.write_dec((int)pid);
         else         term.write_dec((int)(-pid));
@@ -8834,6 +10086,213 @@ static void cmd_pkgs(const char* args){
         term.write("\n");
         return;
     }
+    // ---- M-062: live window rectangle --------------------------------
+    //  The acceptance test aims synthetic pointers at payload widgets, so
+    //  it needs the window's CURRENT position -- placement is not fixed,
+    //  and a stale guess silently clicks the wrong row.
+    if (args[0]=='w' && args[1]=='i' && args[2]=='n' && args[3]=='p' &&
+        args[4]=='o' && args[5]=='s' && (args[6]==' ' || args[6]==0)){
+        int h = 0;
+        const char* p = args + 6;
+        while (*p == ' ') p++;
+        while (*p >= '0' && *p <= '9'){ h = h * 10 + (*p - '0'); p++; }
+        int r[4] = {0,0,0,0};
+        if (winsrv_win_rect(h, r) != 0){
+            term.write("pkgs winpos: stale handle\n");
+            return;
+        }
+        term.write("pkgs winpos: ");
+        term.write_dec(r[0]); term.write(","); term.write_dec(r[1]);
+        term.write(" ");
+        term.write_dec(r[2]); term.write("x"); term.write_dec(r[3]);
+        term.write("\n");
+        return;
+    }
+
+    // ---- M-064: window table dump (Z-ORDER, with instance and focus) --
+    //  Every instance of one package carries the same owner id, so a log
+    //  line naming the package cannot tell instance 1 from instance 3 --
+    //  which is the whole point of the EV_POLL fix.  Index 0 is the
+    //  bottom of the stack; winsrv_window_count()-1 is the front window.
+    if (args[0]=='w' && args[1]=='i' && args[2]=='n' && args[3]=='e' &&
+        args[4]=='n' && args[5]=='u' && args[6]=='m' &&
+        (args[7]==' ' || args[7]==0)){
+        int n = winsrv_window_count();
+        int fh = winsrv_focus_handle();
+        term.write("[winenum] n=");
+        term.write_dec(n);
+        term.write(" focus_handle=");
+        term.write_dec(fh);
+        term.write("\n");
+        for (int i = 0; i < n; i++){
+            int v[10];
+            if (!winsrv_win_probe(i, v)) continue;
+            term.write("[winenum] ");
+            term.write_dec(i);
+            term.write(" handle=");  term.write_dec(v[0]);
+            term.write(" inst=");    term.write_dec(v[1]);
+            term.write(v[2] ? " FOCUSED" : " -");
+            term.write(" owner=");   term.write(winsrv_win_owner(i));
+            term.write(" ");
+            term.write_dec(v[3]); term.write(","); term.write_dec(v[4]);
+            term.write(" ");
+            term.write_dec(v[5]); term.write("x"); term.write_dec(v[6]);
+            term.write(" desk=");    term.write_dec(v[7]);
+            term.write(" vis=");     term.write_dec(v[8]);
+            term.write(" min=");     term.write_dec(v[9]);
+            term.write("\n");
+        }
+        return;
+    }
+
+    // ---- M-062: synthetic keystroke ---------------------------------
+    //  -display none has no keyboard either.  The file manager's editing
+    //  and file operations are keyboard-driven (a 新建文件, g 新建目录,
+    //  m 重命名, x 删除, c 复制, v 粘贴, 字母+回车 typing a name), so the
+    //  acceptance test needs a way to press a key.  This walks the SAME
+    //  winsrv_key() the PS/2 interrupt calls -- it is a door into the real
+    //  dispatch path, not a parallel implementation.
+    if (args[0]=='k' && args[1]=='e' && args[2]=='y' &&
+        (args[3]==' ' || args[3]==0)){
+        const char* p = args + 3;
+        while (*p == ' ') p++;
+        int code = 0;
+        if (*p == '\\' && p[1]){          // \n \r \b \e \t  or \xNN
+            const char* q = p + 1;
+            if (*q == 'n') code = '\n';
+            else if (*q == 'r') code = '\r';
+            else if (*q == 'b') code = '\b';
+            else if (*q == 'e') code = 27;
+            else if (*q == 't') code = '\t';
+            else if (*q == 'x'){
+                q++;
+                for (int i = 0; i < 2 && *q; i++, q++){
+                    code *= 16;
+                    if (*q >= '0' && *q <= '9') code += *q - '0';
+                    else if (*q >= 'a' && *q <= 'f') code += *q - 'a' + 10;
+                    else if (*q >= 'A' && *q <= 'F') code += *q - 'A' + 10;
+                }
+            }
+        } else if (*p == '#'){             // decimal code, e.g. #27
+            // '#' is mandatory for numeric codes: a bare "1" is the
+            // CHARACTER '1' (people type file names like t1.txt), while
+            // Enter/ESC/Ctrl+S have no character form at all.
+            p++;
+            while (*p >= '0' && *p <= '9'){ code = code * 10 + (*p - '0'); p++; }
+        } else {
+            code = (unsigned char)*p;
+        }
+        winsrv_key((char)code);
+        term.write("pkgs key: ");
+        term.write_dec(code);
+        term.write("\n");
+        return;
+    }
+
+    // ---- M-062: synthetic pointer drag --------------------------------
+    //  press at (x0,y0), a few motions, release at (x1,y1) -- exactly the
+    //  sequence a mouse drag makes, so drag-and-drop copy is exercised
+    //  through the real winsrv_mouse() path.
+    if (args[0]=='p' && args[1]=='d' && args[2]=='r' && args[3]=='a' &&
+        args[4]=='g' && (args[5]==' ' || args[5]==0)){
+        int v[4] = {0,0,0,0};
+        const char* p = args + 5;
+        for (int i = 0; i < 4; i++){
+            while (*p == ' ') p++;
+            while (*p >= '0' && *p <= '9'){ v[i] = v[i]*10 + (*p - '0'); p++; }
+        }
+        term.write("pkgs pdrag: ");
+        term.write_dec(v[0]); term.write(","); term.write_dec(v[1]);
+        term.write(" -> ");
+        term.write_dec(v[2]); term.write(","); term.write_dec(v[3]);
+        term.write("\n");
+        // Motion is winsrv_motion() (MOUSE_MOVE); press/release are
+        // winsrv_mouse_button().  winsrv_mouse(x,y,0) would mean "release",
+        // which is exactly the bug this comment exists to prevent: the
+        // payload saw up/down/up at one point and treated the gesture as a
+        // plain click, so nothing was ever dragged.
+        winsrv_motion(v[0], v[1], 0);          // park the pointer
+        winsrv_mouse_button(v[0], v[1], 1, 0);  // press on the source row
+        for (int k = 1; k <= 8; k++){
+            int x = v[0] + (v[2] - v[0]) * k / 8;
+            int y = v[1] + (v[3] - v[1]) * k / 8;
+            winsrv_motion(x, y, 1);            // drag with the button held
+        }
+        winsrv_mouse_button(v[2], v[3], 0, 0); // release over the target
+        return;
+    }
+
+    // ---- M-063: a drag the test can INSPECT mid-flight ----------------
+    //  pdrag presses and releases in one command, so there is no window in
+    //  which the acceptance test could look at the ghost or at the kernel's
+    //  gesture state.  draghold presses and drags but leaves the button
+    //  down; dragrelease lets go at an arbitrary point (including outside
+    //  every window, which is the case that used to strand the payload's
+    //  own ghost).
+    if (args[0]=='d' && args[1]=='r' && args[2]=='a' && args[3]=='g' &&
+        args[4]=='h' && args[5]=='o' && args[6]=='l' && args[7]=='d' &&
+        (args[8]==' ' || args[8]==0)){
+        int v[4] = {0,0,0,0};
+        const char* p = args + 8;
+        for (int i = 0; i < 4; i++){
+            while (*p == ' ') p++;
+            while (*p >= '0' && *p <= '9'){ v[i] = v[i]*10 + (*p - '0'); p++; }
+        }
+        winsrv_motion(v[0], v[1], 0);
+        winsrv_mouse_button(v[0], v[1], 1, 0);
+        for (int k = 1; k <= 4; k++){
+            int x = v[0] + (v[2] - v[0]) * k / 4;
+            int y = v[1] + (v[3] - v[1]) * k / 4;
+            winsrv_motion(x, y, 1);
+        }
+        term.write("pkgs draghold: ");
+        term.write_dec(v[0]); term.write(","); term.write_dec(v[1]);
+        term.write(" -> ");
+        term.write_dec(v[2]); term.write(","); term.write_dec(v[3]);
+        term.write(" (button still down)\n");
+        return;
+    }
+    if (args[0]=='d' && args[1]=='r' && args[2]=='a' && args[3]=='g' &&
+        args[4]=='r' && args[5]=='e' && args[6]=='l' && args[7]=='e' &&
+        args[8]=='a' && args[9]=='s' && args[10]=='e' &&
+        (args[11]==' ' || args[11]==0)){
+        int x = 0, y = 0;
+        const char* p = args + 11;
+        while (*p == ' ') p++;
+        while (*p >= '0' && *p <= '9'){ x = x*10 + (*p - '0'); p++; }
+        while (*p == ' ') p++;
+        while (*p >= '0' && *p <= '9'){ y = y*10 + (*p - '0'); p++; }
+        winsrv_mouse_button(x, y, 0, 0);
+        term.write("pkgs dragrelease: ");
+        term.write_dec(x); term.write(","); term.write_dec(y); term.write("\n");
+        return;
+    }
+
+    // ---- M-063: drag gesture state ------------------------------------
+    //  The gesture now lives in the kernel, so this is the only way a
+    //  headless test can prove that a release OUTSIDE every window really
+    //  ended it (the source payload cannot see those releases any more).
+    if (args[0]=='d' && args[1]=='r' && args[2]=='a' && args[3]=='g' &&
+        args[4]=='s' && args[5]=='t' && args[6]=='a' && args[7]=='t' &&
+        (args[8]==' ' || args[8]==0)){
+        int v[6] = {0,0,0,0,0,0};
+        winsrv_drag_probe(v);
+        term.write("pkgs dragstat: active=");
+        term.write_dec(v[4]);
+        term.write(" live=");
+        term.write_dec(v[3]);
+        term.write(" src=");
+        term.write_dec(v[0]);
+        term.write(" x=");
+        term.write_dec(v[1]);
+        term.write(" y=");
+        term.write_dec(v[2]);
+        term.write(" drop=");
+        term.write_dec(v[5]);
+        term.write("\n");
+        return;
+    }
+
     // ---- P2f: synthetic pointer doors for the context menus ----------
     //  -display none has no PS/2 pointer, so these walk the SAME winsrv
     //  entry the real mouse uses: rclick = right DOWN with c=RIGHT,
@@ -8920,7 +10379,130 @@ static void cmd_pkgs(const char* args){
         return;
     }
     if (!strcmp_(args, "time")){ pkg_time_serial(); return; }
-    term.write("usage: pkgs list | pkgs run <id> | pkgs close <id> | pkgs launch <id> | pkgs drag <handle> <x> <y> | pkgs click <x> <y> | pkgs rclick <x> <y> | pkgs minimize <handle> | pkgs restore <handle> | pkgs closewin <handle> | pkgs desktop [0-3] | pkgs wifi [on|off] | pkgs time\n");
+    term.write("usage: pkgs list | pkgs run <id> | pkgs close <id> | pkgs launch <id> [new] | pkgs drag <handle> <x> <y> | pkgs click <x> <y> | pkgs rclick <x> <y> | pkgs minimize <handle> | pkgs restore <handle> | pkgs closewin <handle> | pkgs desktop [0-3] | pkgs wifi [on|off] | pkgs time\n");
+}
+
+// ---- spawn64: launch a raw blob as a resident ring-3 process ----
+//  spawn64 <sfs-file>: allocates a resident slot, maps the blob, and
+//  starts it under the round-robin scheduler.  Uses the same resident
+//  infrastructure as pkgs launch but takes a raw SFS blob name instead
+//  of a package registry id (pkg_sched_launch_blob bypasses the registry).
+//  Prints the assigned pid (1-based).  Output goes to BOTH the VGA
+//  terminal and COM1: the serial test driver asserts on these markers
+//  and term.write() never reaches the serial log.
+extern "C" long pkg_sched_launch_blob(const char* blobname);
+static void cmd_spawn64(const char* args){
+    if (!args || !args[0]){
+        term.write("usage: spawn64 <sfs-file>\n");
+        serial_puts("[spawn64] usage: spawn64 <sfs-file>\n");
+        return;
+    }
+    // Launch straight from the SFS blob name (multi-instance allowed).
+    long pid = pkg_sched_launch_blob(args);
+    if (pid > 0){
+        term.write("spawn64 ");
+        term.write(args);
+        term.write(" -> pid=");
+        term.write_dec((int)pid);
+        term.write(" (resident)\n");
+        // Mirror to COM1: the serial test driver asserts on these markers
+        // and term.write() (VGA) never reaches the serial log.
+        serial_puts("[spawn64] ");
+        serial_puts(args);
+        serial_puts(" -> pid=");
+        serial_putdec((uint32_t)pid);
+        serial_puts(" (resident)\n");
+    } else {
+        term.write("spawn64: failed rc=");
+        term.write_dec((int)(-pid));
+        term.write("\n");
+        serial_puts("[spawn64] ");
+        serial_puts(args);
+        serial_puts(" -> FAILED rc=");
+        serial_putdec((uint32_t)(-pid));
+        serial_puts("\n");
+    }
+}
+
+// ---- PIT preemptive scheduling (agent: preempt64) -----------------------
+//  preempt on|off|status: enables/disables PIT-driven round-robin of
+//  resident ring-3 processes.  The scheduler (pkgexec.cpp) already has
+//  the round-robin logic; this command just gates it on/off and prints
+//  the current state (hardware tick?, preempt enabled?, active slots).
+//  - on:  ensure IRQ0 is armed (PIT 100 Hz, PIC remapped, IF=1),
+//         set g_preempt_enabled = 1
+//  - off: set g_preempt_enabled = 0 (IRQ0 still drives clock but no
+//         preemption targets are set by scheduler)
+//  - status: print g_preempt_enabled, g_k64_tick_irq, and live slots
+extern "C" int  user64_res_live(int slot);
+extern "C" int  pkgexec_sched_used(int idx);
+// Exported by pkgexec.cpp: advance the resident scheduler one pass.  The
+// headless text-shell software-timeslice driver calls this when `preempt on`
+// and no hardware IRQ0 delivers; the GUI frame loop reaches the same
+// function through pkg_shell_tick().
+extern "C" void pkg_sched_drive(void);
+static void cmd_preempt(const char* args){
+    if (!args || !args[0] || strcmp_(args, "status") == 0){
+        term.write("preempt status:\n");
+        term.write("  preempt_enabled = ");
+        term.write_dec(g_preempt_enabled);
+        term.write("\n");
+        term.write("  hardware_tick   = ");
+        term.write_dec(g_k64_tick_irq);
+        term.write(" (g_k64_ticks=");
+        term.write_dec((int)nexos_tick_count());
+        term.write(")\n");
+        term.write("  IF              = ");
+        {
+            uint64_t f = 0;
+            __asm__ __volatile__("pushfq; pop %0" : "=r"(f));
+            term.write_dec((int)((f >> 9) & 1ull));
+        }
+        term.write("\n");
+        // Live resident slots (from user64.cpp g_res_live[])
+        term.write("  resident slots  :");
+        int any = 0;
+        for (int i = 0; i < 12; i++){  // RES_MAX = 12
+            if (user64_res_live(i)){
+                term.write(" ");
+                term.write_dec(i);
+                any = 1;
+            }
+        }
+        if (!any) term.write(" (none)");
+        term.write("\n");
+        // Scheduler processes (from pkgexec.cpp g_sched[])
+        term.write("  sched processes :");
+        any = 0;
+        for (int i = 0; i < 8; i++){  // SCHED_MAX = 8
+            if (pkgexec_sched_used(i)){
+                term.write(" pid=");
+                term.write_dec(i + 1);
+                any = 1;
+            }
+        }
+        if (!any) term.write(" (none)");
+        term.write("\n");
+        return;
+    }
+    if (strcmp_(args, "on") == 0){
+        // Ensure IRQ subsystem is initialized (idempotent).
+        // The clock tick (IRQ0) must be delivering for preemption to work.
+        irq_subsystem_init();
+        g_preempt_enabled = 1;
+        term.write("preempt: ON (PIT 100 Hz, IRQ0 armed, scheduler preemptive)\n");
+        serial_puts("[preempt] ON hw_tick=");
+        serial_putdec(g_k64_tick_irq);
+        serial_puts("\n");
+        return;
+    }
+    if (strcmp_(args, "off") == 0){
+        g_preempt_enabled = 0;
+        term.write("preempt: OFF (cooperative only; IRQ0 still drives clock)\n");
+        serial_puts("[preempt] OFF\n");
+        return;
+    }
+    term.write("usage: preempt on | off | status\n");
 }
 
 static void cmd_perm(const char* args){
@@ -9317,22 +10899,34 @@ extern "C" void nexos_lx_guest_request(void){
         return;
     }
     serial_puts("[LX] app launch: package requested the Linux guest\n");
-    /* The guest owns the machine and draws on the TEXT console, which in GUI
-     * mode is the framebuffer console hidden behind the compositor.  Leave the
-     * desktop before booting instead of booting under it:
-     *   - the text console is the surface this app opens;
-     *   - coming back INTO the compositor after a long guest session is not
-     *     safe yet: 3 of 4 runs died with a silent machine reset (no
-     *     [DIAG-FAULT], QEMU logged a plain CPU Reset, i.e. a triple fault
-     *     inside the vCPU) while repainting the managed taskbar overlay in
-     *     the frame after the guest returned.  The text console path is the
-     *     one the headless `lxguest` acceptance has always exercised.
-     * See docs/AGENT_CHANNEL.md M-052 for the measurements. */
+    /* Two presentation paths for the same guest:
+     *
+     *   LX_REAL_WINDOW 1 -> a real winsrv Linux Terminal window, compositor
+     *     stays alive, the GUI tick slices the VMM.  NOT USABLE YET: measured
+     *     2026-12-12, the window never painted, the sliced pump stopped
+     *     advancing after the shell came up, and the virtual keyboard queue
+     *     replayed entry #N with pos=0 forever.  Kept behind the switch so the
+     *     bridge (nexos_lxwin_*, lgb native terminal backend, lg_poll in
+     *     gui_animate_frame) can be fixed without re-deriving it.
+     *
+     *   LX_REAL_WINDOW 0 -> the proven path: hand the screen to the text
+     *     console, run the guest there.  The console dresses itself as an
+     *     acrylic window (fb_paint_guest_window_frame), which is what the
+     *     desktop icon is expected to show today.
+     *
+     * The old triple fault (M-052) came from booting the guest UNDER a live
+     * compositor; both paths below start the guest only after gui_exit(). */
+#define LX_REAL_WINDOW 0
     if (gui_is_active()){
+        if (LX_REAL_WINDOW){
+            serial_puts("[LX] app launch: opening the native Linux Terminal window\n");
+            gui_open_linux_guest_window();
+            return;
+        }
         serial_puts("[LX] app launch: leaving the desktop for the text console\n");
         gui_exit();
     }
-    (void)lx_guest_run(1);          /* desktop session: own keyboard, no script */
+    (void)lx_guest_run(1);          /* non-GUI session: own keyboard, no script */
     /* Back in the kernel with the desktop already gone.  The frame this call
      * was made from still finishes (render_all continues after the shell
      * tick), and that tail flips desktop pixels over the LFB -- so ask for a
@@ -9452,6 +11046,11 @@ static void run_command(const char* line){
     else if(!strcmp_(cmd,"meminfo"))  cmd_meminfo();
     else if(!strcmp_(cmd,"memtest"))  cmd_memtest();
     else if(!strcmp_(cmd,"pagetest")) cmd_pagetest();
+    // New hardware/security subsystem probe point
+    else if(!strcmp_(cmd,"hw"))   cmd_hw(args);
+    // KerneTile CPU tile rasterizer (M-067, third_party/kernetile)
+    else if(!strcmp_(cmd,"kt"))   kt64_cmd(args);
+    else if(!strcmp_(cmd,"ktui")) ktui_cmd(args);
     // Power management
     else if(!strcmp_(cmd,"shutdown")||!strcmp_(cmd,"exit")||!strcmp_(cmd,"poweroff")) cmd_shutdown();
     else if(!strcmp_(cmd,"reboot")||!strcmp_(cmd,"restart")) cmd_reboot();
@@ -9469,6 +11068,7 @@ static void run_command(const char* line){
     else if(!strcmp_(cmd,"stat"))    cmd_stat(args);
     else if(!strcmp_(cmd,"sudo"))    cmd_sudo(args);
     else if(!strcmp_(cmd,"probe64")) cmd_probe64(args);
+    else if(!strcmp_(cmd,"probe64p")) cmd_probe64p(args);
     else if(!strcmp_(cmd,"ringspace")) cmd_ringspace(args);
     else if(!strcmp_(cmd,"drvlist"))   cmd_drvlist(args);
     else if(!strcmp_(cmd,"drvload"))   cmd_drvload(args);
@@ -9476,11 +11076,14 @@ static void run_command(const char* line){
     else if(!strcmp_(cmd,"drvreload")) cmd_drvreload(args);
     else if(!strcmp_(cmd,"drvstat"))   cmd_drvstat(args);
     else if(!strcmp_(cmd,"irqstat"))   cmd_irqstat(args);
+    else if(!strcmp_(cmd,"irqstore"))  cmd_irqstore(args);
     else if(!strcmp_(cmd,"irqprobe"))  cmd_irqprobe(args);
     else if(!strcmp_(cmd,"smpstat"))   cmd_smpstat(args);
     else if(!strcmp_(cmd,"pkgcur"))    cmd_pkgcur(args);
     else if(!strcmp_(cmd,"smpipi"))    cmd_smpipi(args);
     else if(!strcmp_(cmd,"pkgs"))    cmd_pkgs(args);
+    else if(!strcmp_(cmd,"spawn64")) cmd_spawn64(args);
+    else if(!strcmp_(cmd,"preempt")) cmd_preempt(args);
     else if(!strcmp_(cmd,"perm"))    cmd_perm(args);
     else { term.write("Unknown command: "); term.write(cmd);
            term.write("  (Type 'help' for available commands)\n"); }
@@ -12599,6 +14202,111 @@ static void lx_liveq_push(uint8_t ch){
     if (next == g_lx_liveq_tail) return;          /* full: drop */
     g_lx_liveq[g_lx_liveq_head] = ch;
     g_lx_liveq_head = next;
+}
+
+/* ---- public bridges for the native winsrv Linux terminal -------------
+ * These are called from plugins/linux_guest_backend.cpp on the GUI tick.
+ * They deliberately avoid the whole "guest owns the display" flag dance:
+ * the compositor stays alive, and the guest only sees a private text
+ * framebuffer.  `svm_lx_pump(us)` restores IF before each return, so a frame
+ * never blocks behind one long VMRUN. */
+static void lxwin_reset_flags(void){
+    g_lxwin_active     = 0;
+    g_lx_con_mirror    = 0;
+    g_lx_manual_active = 0;
+    g_lx_resident      = 0;
+    g_lx_kbd_live      = 0;
+    g_lx_kbd_stop      = 0;
+    g_lx_live_state    = -1;
+}
+
+extern "C" int nexos_lxwin_start(void){
+    if (g_lx_manual_active || g_lxwin_active) return -1;
+    if (g_lx_manual_used) return -2;            /* one RAM window per boot */
+    g_lx_manual_used   = 1;
+    g_lx_manual_active = 1;
+    g_lx_resident      = 1;                     /* no COM1 pollers / hlt caps */
+    g_lx_kbd_live      = 0;                     /* the window owns the keys */
+    g_lx_kbd_stop      = 0;
+    g_lx_con_mirror    = 1;                     /* arm 0x3F8..0x3FF + capture */
+    g_lx_live_state    = 1;                     /* guest sees a keyboard */
+    g_lx_con_bytes     = 0;
+    g_lx_hostq_head = g_lx_hostq_tail = 0;
+    g_lxwin_active     = 1;
+    g_lxwin_done_reported = 0;
+    lxwin_clear();
+    if (!g_lxwin_fb){
+        g_lxwin_fb = (uint32_t*)kmalloc(LXWIN_FB_W * LXWIN_FB_H * 4u);
+        if (!g_lxwin_fb){
+            lxwin_reset_flags();
+            g_lx_manual_used = 0;
+            serial_puts("[LXWIN] scratch framebuffer allocation failed\n");
+            return -3;
+        }
+    }
+    int rc = svm_lx_setup();
+    if (rc != 0){
+        lxwin_reset_flags();
+        g_lx_manual_used = 0;
+        serial_puts("[LXWIN] guest setup failed\n");
+        return rc;
+    }
+    /* setup() reloads the disk command block; drop it here, same as the
+     * desktop session, so no scripted poweroff fights the window user. */
+    g_lx_vkbd_len = 0;
+    g_lxwin_dirty = 1;
+    serial_puts("[LXWIN] native guest window started (sliced VMRUN)\n");
+    return 0;
+}
+
+extern "C" int nexos_lxwin_pump(uint32_t us){
+    if (!g_lxwin_active || g_lx_vm_state != 1) return 2;
+    int st = svm_lx_pump((uint64_t)us * 1000ull);  /* 0=paused, 1=guest done */
+    if (st == 1 && !g_lxwin_done_reported){
+        g_lxwin_done_reported = 1;
+        serial_puts("[LXWIN] guest finished; the window stays open\n");
+    }
+    return st;
+}
+
+extern "C" int nexos_lxwin_read_fb(void** fb, int* w, int* h){
+    if (!g_lxwin_active || !g_lxwin_fb) return 0;
+    if (g_lxwin_dirty) lxwin_render();
+    if (fb) *fb = g_lxwin_fb;
+    if (w) *w = LXWIN_FB_W;
+    if (h) *h = LXWIN_FB_H;
+    return 1;
+}
+
+extern "C" int nexos_lxwin_key(int keysym){
+    if (!g_lxwin_active) return -1;
+    uint8_t ch = 0;
+    if (keysym >= 0x20 && keysym < 0x7F)       ch = (uint8_t)keysym;
+    else if (keysym == 0xFF0D)                 ch = '\n';   /* Enter */
+    else if (keysym == 0xFF08 || keysym == 0x7F) ch = 8;    /* Backspace */
+    else if (keysym == 0xFF09)                 ch = '\t';   /* Tab */
+    else return 0;
+    lx_liveq_push(ch);
+    g_lx_live_bytes++;
+    return 0;
+}
+
+extern "C" void nexos_lxwin_stop(void){
+    if (!g_lxwin_active) return;
+    if (g_lx_vm_state == 1){
+        const char* p = "poweroff\n";
+        while (*p) lx_liveq_push((uint8_t)*p++);
+        for (int i = 0; i < 400 && g_lx_vm_state == 1; i++)
+            (void)nexos_lxwin_pump(500);
+    }
+    if (g_lx_vm_state == 1){
+        g_lx_guest_bye = 1;
+        (void)nexos_lxwin_pump(0);
+    }
+    svm_lx_report();
+    svm_lx_teardown();
+    lxwin_reset_flags();
+    serial_puts("[LXWIN] native guest window stopped\n");
 }
 
 /* Translate one set-1 scancode and hand the resulting byte to the guest.
@@ -19212,8 +20920,16 @@ static int svm_lx_pump(uint64_t slice_us){
             /* Periodic probe: a guest that wedges inside one VMRUN (a bare
              * `jmp .` with no PAUSE and no port access) produces no exits at
              * all, so the only record of where it went is the last RIP seen
-             * here.  Cheap enough at one line per 100k exits. */
-            if ((g_lx_exits % 20000u) == 0u){
+             * here.  Cheap enough at one line per 100k exits.
+             *
+             * Never print this while the guest console is mirrored: the
+             * mirror forwards guest bytes to COM1 one at a time, so a probe
+             * line can land inside a guest line (observed: `Linux
+             * 7.2.15+kali-amd64 x86_[LX] probe exits=60000 ...`, which tore
+             * the uname result and failed the desktop-app acceptance).  The
+             * headless harness still gets it -- that is where a wedge needs
+             * this trace most. */
+            if (!g_lx_con_mirror && (g_lx_exits % 20000u) == 0u){
                 serial_puts("[LX] probe exits="); serial_dec(g_lx_exits);
                 for (uint32_t q = 0; q < g_lx_nvcpu; q++){
                     if (!g_lx_vc[q].online) continue;
@@ -19239,7 +20955,10 @@ static int svm_lx_pump(uint64_t slice_us){
          * flush hand the parked frames to the guest RX ring. */
         nexos_bridge_pump();
         lx_net_rx_flush();
-        {
+        /* Same rule as the probe line above: with the console mirror on,
+         * every guest byte reaches COM1 one at a time, so a host diagnostic
+         * here lands in the middle of a guest printk line. */
+        if (!g_lx_con_mirror){
             g_lx_perf_sum += (uint32_t)(lx_tsc() - t_pass);
             if (++g_lx_perf_n >= 1000u){
                 g_lx_perf_lines++;
@@ -19350,7 +21069,7 @@ static int svm_lx_pump(uint64_t slice_us){
          * 100 ms +-8%) and the boot degrades into a broadcast-IPI storm.
          * At 200 the calibration window had a ~10% chance of catching one;
          * at 1000 it is ~2% and at most one line. */
-        if ((n % 1000u) == 0u && g_lx_hb_lines < 40u){
+        if (!g_lx_con_mirror && (n % 1000u) == 0u && g_lx_hb_lines < 40u){
             g_lx_hb_lines++;
             /* BSP stack backtrace: the BSP keeps sending IPIs from
              * default_send_IPI_mask_sequence_phys while the AP sits idle.
@@ -20377,8 +22096,45 @@ static int k64_read_file_cb(int fs_type, const char* name, uint8_t* buf, int buf
     (void)fs_type;
     return kern_fs_read(name, buf, bufsize);
 }
+// =====================================================================
+//  W^X support (agent: harden64): enable IA32_EFER.NXE (bit 11).
+// ---------------------------------------------------------------------
+//  user64.cpp sets bit 63 (NX) on user DATA/STACK leaf PTEs so ring 3 can
+//  never execute them (write-xor-execute).  Bit 63 is only enforced while
+//  IA32_EFER.NXE = 1; with NXE = 0 it is silently ignored, so this call is
+//  what actually arms the W^X execute-disable half.
+//
+//  Safety audit done before turning NXE on (why the existing mappings
+//  cannot break):
+//    * The only host page tables that are ever WALKED with the host EFER
+//      are the boot identity map built in switch32to64.asm (flags 0x03 /
+//      0x83 -- P|W / P|W|PS, plus a PCD on the 3-4 GiB entry) and the
+//      framebuffer selfcheck PDPT in this file (0x03).  NONE of them sets
+//      bit 63, so with NXE=1 every kernel page stays executable.
+//    * bit 63 IS used in the tree, but only by paging64.cpp as the PG_SWAP
+//      software marker on P=0 (not-present) leaf PTEs.  A not-present page
+//      never maps anything, so the CPU never consults NX for it -- swap
+//      markers and NX do not collide.
+//    * SVM/LX guests run with their OWN EFER taken from the VMCB save
+//      area (which already includes NXE for long-mode guests), so host NXE
+//      neither leaks into nor blocks guest translation.
+//  EFER is per-CPU: the BSP gets it here, and the APs get the same bit in
+//  ap_trampoline.asm (which also loads the BSP page tables).
+// =====================================================================
+static void nxe_enable(void){
+    uint32_t lo, hi;
+    __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000080u));
+    lo |= (1u << 11);                       // EFER.NXE
+    __asm__ __volatile__("wrmsr" :: "a"(lo), "d"(hi), "c"(0xC0000080u));
+    serial_puts("[K64-NXE] IA32_EFER.NXE=1 (user data/stack PTEs enforce NX)\n");
+}
+
 extern "C" void kmain64(){
     serial_puts("[K64-1] kmain64 entered\n");
+    // Arm NX before anything builds or walks a page table with bit 63 set.
+    // NXE=0 -> bit 63 ignored, NXE=1 + no bit63 anywhere -> zero behaviour
+    // change for every pre-existing mapping (see the audit above).
+    nxe_enable();
 
     // ---- Quiesce the 8259 before anything can take an interrupt ----------
     // Long mode here is entirely POLLED: the keyboard, ATA and PIT are all
@@ -21206,7 +22962,32 @@ extern "C" void kmain64(){
 
             // Handle a staged 32-bit `ask64` question even with no keypress.
             auto_ask_backdoor();
-            
+
+            // ---- Preemptive scheduler software timeslice driver ----
+            //  The GUI frame loop calls pkg_shell_tick() -> pkg_sched_drive()
+            //  once per frame.  On a `-vga none` headless text-shell boot the
+            //  GUI never runs, so the resident scheduler would never advance
+            //  and `preempt on` would do nothing.  When preemption is enabled
+            //  and NO hardware IRQ0 delivers (TCG: the irq_delivery_selftest
+            //  prints "NO interrupt source delivers"), use a TSC-based
+            //  timeslice (quantum ~10 ms) to drive the scheduler directly.
+            //  When hardware IRQ0 DOES deliver (KVM), the interrupt handler is
+            //  the preemption point and this software driver stays idle
+            //  (g_k64_tick_irq != 0), so there is never double counting.
+            if (g_preempt_enabled && g_k64_tick_irq == 0){
+                static uint64_t s_sw_last = 0;
+                uint32_t lo = 0, hi = 0;
+                __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+                uint64_t now = ((uint64_t)hi << 32) | lo;
+                // 10 ms at a ~2 GHz TSC is 20,000,000; scale for slower hosts.
+                const uint64_t QUANTUM = 10000000ull;
+                if (s_sw_last == 0) s_sw_last = now;
+                if (now - s_sw_last >= QUANTUM){
+                    s_sw_last = now;
+                    pkg_sched_drive();
+                }
+            }
+
             uint8_t st=inb(0x64);
             if(st&0x01){
                 uint8_t data=inb(0x60);

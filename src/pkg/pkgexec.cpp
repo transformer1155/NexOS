@@ -36,6 +36,58 @@ extern "C" const char* net_ip_str(void);   // net.cpp: real guest IPv4 string
 extern "C" int  kern_fs_size(const char* name);   // kernel64.cpp: SFS entry size
 extern "C" int  kern_fs_count(void);              // P2h: SFS entry count
 extern "C" int  kern_fs_name(int idx, char* out, int outlen);  // P2h: name
+
+// ---- audio (hda64.cpp, 64-bit kernel only: the 32-bit load window is
+// full, so the driver does not exist there and this file is compiled for
+// the 64-bit image alone -- hence no weak-symbol dance is needed) --------
+extern "C" int hda_available(void);
+extern "C" int hda_play_pcm(const int16_t* frames, int nframes);
+
+// ---- M-070: KTUI L8 input routing (ktui_input.cpp, 64-bit kernel only) ----
+// Strong symbols are fine: this TU is compiled only for KERNEL64_OBJS.
+extern "C" int  ktui_input_motion(int x, int y, int left);
+extern "C" int  ktui_input_button(int x, int y, int down, int right);
+extern "C" int  ktui_input_key(unsigned int key, int flags);
+
+// ---- M-062: multi-volume file layer (implemented in kernel64.cpp) ----
+// `FsEnt` is the kernel's neutral directory row.  It is declared here with
+// the same field order/size so the two translation units agree without a
+// shared private header; the static_assert below is the guard.
+struct KFsEnt {
+    char          name[20];
+    unsigned      size;
+    unsigned char type;          /* 0 file, 1 dir */
+    unsigned char pad[3];
+};
+static_assert(sizeof(KFsEnt) == 28, "KFsEnt must match kernel FsEnt");
+
+extern "C" int  kfsv_vol_info(int vol, char* id, int* mounted, int* ro,
+                              int* files, int* kb_total, int* kb_free);
+extern "C" void kfsv_probe(void);
+extern "C" int  kfsv_list(int vol, const char* path, void* out, int max,
+                          int* total);
+extern "C" int  kfsv_read(int vol, const char* path, unsigned char* buf,
+                          int len);
+// M-064: offset form for streaming readers (see kfsv_read_at in kernel64).
+extern "C" int  kfsv_read_at(int vol, const char* path, int off,
+                             unsigned char* buf, int len);
+extern "C" int  kfsv_write(int vol, const char* path, const unsigned char* buf,
+                           int len);
+extern "C" int  kfsv_delete(int vol, const char* path);
+extern "C" int  kfsv_mkdir(int vol, const char* path);
+extern "C" int  kfsv_rename(int vol, const char* path, const char* newname);
+extern "C" int  kfsv_copy(int svol, const char* spath, int dvol,
+                          const char* dpath);
+
+namespace {
+// Staging area for FS_OP: the volume layer speaks kernel pointers, the
+// syscall speaks user pointers, and these two buffers are the bridge.
+// 64 rows * 28 B = 1792 B, 8 KiB of payload bytes -- the same cap FS_READ
+// has used since P2h, so a payload never needs two size limits in its head.
+KFsEnt        kKEnts[64];
+unsigned char kFsIo[8192];
+}
+
 // Per-process kernel stacks: kmalloc/kfree for 16 KiB stacks.
 extern "C" void* kmalloc(uint32_t size);
 extern "C" void  kfree(void* ptr);
@@ -72,6 +124,17 @@ static uint8_t cmos_bcd(uint8_t reg){
     px_outb(0x70, reg);
     uint8_t v = px_inb(0x71);
     return (uint8_t)((v & 0x0F) + ((v >> 4) & 0x0F) * 10);
+}
+// Full CMOS year.  The century register (0x32) is OPTIONAL: QEMU leaves it
+// at 0 on some machine types and older hosts park junk there, so it must be
+// validated, not trusted.  The old form `1900 + c*100 + yy` also double
+// counted the century, so a valid c=20 rendered 3926 (and 3626 with a junk
+// c=17).  Century is already the century NUMBER -> c*100 + yy only.
+static unsigned cmos_year(void){
+    unsigned c  = cmos_bcd(0x32);
+    unsigned yy = cmos_bcd(0x09);
+    if (c < 19 || c > 30) c = (yy >= 70) ? 19u : 20u;   // infer when absent
+    return c * 100u + yy;
 }
 
 // ---- P2e: kernel-owned VIRTUAL WiFi link ------------------------------
@@ -178,9 +241,21 @@ static inline int pkg_current_cpu(void){
 }
 #define g_current (g_current_cpu[pkg_current_cpu()])
 
+/* M-061: 1-based scheduler pid of the process whose tick is running right
+ * now on THIS CPU (0 = the shell / a foreground run).  WIN_CREATE stamps it
+ * on the new window so a window dies with ITS instance, not with its
+ * package id.  Per-CPU: two cores tick two different instances at once. */
+static int g_cur_inst_cpu[MAX_CPUS];
+#define g_cur_inst (g_cur_inst_cpu[pkg_current_cpu()])
+
 // ---- P2d scheduler state (read by pkg_syscall's PROC_MODE/PROC_EXIT and
 //  pkgexec_run; the tick + launch live below, next to user64_res_*) -------
-#define SCHED_MAX   3                      // slots 1..3 (0 = shell)
+/* M-061: a package may now run MULTIPLE instances (the desktop asks for a
+ * fresh window each time an icon is tapped), so the slot count is no longer
+ * "one per package".  8 slots == 8 concurrent resident processes; slot 0 of
+ * the user64 resident table is the shell, and RES_MAX there is sized to
+ * match (see user64.cpp). */
+#define SCHED_MAX   8                      // 8 concurrent resident processes
 struct SchedProc {
     int       used;
     int       slot;                        // user64 resident slot
@@ -199,15 +274,35 @@ struct SchedProc {
 };
 static SchedProc g_sched[SCHED_MAX];
 
+/* M-064: compositor frame pump request (NEX_SYS_FRAME_HOLD).  One owner at a
+ * time is enough for media playback, and tying it to an owner means a crashed
+ * or killed package cannot pin the compositor at full frame rate forever. */
+static int g_frame_hold = 0;
+static int g_frame_hold_owner = 0;        // 1-based scheduler slot, 0 = none
+
+extern "C" int pkg_frame_hold(void){ return g_frame_hold; }
+
 // Preemptive scheduler state (P3a)
 static int g_preempt_current = -1;        // index in g_sched of running process, -1 = none
 static int g_preempt_next_idx = -1;       // next process to run (round-robin)
 
+/* M-061: the slot of the process whose tick is running right now -- set by
+ * pkg_sched_tick_impl around user64_res_tick().
+ *
+ * This used to be derived from g_current (the registry ROW), which is a
+ * PACKAGE, not a process: with two instances of one package alive, both
+ * matched the first slot, so instance 2 saw instance 1's tick counter
+ * (skipped its window creation as "not the first tick") and its exit
+ * requests were routed to the wrong slot. */
+static int g_cur_sched_cpu[MAX_CPUS];      /* per CPU: slot + 1 (0 = none) */
+#define g_cur_sched_idx (g_cur_sched_cpu[pkg_current_cpu()])
+
 static SchedProc* sched_of_current(void){
-    if (!g_current) return nullptr;
-    for (int i = 0; i < SCHED_MAX; i++)
-        if (g_sched[i].used && g_sched[i].row == g_current) return &g_sched[i];
-    return nullptr;
+    int v = g_cur_sched_idx;
+    if (v <= 0 || v > SCHED_MAX) return nullptr;
+    int i = v - 1;
+    if (!g_sched[i].used) return nullptr;
+    return &g_sched[i];
 }
 
 // Select the next runnable process in round-robin order, starting after 'after_idx'.
@@ -223,6 +318,7 @@ static int sched_pick_next(int after_idx){
 // pkgexec_run() (below) launches through the scheduler; the definition
 // lives next to the tick and the user64_res_* externs.
 extern "C" long pkg_sched_launch(const char* id);
+extern "C" long pkg_sched_launch_ex(const char* id, int allow_multi);
 
 const uint64_t USER_BASE64  = 0x8000000000ull;
 const uint64_t USER_LIMIT64 = 0x8000200000ull;
@@ -371,6 +467,11 @@ struct WinsrvWin {
                                   // unconditional, see winsrv_composite)
     char      title[WINSRV_TITLE_MAX];
     char      owner[PKGEXEC_ID_MAX];
+    /* M-061: which INSTANCE of `owner` created this window (1-based sched
+     * pid, 0 = the shell / an unscheduled foreground run).  One package may
+     * now run several times, and a window must die with the process that
+     * made it -- not with "every window of that package id". */
+    int       inst;
     // User-resident backing store (SURFACE_ATTACH).  NULL until the
     // package attaches one; COMMIT copies a rect out of it.  Deliberately
     // NOT a shared-memory object: the buffer stays in the caller's own
@@ -428,6 +529,10 @@ static RootWin g_root;
 // Deferred ring-3 launch request (NEX_SYS_PKG_RUN, executed by
 // pkg_shell_tick after the shell tick has unwound -- see the syscall).
 static char g_pkg_req[PKGEXEC_ID_MAX];
+/* M-061: a1 bit 0 of NEX_SYS_PKG_RUN asks for a NEW INSTANCE.  The desktop
+ * shell sets it on every icon tap, so tapping Files twice gives two file
+ * managers; `pkgs run` keeps the focus-instead-of-duplicate behaviour. */
+static int  g_pkg_req_multi = 0;
 // Deferred Linux-guest launch (NEX_SYS_LXGUEST, same place in the tick):
 // the guest runs for as long as the user keeps it up and takes the whole
 // machine with it, so it must not start inside a ring-3 syscall frame.
@@ -472,8 +577,148 @@ void w_ev_push(WinsrvWin& w, uint32_t type, int a, int b, int c){
 // extern "C", so anonymous-namespace (internal) linkage would break the
 // kernel link.
 
+// ---------------------------------------------------------------------
+//  M-063: system-level drag and drop
+// ---------------------------------------------------------------------
+//  Why the gesture lives in the kernel instead of each payload:
+//   1. the ghost must survive the pointer LEAVING the source window, and a
+//      payload only ever receives MOUSE_MOVE while the pointer is over it;
+//   2. the release must hit-test EVERY window (the target may belong to a
+//      different package), and only the kernel knows the z-order;
+//   3. a gesture must always end.  The per-payload version leaked its ghost
+//      whenever the button came up outside the window: winsrv only pushes
+//      MOUSE_UP inside the frame, so the payload never learned the button
+//      had been released and its "dragging" flag stayed set.
+//
+//  The payload bytes (vol/path/flags) are OPAQUE here: the kernel carries
+//  them into a one-slot mailbox and hands them to the window that was
+//  dropped on.  That is why this works for any package, not just files.
+struct WinsrvDrag {
+    int  active;            // armed at the press
+    int  live;              // passed the 6 px jitter threshold
+    int  src;               // source window handle
+    int  vol, flags;        // opaque payload from the source
+    int  x0, y0;            // press point, screen coordinates
+    int  x,  y;             // current pointer, screen coordinates
+    char path[64];          // opaque payload
+};
+static WinsrvDrag g_drx;
+
+struct WinsrvDrop {
+    int  valid;
+    int  vol, flags, src;
+    int  x, y;              // drop point, screen coordinates
+    char path[64];
+};
+static WinsrvDrop g_drx_drop;
+
+/* Last pointer sample, in screen coordinates.  The payload arms the gesture
+ * from its own event queue, which can be one tick behind the pointer: a fast
+ * flick can put the pointer 200 px away before drag_begin() is called.  Arming
+ * against THIS sample (instead of the press point) keeps the ghost under the
+ * pointer and lets the 6 px threshold see travel that happened before the
+ * payload got around to arming. */
+static int g_pt_x = 0, g_pt_y = 0;
+
+// The backbuffer is retained between frames, so removing the ghost without
+// damaging its old rect leaves a stale icon on screen -- exactly the
+// symptom the payload-side ghost had after a release outside the window.
+static int g_drx_redraw;
+static int g_drx_old[4];    // last ghost rect drawn, for that damage
+
+/* Ghost footprint, shared by the painter and the damage bookkeeping.
+ * x0,y0 = top-left; x1,y1 = exclusive bottom-right. */
+static void drx_ghost_rect(int px, int py, int* r){
+    r[0] = px + 8;  r[1] = py + 6;
+    r[2] = px + 38; r[3] = py + 40;
+}
+
+void w_drx_clear(void);
+void w_drx_clear(void){
+    if (g_drx.live) g_drx_redraw = 1;
+    g_drx.active = 0;
+    g_drx.live   = 0;
+    g_drx.src    = 0;
+}
+
+static void drx_update(int x, int y){
+    if (!g_drx.active) return;
+    g_drx.x = x; g_drx.y = y;
+    if (!g_drx.live){
+        int dx = x - g_drx.x0, dy = y - g_drx.y0;
+        if (dx < 0) dx = -dx;
+        if (dy < 0) dy = -dy;
+        if (dx + dy > 6) g_drx.live = 1;
+    }
+}
+
+/* End the gesture.  why: 0 = button release, 1 = cancelled (ESC / the
+ * source asked / the source window died).  NEX_EV_DROP goes to the window
+ * under the release and NEX_EV_DRAG_END to the source -- both BEFORE the
+ * normal MOUSE_UP, so a source that is also the target can tell "this
+ * release was a drop" from "the same row was clicked twice". */
+static void drx_finish(int x, int y, int why){
+    if (!g_drx.active) return;
+    int src  = g_drx.src;
+    int live = g_drx.live;
+    int target = 0;
+    if (live && !why){
+        int idx = winsrv_hit(x, y);
+        if (idx >= 0) target = g_win[idx].handle;
+    }
+    WinsrvWin* s = w_by_handle(src);
+    if (s){
+        if (target){
+            WinsrvWin* t = w_by_handle(target);
+            g_drx_drop.valid = 1;
+            g_drx_drop.vol   = g_drx.vol;
+            g_drx_drop.flags = g_drx.flags;
+            g_drx_drop.src   = src;
+            g_drx_drop.x     = x;
+            g_drx_drop.y     = y;
+            for (int i = 0; i < 64; i++) g_drx_drop.path[i] = g_drx.path[i];
+            if (t) w_ev_push(*t, NEX_EV_DROP, x - t->x, y - t->y, src);
+        } else {
+            g_drx_drop.valid = 0;
+        }
+        w_ev_push(*s, NEX_EV_DRAG_END, (live && target) ? 1 : 0, target, why);
+    }
+    drx_ghost_rect(g_drx.x, g_drx.y, g_drx_old);
+    w_drx_clear();
+}
+
+int w_drx_begin(int win, int vol, int flags, const char* path, int px, int py){
+    if (g_drx.active) return -(int)NEX_EAGAIN;   // one pointer, one gesture
+    WinsrvWin* w = w_by_handle(win);
+    if (!w) return -(int)NEX_ESTALE;
+    if (!px_eq(w->owner, g_current->id)) return -(int)NEX_EPERM;
+    g_drx.active = 1;
+    g_drx.live   = 0;
+    g_drx.src    = win;
+    g_drx.vol    = vol;
+    g_drx.flags  = flags;
+    g_drx.x0     = w->x + px;
+    g_drx.y0     = w->y + py;
+    /* Start from the LIVE pointer, not from the press point: the press may
+     * have travelled during the tick this payload needed to handle it. */
+    g_drx.x      = g_pt_x;
+    g_drx.y      = g_pt_y;
+    int tdx = g_drx.x - g_drx.x0, tdy = g_drx.y - g_drx.y0;
+    if (tdx < 0) tdx = -tdx;
+    if (tdy < 0) tdy = -tdy;
+    if (tdx + tdy > 6) g_drx.live = 1;
+    for (int i = 0; i < 64; i++) g_drx.path[i] = path[i];
+    g_drx.path[63] = 0;
+    g_drx_drop.valid = 0;
+    return 0;
+}
+
 void w_destroy(int idx){
     if (idx < 0 || idx >= g_win_n) return;
+    /* M-063: a window that dies while owning a drag gesture must not leave
+     * the session (or its ghost) behind -- there is nobody left to cancel
+     * it. */
+    if (g_drx.active && g_drx.src == g_win[idx].handle) w_drx_clear();
     if (g_win[idx].px) bigbuf_free(g_win[idx].px);
     g_win[idx].px  = 0;
     g_win[idx].att = 0;              // borrowed user memory: never freed here
@@ -486,6 +731,15 @@ void w_destroy(int idx){
 void w_close_owned(const char* owner){
     for (int i = g_win_n - 1; i >= 0; i--)
         if (px_eq(g_win[i].owner, owner)) w_destroy(i);
+}
+
+/* M-061: close only what ONE scheduler instance created.  A package that
+ * runs twice owns two disjoint window sets; reaping instance 1 must not
+ * tear down instance 2's window. */
+void w_close_instance(int inst){
+    if (inst <= 0) return;
+    for (int i = g_win_n - 1; i >= 0; i--)
+        if (g_win[i].inst == inst) w_destroy(i);
 }
 
 // Clip-rect copy of a user-supplied pixel chunk into the surface.
@@ -753,6 +1007,53 @@ extern "C" int winsrv_close_owned(const char* id){
 
 extern "C" int winsrv_window_count(void){ return g_win_n; }
 
+/* M-063: the drag ghost.  ICON ONLY -- no file name.
+ * A 12 px label riding on the pointer is unreadable, and it paints the
+ * dragged name over whatever window the pointer crosses.  The shape says
+ * what it is (page / folder) and the "+" badge says the gesture copies. */
+static void drx_paint(uint32_t* bb, int fbw, int fbh, int px, int py, int flags){
+    int gx = px + 10, gy = py + 8;          // 22x28 page icon
+    int folder = (flags & NEX_DRAGF_DIR) ? 1 : 0;
+    // drop shadow
+    for (int y = 0; y < 28; y++)
+        for (int x = 0; x < 22; x++)
+            fr_px(bb, fbw, fbh, gx + x + 2, gy + y + 2, 0x0E1620);
+    // body + 1 px border
+    for (int y = 0; y < 28; y++)
+        for (int x = 0; x < 22; x++){
+            uint32_t c = 0xE8EEF7;
+            if (x == 0 || y == 0 || x == 21 || y == 27) c = 0x8FA2BA;
+            fr_px(bb, fbw, fbh, gx + x, gy + y, c);
+        }
+    if (folder){
+        // a folder tab, so a dragged directory is not mistaken for a file
+        for (int y = 0; y < 6; y++)
+            for (int x = 0; x < 10; x++)
+                fr_px(bb, fbw, fbh, gx + 2 + x, gy + 2 + y, 0xF2D9A0);
+        for (int y = 0; y < 8; y++)
+            for (int x = 0; x < 18; x++)
+                fr_px(bb, fbw, fbh, gx + 2 + x, gy + 6 + y, 0xE3C486);
+    } else {
+        // folded corner (7x7, top right)
+        for (int y = 0; y < 7; y++)
+            for (int x = 0; x < 7; x++)
+                if (x + y >= 6)
+                    fr_px(bb, fbw, fbh, gx + 15 + x, gy + 1 + y, 0xC2D0E2);
+        // document glyph: three ruled lines -- a shape, never the name
+        for (int i = 0; i < 3; i++)
+            for (int x = 4; x < 16; x++)
+                fr_px(bb, fbw, fbh, gx + x, gy + 11 + i * 4, 0x9AAAC0);
+    }
+    // copy badge
+    for (int y = 0; y < 9; y++)
+        for (int x = 0; x < 9; x++)
+            fr_px(bb, fbw, fbh, px + 26 + x, py + 30 + y, 0x2F7BE0);
+    for (int k = 0; k < 5; k++){
+        fr_px(bb, fbw, fbh, px + 28 + k, py + 34, 0xFFFFFF);
+        fr_px(bb, fbw, fbh, px + 30, py + 32 + k, 0xFFFFFF);
+    }
+}
+
 extern "C" int winsrv_composite(uint32_t* backbuffer, int fbw, int fbh,
                                 WinsrvRect* out){
     int painted = 0;
@@ -835,6 +1136,38 @@ extern "C" int winsrv_composite(uint32_t* backbuffer, int fbw, int fbh,
             if (fy1 > uy1) uy1 = fy1;
         }
         painted++;
+    }
+    // ---- M-063: drag ghost, above every window -----------------------
+    //  Painted by the compositor and not by the payload, so it appears on
+    //  top of whatever it crosses and disappears on the very frame the
+    //  gesture ends.  The frame that ERASES it still reports its old rect
+    //  as damage: the backbuffer is retained, so a ghost that is simply not
+    //  repainted would stay visible until something else happened to
+    //  invalidate that corner.
+    int gdx0 = 0, gdy0 = 0, gdx1 = 0, gdy1 = 0, gdamage = 0;
+    if (g_drx.live){
+        drx_paint(backbuffer, fbw, fbh, g_drx.x, g_drx.y, g_drx.flags);
+        drx_ghost_rect(g_drx.x, g_drx.y, g_drx_old);
+        gdamage = 1;
+    } else if (g_drx_redraw){
+        g_drx_redraw = 0;
+        gdamage = 1;
+    }
+    if (gdamage){
+        gdx0 = g_drx_old[0]; gdy0 = g_drx_old[1];
+        gdx1 = g_drx_old[2]; gdy1 = g_drx_old[3];
+        if (gdx1 > fbw) gdx1 = fbw;
+        if (gdy1 > fbh) gdy1 = fbh;
+        if (gdx1 > gdx0 && gdy1 > gdy0){
+            if (!painted){ ux0 = gdx0; uy0 = gdy0; ux1 = gdx1; uy1 = gdy1; }
+            else {
+                if (gdx0 < ux0) ux0 = gdx0;
+                if (gdy0 < uy0) uy0 = gdy0;
+                if (gdx1 > ux1) ux1 = gdx1;
+                if (gdy1 > uy1) uy1 = gdy1;
+            }
+            painted++;
+        }
     }
     if (painted && out){
         out->x = ux0; out->y = uy0;
@@ -934,6 +1267,7 @@ static void drag_finish(WinsrvWin* wp){
 // (the pointer may escape an earlier UP that hit-tested into a window
 // that moved under it).
 extern "C" int winsrv_motion(int x, int y, int left){
+    g_pt_x = x; g_pt_y = y;
     if (g_drag.active){
         if (!left){ drag_finish(w_by_handle(g_drag.handle)); return 1; }
         WinsrvWin* wp = w_by_handle(g_drag.handle);
@@ -954,6 +1288,17 @@ extern "C" int winsrv_motion(int x, int y, int left){
     // convention as the button events); a miss goes to the root queue.
     // P2g: motion in the taskbar strip is a hover over SHELL chrome, so it
     // takes the root route even when a window is parked there.
+    //
+    // M-063: an armed drag gesture tracks the pointer HERE, before the
+    // hit-test -- that is what lets the ghost follow the pointer across the
+    // desktop and onto another window's frame, which the source payload
+    // could never observe (it only sees motion while the pointer is inside
+    // its own surface).
+    if (g_drx.active) drx_update(x, y);
+    // M-070: an overlay KTUI view owns the pointer while the point is inside
+    // its rectangle (or while a widget holds capture). Return 1 so the caller
+    // composites the hover/drag frame; winsrv's own queues stay untouched.
+    if (ktui_input_motion(x, y, left)) return 1;
     int idx = winsrv_hit_for_input(x, y);
     if (idx >= 0){
         WinsrvWin& w = g_win[idx];
@@ -976,6 +1321,16 @@ extern "C" void winsrv_mouse(int x, int y, int down){
 }
 
 extern "C" void winsrv_mouse_button(int x, int y, int down, int right){
+    g_pt_x = x; g_pt_y = y;
+    // M-063: the release ends an armed drag gesture no matter WHERE the
+    // pointer is -- on another window, on the desktop, off every window.
+    // This is the part the payload could not do: winsrv only queues
+    // MOUSE_UP when the point is inside the focused frame, so a release
+    // outside was invisible to it and its ghost stayed behind.
+    if (!right && !down && g_drx.active) drx_finish(x, y, 0);
+    // M-070: route to the KTUI widget tree first. Right clicks and points
+    // outside every bound view fall through to winsrv unchanged.
+    if (ktui_input_button(x, y, down, right)) return;
     // P2g: the taskbar strip is shell chrome, so a press there goes to the
     // SHELL's root queue even if a package window is parked there -- the
     // minimize keys and the task menu must stay reachable.
@@ -1078,6 +1433,16 @@ extern "C" int winsrv_drag_test(int handle, int x, int y){
 }
 
 extern "C" int winsrv_key(char ch){
+    // M-063: ESC aborts a live drag gesture and is consumed -- an editor
+    // that happens to be open in the source window must not also see the
+    // ESC that cancelled the drag.
+    if ((unsigned char)ch == 27 && g_drx.active){
+        drx_finish(g_drx.x, g_drx.y, 1);
+        return 1;
+    }
+    // M-070: a focused KTUI control (e.g. TextBox) consumes the key; all
+    // other keys still reach the shell's launcher hotkeys / package window.
+    if (ktui_input_key(static_cast<unsigned char>(ch), 0)) return 1;
     if (g_focus < 0 || g_focus >= g_win_n ||
         g_win[g_focus].desktop != g_active_desktop){
         // No focused window: with the ring-3 shell the keyboard goes to
@@ -1094,6 +1459,75 @@ extern "C" int winsrv_key(char ch){
 
 extern "C" int winsrv_focused(void){ return g_focus; }
 
+// M-062: live window rectangle, for tools that have to aim a synthetic
+// pointer at a payload's widgets (the acceptance test computes row and
+// volume-tile coordinates from this, so a window that moved between the
+// screenshot and the click cannot silently shift every target).
+extern "C" int winsrv_win_rect(int handle, int* out){
+    WinsrvWin* wp = w_by_handle(handle);
+    if (!wp || !out) return -(int64_t)NEX_ESTALE;
+    out[0] = wp->x; out[1] = wp->y; out[2] = wp->w; out[3] = wp->h;
+    return 0;
+}
+
+// M-064: headless probe over the window table in Z-ORDER (index 0 = bottom,
+// g_win_n-1 = top).  Instance-scoped focus is invisible from the outside
+// otherwise: several windows share one owner id, so a log line with the
+// package name cannot tell instance 1 from instance 3, and the whole point
+// of the EV_POLL fix is that the FOCUSED instance -- not the first one
+// launched -- owns the input.
+//   out[0] handle, out[1] inst (1-based sched slot), out[2] focused?,
+//   out[3..6] x,y,w,h, out[7] desktop, out[8] visible, out[9] minimized
+extern "C" int winsrv_win_probe(int idx, int* out){
+    if (idx < 0 || idx >= g_win_n || !out) return 0;
+    WinsrvWin& w = g_win[idx];
+    out[0] = w.handle;
+    out[1] = w.inst;
+    out[2] = (idx == g_focus) ? 1 : 0;
+    out[3] = w.x; out[4] = w.y; out[5] = w.w; out[6] = w.h;
+    out[7] = w.desktop;
+    out[8] = w.visible;
+    out[9] = w.minimized;
+    return 1;
+}
+
+extern "C" const char* winsrv_win_owner(int idx){
+    if (idx < 0 || idx >= g_win_n) return "";
+    return g_win[idx].owner;
+}
+
+extern "C" int winsrv_focus_handle(void){
+    return (g_focus >= 0 && g_focus < g_win_n) ? g_win[g_focus].handle : 0;
+}
+
+// M-063: headless probe for the drag gesture.  The acceptance test has to
+// prove that a release OUTSIDE the window really ends the gesture -- the
+// payload can no longer tell (that is the whole point of moving this into
+// the kernel), so it asks the owner of the state instead.
+//   out[0] source handle (0 = no session)   out[1..2] pointer x,y
+//   out[3] live (ghost on screen)           out[4] armed
+//   out[5] drop mailbox filled
+extern "C" int winsrv_drag_probe(int* out){
+    if (out){
+        out[0] = g_drx.active ? g_drx.src : 0;
+        out[1] = g_drx.x;
+        out[2] = g_drx.y;
+        out[3] = g_drx.live;
+        out[4] = g_drx.active;
+        out[5] = g_drx_drop.valid;
+    }
+    return g_drx.active ? 1 : 0;
+}
+
+/* M-063: the frame pump must run while a ghost is on screen.  An idle
+ * desktop deliberately paints NOTHING (see gui_tick: "an idle desktop costs
+ * zero repaints"), so without this a held drag would draw one frame and then
+ * freeze -- the ghost has to be re-presented every frame it moves, and the
+ * frame AFTER the release has to present the erased corner. */
+extern "C" int winsrv_drag_live(void){
+    return (g_drx.live || g_drx_redraw) ? 1 : 0;
+}
+
 // P2d: a live window's payload must be reaped even if its process never
 // checks the queue -- the compositor asks here every frame.
 extern "C" int winsrv_window_alive(void){ return g_win_n > 0; }
@@ -1105,6 +1539,17 @@ extern "C" int winsrv_owner_window_count(const char* id){
     int n = 0;
     for (int i = 0; i < g_win_n; i++)
         if (px_eq(g_win[i].owner, id)) n++;
+    return n;
+}
+
+/* M-061: per-instance window count.  The scheduler reaps a GUI process that
+ * closed its OWN last window, which owner-wide counting cannot tell apart
+ * once the same package runs twice. */
+extern "C" int winsrv_instance_window_count(int inst){
+    if (inst <= 0) return 0;
+    int n = 0;
+    for (int i = 0; i < g_win_n; i++)
+        if (g_win[i].inst == inst) n++;
     return n;
 }
 
@@ -1341,7 +1786,7 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         // cheaper to reason about than cross-space reads
         char kname[64];
         for (int i = 0; i <= len; i++) kname[i] = name[i];
-        static unsigned char kbuf[8192];
+        unsigned char* kbuf = kFsIo;   // shared 8 KiB staging buffer (M-062)
         int r = kern_fs_read(kname, kbuf, (int)a2);
         if (r <= 0) return r;                      // 0 = not found / empty
         unsigned char* ub = (unsigned char*)(uintptr_t)a1;
@@ -1352,11 +1797,14 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
     case NEX_SYS_FS_LIST: {                   // 0x0145, P2h
         // a0 = user NexFileInfo*, a1 = max rows -> entry count.  The SFS
         // volume is one flat directory, so no path argument and no
-        // recursion: every non-empty entry is a row.  SHELL cap only --
-        // the file manager is a system tool, not a sandbox escape hatch
-        // (it exposes NAMES and SIZES, and FS_READ stays available to any
-        // FS_READ-capable package).
-        if (!(g_current->caps & NEX_CAP_SHELL)) return -(int64_t)NEX_EPERM;
+        // recursion: every non-empty entry is a row.
+        //
+        // M-062: this used to demand NEX_CAP_SHELL, which NO application
+        // package has (only the desktop shell does) -- so the file manager's
+        // listing had always answered -EPERM and drawn "(卷为空)" over a
+        // full volume.  The manifest cap that means "may enumerate a
+        // directory" is FS_LIST, so ask for that.
+        if (!(g_current->caps & NEX_CAP_FS_LIST)) return -(int64_t)NEX_EPERM;
         int max = (int)a1;
         if (max < 0) return -(int64_t)NEX_EINVAL;
         // max == 0 is a COUNT-ONLY probe (the Settings panel shows the
@@ -1378,9 +1826,167 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
             for (; k < 23 && kname[k]; k++) d.name[k] = kname[k];
             for (; k < 24; k++) d.name[k] = 0;
             d.size = (uint32_t)kern_fs_size(kname);
-            d.pad  = 0;
+            d.flags = 0;
         }
         return total;
+    }
+
+    case NEX_SYS_FS_OP: {                     // 0x0148, M-062
+        // Volume-aware file operations for the file manager.  a0 is a
+        // NexFsReq in user memory; everything else (paths, buffers) hangs
+        // off that one struct because the segment only passes three slots.
+        //
+        if (a0 < USER_BASE64 || a0 + sizeof(NexFsReq) > USER_LIMIT64)
+            return -(int64_t)NEX_EFAULT;
+        NexFsReq* u = (NexFsReq*)(uintptr_t)a0;
+
+        // Copy the scalar fields into kernel space first: the paths are
+        // then copied under the same window, and no user write can retarget
+        // the operation halfway through it.
+        NexFsReq r;
+        r.op   = u->op;
+        r.vol  = u->vol;
+        r.dvol = u->dvol;
+        r.max  = u->max;
+        r.len  = u->len;
+        r.buf  = u->buf;
+        int k = 0;
+        for (; k < 63 && u->path[k]; k++) r.path[k] = u->path[k];
+        r.path[k] = 0;
+        if (u->path[k] != 0) return -(int64_t)NEX_EINVAL;   // unterminated
+        for (k = 0; k < 63 && u->dst[k]; k++) r.dst[k] = u->dst[k];
+        r.dst[k] = 0;
+        if (u->dst[k] != 0) return -(int64_t)NEX_EINVAL;
+
+        if (r.op < NEX_FSOP_VOLS || r.op > NEX_FSOP_COPY)
+            return -(int64_t)NEX_EINVAL;
+
+        // CAP: one check per op, against the capability that actually
+        // governs it.  Mutations need FS_WRITE ("may change files"), reads
+        // need FS_READ, enumeration needs FS_LIST.  A payload that only
+        // carries FS_READ therefore cannot rename the user's files just
+        // because it can call the same syscall number.
+        {
+            int mutating = (r.op == NEX_FSOP_WRITE || r.op == NEX_FSOP_DELETE ||
+                            r.op == NEX_FSOP_MKDIR || r.op == NEX_FSOP_RENAME ||
+                            r.op == NEX_FSOP_COPY);
+            uint32_t need_cap = mutating ? NEX_CAP_FS_WRITE :
+                                (r.op == NEX_FSOP_LIST) ? NEX_CAP_FS_LIST :
+                                                          NEX_CAP_FS_READ;
+            if (!(g_current->caps & need_cap)) return -(int64_t)NEX_EPERM;
+        }
+        if (r.op != NEX_FSOP_VOLS &&
+            (r.vol < 0 || r.vol >= 3)) return -(int64_t)NEX_EINVAL;
+        if (r.op == NEX_FSOP_COPY && (r.dvol < 0 || r.dvol >= 3))
+            return -(int64_t)NEX_EINVAL;
+
+        int rc = -(int64_t)NEX_EINVAL;
+
+        /* M-065: the probe is what lazily mounts the data disk's FAT32
+         * partition, and it used to run only under FSOP_VOLS -- any payload
+         * that went straight to LIST/READ (the media player) saw the volume
+         * as not mounted.  The probe is idempotent and cheap: when MKFS is
+         * up the secondary channel provably has a disk, otherwise it reads
+         * the boot disk's own MBR -- no spin-wait on a missing drive. */
+        kfsv_probe();
+
+        if (r.op == NEX_FSOP_VOLS){
+            int max = r.max;
+            if (max <= 0 || max > 8) return -(int64_t)NEX_EINVAL;
+            const uint64_t bytes = (uint64_t)max * sizeof(NexFsVol);
+            if (r.buf < USER_BASE64 || r.buf + bytes > USER_LIMIT64)
+                return -(int64_t)NEX_EFAULT;
+            kfsv_probe();
+            NexFsVol* out = (NexFsVol*)(uintptr_t)r.buf;
+            int n = 0;
+            for (int v = 0; v < 3 && n < max; v++){
+                char id[8];
+                int mounted = 0, ro = 1, files = 0, kb = 0, free_kb = 0;
+                if (!kfsv_vol_info(v, id, &mounted, &ro, &files, &kb, &free_kb))
+                    mounted = 0;
+                NexFsVol& d = out[n];
+                for (int i = 0; i < 8; i++){ d.id[i] = 0; d.label[i] = 0; }
+                for (int i = 0; i < 7 && id[i]; i++) d.id[i] = id[i];
+                d.mounted  = (uint32_t)mounted;
+                d.readonly = (uint32_t)ro;
+                d.files    = (uint32_t)files;
+                d.kb_total = (uint32_t)kb;
+                n++;
+            }
+            rc = n;
+        }
+        else if (r.op == NEX_FSOP_LIST){
+            int max = r.max;
+            if (max <= 0 || max > 64) return -(int64_t)NEX_EINVAL;
+            const uint64_t bytes = (uint64_t)max * sizeof(NexFileInfo);
+            if (r.buf < USER_BASE64 || r.buf + bytes > USER_LIMIT64)
+                return -(int64_t)NEX_EFAULT;
+            int total = 0;
+            int got = kfsv_list(r.vol, r.path, kKEnts, max, &total);
+            if (got < 0) rc = got;
+            else {
+                NexFileInfo* out = (NexFileInfo*)(uintptr_t)r.buf;
+                for (int i = 0; i < got; i++){
+                    NexFileInfo& d = out[i];
+                    int c = 0;
+                    for (; c < 19 && kKEnts[i].name[c]; c++) d.name[c] = kKEnts[i].name[c];
+                    for (; c < 24; c++) d.name[c] = 0;
+                    d.size  = kKEnts[i].size;
+                    d.flags = (kKEnts[i].type & 1u) ? NEX_FILEF_DIR : 0u;
+                }
+                rc = got;
+            }
+        }
+        else if (r.op == NEX_FSOP_READ){
+            int len = r.len;
+            if (len <= 0 || len > (int)sizeof(kFsIo)) return -(int64_t)NEX_EINVAL;
+            if (r.buf < USER_BASE64 || r.buf + (uint64_t)len > USER_LIMIT64)
+                return -(int64_t)NEX_EFAULT;
+            // M-064: `max` carries the BYTE OFFSET for READ (LIST uses it as
+            // the item cap).  The 8 KiB staging buffer below is the only path
+            // into a file, so anything bigger -- a 474 KiB clip, a model blob
+            // -- is walked in chunks, and a chunk needs a start point.
+            if (r.max < 0) return -(int64_t)NEX_EINVAL;
+            int got = kfsv_read_at(r.vol, r.path, r.max, kFsIo, len);
+            if (got < 0) rc = got;
+            else {
+                unsigned char* ub = (unsigned char*)(uintptr_t)r.buf;
+                for (int i = 0; i < got; i++) ub[i] = kFsIo[i];
+                rc = got;
+            }
+        }
+        else if (r.op == NEX_FSOP_WRITE){
+            int len = r.len;
+            if (len < 0 || len > (int)sizeof(kFsIo)) return -(int64_t)NEX_EINVAL;
+            if (r.buf < USER_BASE64 || r.buf + (uint64_t)len > USER_LIMIT64)
+                return -(int64_t)NEX_EFAULT;
+            const unsigned char* ub = (const unsigned char*)(uintptr_t)r.buf;
+            for (int i = 0; i < len; i++) kFsIo[i] = ub[i];
+            rc = kfsv_write(r.vol, r.path, kFsIo, len);
+        }
+        else if (r.op == NEX_FSOP_DELETE){
+            rc = kfsv_delete(r.vol, r.path);
+        }
+        else if (r.op == NEX_FSOP_MKDIR){
+            rc = kfsv_mkdir(r.vol, r.path);
+        }
+        else if (r.op == NEX_FSOP_RENAME){
+            rc = kfsv_rename(r.vol, r.path, r.dst);
+        }
+        else if (r.op == NEX_FSOP_COPY){
+            rc = kfsv_copy(r.vol, r.path, r.dvol,
+                           r.dst[0] ? r.dst : r.path);
+        }
+
+        u->result = rc;
+        serial_puts("[K64-FSOP] op=");
+        serial_puts_dec(r.op);
+        serial_puts(" vol=");
+        serial_puts_dec(r.vol);
+        serial_puts(" rc=");
+        serial_puts_dec(rc);
+        serial_puts("\n");
+        return rc;
     }
 
     case NEX_SYS_PKG_LIST: {                  // 0x0170
@@ -1420,6 +2026,124 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         return -(int64_t)NEX_EAGAIN;
 
     // ---- windows / surfaces / events (winsrv, P1b) --------------------
+    case NEX_SYS_DRAG_OP: {                   // 0x0149, M-063
+        // System-level drag and drop.  a0 = NexDragReq*.  The payload is
+        // opaque to the kernel: vol/path/flags are carried, not interpreted.
+        if (a0 < USER_BASE64 || a0 + sizeof(NexDragReq) > USER_LIMIT64)
+            return -(int64_t)NEX_EFAULT;
+        NexDragReq* u = (NexDragReq*)(uintptr_t)a0;
+        NexDragReq r;
+        r.op    = u->op;
+        r.win   = u->win;
+        r.vol   = u->vol;
+        r.flags = u->flags;
+        r.x     = u->x;
+        r.y     = u->y;
+        r.result = 0;
+        r.pad   = 0;
+        for (int i = 0; i < 64; i++) r.path[i] = u->path[i];
+        r.path[63] = 0;                       // never trust the caller here
+
+        int rc = -(int64_t)NEX_EINVAL;
+
+        if (r.op == NEX_DRAGOP_BEGIN){
+            rc = w_drx_begin(r.win, r.vol, r.flags, r.path, r.x, r.y);
+            serial_puts("[K64-DRAG] begin win=");
+            serial_puts_dec(r.win);
+            serial_puts(" vol=");
+            serial_puts_dec(r.vol);
+            serial_puts(" rc=");
+            serial_puts_dec(rc);
+            serial_puts("\n");
+        }
+        else if (r.op == NEX_DRAGOP_CANCEL){
+            // Only the window that armed the gesture may abort it.
+            if (!g_drx.active) rc = 0;
+            else {
+                WinsrvWin* w = w_by_handle(g_drx.src);
+                if (!w || !px_eq(w->owner, g_current->id))
+                    rc = -(int64_t)NEX_EPERM;
+                else { drx_finish(g_drx.x, g_drx.y, 1); rc = 0; }
+            }
+        }
+        else if (r.op == NEX_DRAGOP_DATA){
+            // The target of NEX_EV_DROP asks what was dropped on it.
+            if (!g_drx_drop.valid){
+                rc = 0;
+            } else {
+                u->vol   = g_drx_drop.vol;
+                u->flags = g_drx_drop.flags;
+                u->win   = g_drx_drop.src;
+                u->x     = g_drx_drop.x;      // SCREEN coordinates
+                u->y     = g_drx_drop.y;
+                for (int i = 0; i < 64; i++) u->path[i] = g_drx_drop.path[i];
+                u->result = 1;
+                rc = 1;
+            }
+            return rc;
+        }
+        else if (r.op == NEX_DRAGOP_STATE){
+            rc = g_drx.live ? 1 : 0;
+        }
+
+        u->result = rc;
+        return rc;
+    }
+
+    case NEX_SYS_AUDIO_PLAY: {                // 0x0160
+        // a0 = user PCM frames, a1 = stereo frames, a2 = format (must be 0).
+        //
+        // The HDA driver owns the only DMA ring, so this is a straight
+        // hand-off.  hda_play_pcm() copies the caller's frames into the
+        // kernel ring, so a ring-3 pointer is safe: no user address ever
+        // reaches the device.
+        //
+        // NON-BLOCKING (M-064).  The call returns the number of frames it
+        // accepted, or -EAGAIN when the ring has no room yet.  The blocking
+        // version cost the whole desktop its frame rate: one player tick held
+        // the compositor for a full 100 ms chunk, which cut every app down to
+        // about two scheduler slices per second.
+        if (!(g_current->caps & NEX_CAP_AUDIO_PLAY))
+            return -(int64_t)NEX_EPERM;
+        if (!hda_available()) return -(int64_t)NEX_ENODEV;
+        int frames = (int)a1;
+        if (frames <= 0 || frames > 16384)   // 16384 * 4 = the 64 KiB ring
+            return -(int64_t)NEX_EINVAL;
+        uint64_t span = (uint64_t)frames * 4;         // 2 ch * 2 bytes
+        if (a0 < USER_BASE64 || a0 + span > USER_LIMIT64){
+            px_puts("[K64-AUDIO] bad user buffer refused\n");
+            return -(int64_t)NEX_EFAULT;
+        }
+        int rc = hda_play_pcm((const int16_t*)(uintptr_t)a0, frames);
+        if (rc > 0){
+            px_puts("[K64-AUDIO] play frames=");
+            px_putdec((unsigned long)rc);
+            px_puts("\n");
+            return (int64_t)rc;
+        }
+        return -(int64_t)NEX_EAGAIN;
+    }
+
+    case NEX_SYS_FRAME_HOLD: {                  // 0x013B
+        // Keep the compositor producing frames while this process needs them
+        // (media playback).  See abi_v1.h: the desktop is idle-throttled and a
+        // resident package only ticks inside a frame, so without this a player
+        // is ticked ~2x/s and can neither show 10 fps video nor refill audio.
+        int owner = g_cur_sched_cpu[0] ? g_cur_sched_cpu[0] : 0;
+        if (a0){
+            if (!g_frame_hold || g_frame_hold_owner == owner){
+                g_frame_hold = 1;
+                g_frame_hold_owner = owner;
+            }
+            return 0;
+        }
+        if (g_frame_hold_owner == owner){
+            g_frame_hold = 0;
+            g_frame_hold_owner = 0;
+        }
+        return 0;
+    }
+
     case NEX_SYS_WIN_CREATE: {                // 0x0120
         // a0 = title (user ptr), a1 = (h<<16)|w.  Capability: GUI_WINDOW.
         px_puts("[K64-WINSRV] WIN_CREATE entry\n");
@@ -1493,6 +2217,7 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         nw.ev_head = nw.ev_tail = 0;
         px_copy(nw.title, (const char*)(uintptr_t)tlo, sizeof(nw.title));
         px_copy(nw.owner, g_current->id, sizeof(nw.owner));
+        nw.inst = g_cur_inst;             // M-061: instance-scoped ownership
         g_focus = slot;
         px_puts("[K64-WINSRV] win_create ");
         px_puts(nw.title);
@@ -1557,13 +2282,30 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
             }
             return k2;
         }
-        if (g_focus < 0 || g_focus >= g_win_n) return 0;
-        // The focus ring is global but the event queue is per window: if the
-        // focused window belongs to ANOTHER package, this caller must get
-        // nothing.  Without this check any package could drain a peer's
-        // mouse and keyboard stream just by polling while it held focus.
-        if (!px_eq(g_win[g_focus].owner, g_current->id)) return 0;
-        WinsrvWin& w = g_win[g_focus];
+        // M-064: match the INSTANCE, not just the owner.
+        //
+        // Every instance of one package carries the same owner id, so the
+        // old owner-only test let the FIRST instance drain the FOCUSED
+        // instance's queue during its own tick: keystrokes aimed at the
+        // front-most window were consumed by the oldest one.  That is the
+        // "focus follows the first launch" symptom exactly.
+        //
+        // The queue to drain is the CALLER's own window whether or not it
+        // holds focus.  Hover motion is pushed to the window under the
+        // pointer, while key/button events only ever land in the focused
+        // window, so a non-focused instance simply finds no key events --
+        // no extra filter needed.
+        WinsrvWin* wp = 0;
+        for (int i = 0; i < g_win_n; i++){
+            WinsrvWin& c = g_win[i];
+            if (c.desktop != g_active_desktop) continue;
+            if (!px_eq(c.owner, g_current->id)) continue;
+            if (c.inst != g_cur_inst) continue;
+            if (i == g_focus){ wp = &c; break; }   // prefer the focused one
+            if (!wp) wp = &c;
+        }
+        if (!wp) return 0;
+        WinsrvWin& w = *wp;
         int max = (int)a1;
         if (max <= 0) return 0;
         if (max > 8) max = 8;                 //失控保护: one page of events
@@ -1705,9 +2447,11 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         px_copy(g_pkg_req, (const char*)(uintptr_t)lo, sizeof(g_pkg_req));
         g_pkg_req[PKGEXEC_ID_MAX - 1] = 0;
         if (!g_pkg_req[0]) return -(int64_t)NEX_EINVAL;
+        g_pkg_req_multi = (a1 & 1ull) ? 1 : 0;
         px_puts("[K64-PKGP] launch request: ");
         px_puts(g_pkg_req);
-        px_puts(" (deferred to scheduler)\n");
+        px_puts(g_pkg_req_multi ? " (new instance, deferred)\n"
+                                : " (deferred to scheduler)\n");
         return 0;
     }
 
@@ -1792,9 +2536,7 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         if (a0 < USER_BASE64 || a0 + sizeof(NexTime) > USER_LIMIT64)
             return -(int64_t)NEX_EFAULT;
         NexTime* t = (NexTime*)(uintptr_t)a0;
-        unsigned c = cmos_bcd(0x32);                // century, if implemented
-        if (c < 20 || c > 30) c = 20;               // QEMU leaves this at 0
-        t->year    = 1900u + c * 100u + cmos_bcd(0x09);
+        t->year    = cmos_year();
         t->month   = cmos_bcd(0x08);
         t->day     = cmos_bcd(0x07);
         t->hour    = cmos_bcd(0x04);
@@ -2019,10 +2761,8 @@ extern "C" void pkg_wifi_serial(const char* args){
 }
 
 extern "C" void pkg_time_serial(void){
-    unsigned c = cmos_bcd(0x32);
-    if (c < 20 || c > 30) c = 20;
     px_puts("[K64-TIME] ");
-    px_putdec((unsigned long)(1900u + c * 100u + cmos_bcd(0x09)));
+    px_putdec((unsigned long)cmos_year());
     px_puts("-"); px_putdec(cmos_bcd(0x08));
     px_puts("-"); px_putdec(cmos_bcd(0x07));
     px_puts(" "); px_putdec(cmos_bcd(0x04));
@@ -2100,23 +2840,37 @@ static int     g_shell_failed = 0;
 
 // Launch a package as a RESIDENT scheduler process.  Failure returns a
 // negative NEX_E*; success returns the process id (1-based).
-extern "C" long pkg_sched_launch(const char* id){
-    if (!id || !id[0]) return -(long)NEX_EINVAL;
-    if (!g_reg_ready) pkgexec_init();
-    PkgRow* p = nullptr;
-    for (int i = 0; i < g_reg_n; i++)
-        if (px_eq(id, g_reg[i].id)){ p = &g_reg[i]; break; }
-    if (!p) return -(long)NEX_ENOENT;
-    if (p->runtime != NEX_RUNTIME_NATIVE) return -(long)NEX_ENOSYS;
-    for (int i = 0; i < SCHED_MAX; i++)             // one instance per package
-        if (g_sched[i].used && g_sched[i].row == p) return -(long)NEX_EEXIST;
+//
+// allow_multi = 0 keeps the historical shell semantics (`pkgs run` on a
+// package that is already resident REFOCUSES it instead of starting a
+// second copy).  allow_multi = 1 starts a genuinely separate process: the
+// caller (the desktop shell, on an icon tap) asked for another window, and
+// every instance gets its own address space, its own kernel stack and its
+// own winsrv window set.
+// Shared install path: register a freshly-mapped resident slot as a
+// scheduler process.  `p` is the identity row (registry entry, or the
+// synthetic blob row built by pkg_sched_launch_blob).
+static long sched_install(PkgRow* p, int allow_multi){
+    if (!p) return -(long)NEX_EINVAL;
+    if (!allow_multi){
+        for (int i = 0; i < SCHED_MAX; i++)
+            if (g_sched[i].used && g_sched[i].row == p) return -(long)NEX_EEXIST;
+    }
     int free_idx = -1;
     for (int i = 0; i < SCHED_MAX; i++)
         if (!g_sched[i].used){ free_idx = i; break; }
     if (free_idx < 0) return -(long)NEX_EAGAIN;
 
     int slot = user64_res_alloc();
-    if (slot < 0 || slot == 0) return -(long)NEX_EAGAIN;  // 0 is the shell's
+    if (slot < 0) return -(long)NEX_EAGAIN;
+    // Slot 0 belongs to the GUI shell payload -- but ONLY while the shell is
+    // actually resident.  On a `-vga none` headless text-shell boot the shell
+    // blob never boots (user64_shell_boot runs from pkg_shell_tick, which the
+    // GUI frame loop drives), so g_res_live[0] is 0 and slot 0 is an ordinary
+    // free slot: refusing it here made the FIRST `spawn64` fail with EAGAIN
+    // while the second one succeeded (observed: spin64a FAILED rc=11,
+    // spin64b pid=1).  Gate on g_shell_booted, not on the slot number.
+    if (slot == 0 && g_shell_booted) return -(long)NEX_EAGAIN;
     if (user64_res_map(slot, p->entry) != 0){
         user64_res_free(slot);
         return -(long)NEX_ENOMEM;
@@ -2159,8 +2913,62 @@ extern "C" long pkg_sched_launch(const char* id){
     px_putdec((unsigned long)(free_idx + 1));
     px_puts(" slot=");
     px_putdec((unsigned long)slot);
-    px_puts("\n");
+    px_puts(allow_multi ? " (new instance)\n" : "\n");
     return free_idx + 1;
+}
+
+static long pkg_sched_launch_impl(const char* id, int allow_multi){
+    if (!id || !id[0]) return -(long)NEX_EINVAL;
+    if (!g_reg_ready) pkgexec_init();
+    PkgRow* p = nullptr;
+    for (int i = 0; i < g_reg_n; i++)
+        if (px_eq(id, g_reg[i].id)){ p = &g_reg[i]; break; }
+    if (!p) return -(long)NEX_ENOENT;
+    if (p->runtime != NEX_RUNTIME_NATIVE) return -(long)NEX_ENOSYS;
+    return sched_install(p, allow_multi);
+}
+
+extern "C" long pkg_sched_launch(const char* id){
+    return pkg_sched_launch_impl(id, 0);
+}
+
+extern "C" long pkg_sched_launch_ex(const char* id, int allow_multi){
+    return pkg_sched_launch_impl(id, allow_multi);
+}
+
+// Launch a RAW SFS blob by file name, bypassing the package registry
+// (agent: preempt64).  `spawn64 <blob>` uses this: the payload is a plain
+// flat binary in sfs_files/ (e.g. spin64a), not a packaged bundle.  The
+// synthetic row is static storage because g_sched[].row must stay valid
+// for the process's whole lifetime; NEX_CAP_GUI_WINDOW is deliberately
+// clear so the window-close reaper never touches a headless blob process.
+extern "C" long pkg_sched_launch_blob(const char* blobname){
+    if (!blobname || !blobname[0]) return -(long)NEX_EINVAL;
+    static PkgRow blob_rows[SCHED_MAX];   // one identity row per slot
+    // Find (or claim) the synthetic row for this blob name so `allow_multi`
+    // semantics work: same name -> same row (duplicate launch refused),
+    // different name -> fresh row (both blobs can be resident at once).
+    PkgRow* p = nullptr;
+    int free_row = -1;
+    for (int i = 0; i < SCHED_MAX; i++){
+        if (blob_rows[i].entry[0] == 0){ if (free_row < 0) free_row = i; continue; }
+        if (px_eq(blobname, blob_rows[i].entry)){ p = &blob_rows[i]; break; }
+    }
+    if (!p){
+        if (free_row < 0) return -(long)NEX_EAGAIN;
+        p = &blob_rows[free_row];
+        for (int k = 0; k < PKGEXEC_ID_MAX; k++)      p->id[k] = 0;
+        for (int k = 0; k < PKGEXEC_NAME_MAX; k++)    p->name[k] = 0;
+        for (int k = 0; k < PKGEXEC_ENTRY_MAX; k++)   p->entry[k] = 0;
+        // id/name are bounded copies of the blob name; entry IS the name.
+        int k = 0;
+        for (; blobname[k] && k < PKGEXEC_ID_MAX - 1; k++)   p->id[k]   = blobname[k];
+        for (k = 0; blobname[k] && k < PKGEXEC_NAME_MAX - 1; k++) p->name[k] = blobname[k];
+        for (k = 0; blobname[k] && k < PKGEXEC_ENTRY_MAX - 1; k++) p->entry[k] = blobname[k];
+        p->caps    = 0;                              // no GUI window: never reaped by winsrv
+        p->runtime = NEX_RUNTIME_NATIVE;
+    }
+    return sched_install(p, 1);                       // blobs always multi
 }
 
 // One round-robin pass over the live processes (called once per frame,
@@ -2172,6 +2980,7 @@ extern "C" long pkg_sched_launch(const char* id){
 // the payload may never poll again, so waiting for it to notice would
 // leak the slot forever.
 extern "C" int winsrv_owner_window_count(const char* id);
+extern "C" int winsrv_instance_window_count(int inst);
 extern "C" void k64_set_preempt_target(uint64_t frame_ptr);
 
 // After the first interrupt hits a process, its kernel stack looks like:
@@ -2207,7 +3016,10 @@ extern "C" void pkg_sched_tick_cpu(int cpu){
 
     int live_count = 0;
     for (int i = 0; i < SCHED_MAX; i++) if (g_sched[i].used) live_count++;
-    bool preemptive = (cpu == 0 && live_count > 1);
+    // Preemptive scheduling is gated by the shell command `preempt on|off`.
+    // g_preempt_enabled is defined in kernel64.cpp; 0 = cooperative only.
+    extern volatile int g_preempt_enabled;
+    bool preemptive = (cpu == 0 && live_count > 1 && g_preempt_enabled != 0);
 
     if (cpu == 0 && mlfq_get_global_tick() % 16 == 0)
         mlfq_priority_boost();
@@ -2226,7 +3038,7 @@ extern "C" void pkg_sched_tick_cpu(int cpu){
         // chance to create its window yet -- reaping it here would kill
         // every GUI package before its first tick.
         if (pr.ticks > 0 && (pr.row->caps & NEX_CAP_GUI_WINDOW) &&
-            winsrv_owner_window_count(pr.row->id) == 0){
+            winsrv_instance_window_count(i + 1) == 0){
             if (cpu == 0){
                 px_puts("[K64-SCHED] reap pid=");
                 px_putdec((unsigned long)(i + 1));
@@ -2270,6 +3082,8 @@ extern "C" void pkg_sched_tick_cpu(int cpu){
         }
 
         g_current = pr.row;
+        g_cur_inst = i + 1;               // M-061: windows born in this tick
+        g_cur_sched_cpu[cpu] = i + 1;     // M-061: THIS slot, not "first of row"
         if (cpu == 0) g_preempt_current = i;
 
         // NOTE: exit_mode is NOT armed here.  A payload adopts the
@@ -2280,6 +3094,8 @@ extern "C" void pkg_sched_tick_cpu(int cpu){
 
         user64_set_exit_mode(0);
         g_current = nullptr;
+        g_cur_inst_cpu[cpu] = 0;
+        g_cur_sched_cpu[cpu] = 0;
         // MLFQ state is still global; only the BSP updates it.
         if (cpu == 0) mlfq_on_tick(i);
         pr.ticks++;
@@ -2293,6 +3109,11 @@ extern "C" void pkg_sched_tick_cpu(int cpu){
 
         if (rc == -2) continue;             // yielded: next frame
         // Real exit, cooperative PROC_EXIT, or a fault: reap.
+        // M-064: a dead package must not keep the compositor at full rate.
+        if (g_frame_hold_owner == i + 1){
+            g_frame_hold = 0;
+            g_frame_hold_owner = 0;
+        }
         if (cpu == 0){
             px_puts("[K64-SCHED] reap pid=");
             px_putdec((unsigned long)(i + 1));
@@ -2302,7 +3123,7 @@ extern "C" void pkg_sched_tick_cpu(int cpu){
             px_putdec((unsigned long)(rc < 0 ? (unsigned long)(-rc) : (unsigned long)rc));
             px_puts("\n");
         }
-        w_close_owned(pr.row->id);
+        w_close_instance(i + 1);        // M-061: only this instance's windows
         smp_rq_remove(pr.cpu, i);
         user64_res_free(pr.slot);
         if (pr.kstack_base) kfree((void*)(uintptr_t)pr.kstack_base);
@@ -2322,6 +3143,11 @@ extern "C" void pkg_sched_tick_cpu(int cpu){
 }
 
 static void pkg_sched_tick_impl(void){ pkg_sched_tick_cpu(0); }
+// Exported so the headless text shell (which never runs the GUI frame loop
+// that drives pkg_shell_tick()) can still advance the resident scheduler.
+// The caller decides the cadence; a software timeslice (TSC or serial poll)
+// is the only timebase available when no hardware IRQ0 delivers.
+extern "C" void pkg_sched_drive(void){ pkg_sched_tick_cpu(0); }
 
 // AP idle predicate: if no slot is owned by this CPU it can halt instead of
 // spinning at 100%, and a RESCHED IPI (sent at launch / load-balance time)
@@ -2446,7 +3272,8 @@ extern "C" void pkg_shell_tick(void){
         char id[PKGEXEC_ID_MAX];
         px_copy(id, g_pkg_req, sizeof(id));
         g_pkg_req[0] = 0;
-        long pid = pkg_sched_launch(id);
+        long pid = pkg_sched_launch_ex(id, g_pkg_req_multi);
+        g_pkg_req_multi = 0;
         if (pid < 0){
             px_puts("[K64-PKGP] launch refused rc=");
             px_putdec((unsigned long)(-pid));

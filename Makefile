@@ -191,7 +191,17 @@ EFI_LDFLAGS := -nostdlib -znocombreloc -T $(EFI_LDS) -shared -Bsymbolic \
 # those numbers went stale once already, so the build guard below prints the
 # live figures instead.
 # KEEP IN SYNC: kernel.cpp SFS_ALT_LBA, boot32_min.cpp KERNEL64_SECTORS.
-SFS_LBA      := 7680
+#
+# 2026-12-18 (M-067): 7808 -> 8320.  Vendoring the KerneTile CPU tile rasterizer
+# (third_party/kernetile) costs text ~120.6 KiB + bss ~6.7 KiB, which blew the
+# old 5760-sector window (2,929,504 B used of 2,949,120 B -- only 19.6 KiB
+# spare).  2026-12-19 (M-071): 8320 -> 8448 to give the L9 desktop compositor
+# room; 8448 gives a 6400-sector (3,276,800 B) window.  KERNEL64_SECTORS must
+# stay a multiple of 128 (boot32_min.cpp stages in 128-sector blocks):
+# 8448 - 2048 = 6400 = 128 * 50.  SFS tail (17,808 sectors) ends at 26,256,
+# well before LINUX_SFS_LBA (27,264), and the UEFI ESP start is computed
+# dynamically so it follows automatically.
+SFS_LBA      := 8448
 SFS_BYTE_OFF := $(shell echo $$(( $(SFS_LBA) * 512 )))
 
 # Real GGUF weights do NOT live in the system image any more (2026-11-13).
@@ -214,6 +224,9 @@ DATA_DISK_MB  ?= 512
 # ('model load' pulls them in).  0 = restore the old boot-time load plus one
 # inference, which is how the externalised data-disk path is regression-tested.
 NEX_MODEL_LAZY ?= 1
+# Demand-paging #PF resume path (experimental).  Off by default: when on,
+# isr_common iretq's back from a handled page fault in the ring-3 window.
+NEX_PAGING_RESUME ?= 0
 
 ISO        := $(BUILD)/os.iso
 ISO_ROOT   := $(BUILD)/iso_root
@@ -789,14 +802,29 @@ SFS_WILD += $(wildcard $(SFS_DIR)/*/*) $(wildcard $(SFS_DIR)/*/*/*) $(wildcard a
 # defined later in the file would expand to NOTHING here (this exact
 # bug silently shipped an SFS without the payloads).
 BADPTR_BLOBS   := badptr badptr_low badptr_high badptr_kernel
-BADPTR64_BLOBS := badptr64_null badptr64_low badptr64_high badptr64_kernel badptr64_unmapped ring64ok
+BADPTR64_BLOBS := badptr64_null badptr64_low badptr64_high badptr64_kernel badptr64_unmapped ring64ok fork64
+# spin64a/spin64b (agent: preempt64): PIT-preemption test payloads.  Each
+# prints its marker (SPIN_A_TICK / SPIN_B_TICK) then spins ~5e6 cycles,
+# forever.  Two resident copies + `preempt on` must interleave their
+# markers; defined here (BEFORE $(SFS_IMG)) for the same reason as the
+# BADPTR64_BLOBS line above (prerequisite lists expand immediately).
+SPIN64_BLOBS   := spin64a spin64b
+# wx64 (agent: harden64): W^X negative-test payload -- writes into its own
+# RX code page and must #PF.  Defined here (BEFORE $(SFS_IMG)) for the same
+# immediate-expansion reason as BADPTR64_BLOBS above.
+WX64_BLOBS     := wx64
+# libc64 (agent: libc64): the first REAL C program blob, built from usr64/.
+# The variable MUST be defined here, before $(SFS_IMG): prerequisite lists
+# expand immediately (see the BADPTR_BLOBS comment above).  The build rule
+# itself lives in the "libc64" section further down (after ring64ok).
+LIBC64_BLOB    := $(SFS_DIR)/hello64
 # The stem-less "badptr" target cannot match the badptr% pattern rule
 # (empty stems are not matched), so it gets its own explicit rule.
 $(SFS_DIR)/badptr: tools/badptr.S | $(SFS_DIR)
 	$(AS) $(ASFLAGS_ELF) tools/badptr.S -o $(BUILD)/badptr.o
 	$(LD) -m elf_i386 -static -Ttext=$(USERDEMO_TEXT) -o $(BUILD)/badptr.elf $(BUILD)/badptr.o
 	$(OBJCOPY) -O binary $(BUILD)/badptr.elf $@
-$(SFS_IMG): $(SFS_WILD) $(STUB_STAGED) $(FONTVEC_STAGED) $(DRVTEST_V1_STAGED) $(DRVTEST_V2_STAGED) $(DRVIRQ_STAGED) $(DOS_COM_STAGED) tools/sfs_gen.py tools/tex_pack.py $(SKILL_BCS) $(SFS_DIR)/userdemo $(BADPTR_BLOBS:%=$(SFS_DIR)/%) $(BADPTR64_BLOBS:%=$(SFS_DIR)/%) $(SFS_DIR)/hello.nex $(SFS_DIR)/apps.man $(SFS_DIR)/hello_win $(SFS_DIR)/hello_ring3 $(SFS_DIR)/monitor $(SFS_DIR)/about $(SFS_DIR)/desktop $(SFS_DIR)/calc $(SFS_DIR)/notepad $(SFS_DIR)/wifi $(SFS_DIR)/settings $(SFS_DIR)/files $(SFS_DIR)/linux $(SFS_EXTRA_MEX) | $(BUILD)
+$(SFS_IMG): $(SFS_WILD) $(STUB_STAGED) $(FONTVEC_STAGED) $(DRVTEST_V1_STAGED) $(DRVTEST_V2_STAGED) $(DRVIRQ_STAGED) $(DOS_COM_STAGED) tools/sfs_gen.py tools/tex_pack.py $(SKILL_BCS) $(SFS_DIR)/userdemo $(BADPTR_BLOBS:%=$(SFS_DIR)/%) $(BADPTR64_BLOBS:%=$(SFS_DIR)/%) $(SPIN64_BLOBS:%=$(SFS_DIR)/%) $(WX64_BLOBS:%=$(SFS_DIR)/%) $(LIBC64_BLOB) $(SFS_DIR)/hello.nex $(SFS_DIR)/apps.man $(SFS_DIR)/hello_win $(SFS_DIR)/hello_ring3 $(SFS_DIR)/monitor $(SFS_DIR)/about $(SFS_DIR)/desktop $(SFS_DIR)/calc $(SFS_DIR)/notepad $(SFS_DIR)/wifi $(SFS_DIR)/settings $(SFS_DIR)/files $(SFS_DIR)/linux $(SFS_DIR)/player $(SFS_EXTRA_MEX) | $(BUILD)
 	$(PYTHON) tools/tex_pack.py
 	$(PYTHON) tools/sfs_gen.py $(SFS_DIR) $@
 
@@ -812,10 +840,14 @@ $(BUILD)/sfs_uefi.img: $(SFS_WILD) tools/sfs_gen.py $(SFS_IMG) | $(BUILD)
 # =====================================================================
 LINUX_ROOT     := linux_root
 LINUX_SFS_IMG  := $(BUILD)/linux_sfs.img
-# 25600 (~12.5 MiB): the main SFS now packs the full GB2312 24x24 bitmap
-# (sfs_files/zfont.bin, ~4 MiB), so it grows to ~10 MiB; the Linux vol must
-# sit clear of it.  25600 keeps a comfortable gap past the SFS tail.
-LINUX_SFS_LBA  := 25600
+# History: 25600 -> 25728 -> 27136 -> 27264.
+# 2026-12-18 (M-067): SFS_LBA moved 7808 -> 8320 to fit the KerneTile rasterizer
+# in kernel64.bin; 2026-12-19 (M-071) it moved 8320 -> 8448 for the L9 desktop
+# compositor.  The main SFS is 17,808 sectors (9,117,696 B), so it needs
+# LINUX_SFS_LBA >= 8448 + 17808 = 26,256.  27,264 (128-aligned) leaves
+# 528,896 B of spare.  The kernel does NOT hard-code this LBA -- it is probed --
+# so only this variable has to move.
+LINUX_SFS_LBA  := 27264
 
 # Stage 6 dynamic-link test guest + libc.so are both packed into the Linux
 # SFS volume so `linux linux_dynlink` can load libc.so from there.
@@ -934,7 +966,7 @@ $(SFS_DIR)/badptr%: tools/badptr%.S | $(SFS_DIR)
 
 # 64-bit ring-3 payloads for the 64-bit kernel's user window
 # (user64.cpp maps them at 0x8000000000, PML4[1] subtree).
-BADPTR64_BLOBS := badptr64_null badptr64_low badptr64_high badptr64_kernel badptr64_unmapped ring64ok
+BADPTR64_BLOBS := badptr64_null badptr64_low badptr64_high badptr64_kernel badptr64_unmapped ring64ok demand64
 $(SFS_DIR)/badptr64%: tools/badptr64%.S | $(SFS_DIR)
 	$(AS) $(AS64FLAGS) tools/$(@F).S -o $(BUILD)/$(@F).o
 	$(LD) -m elf_x86_64 -static -Ttext=0x8000000000 -o $(BUILD)/$(@F).elf $(BUILD)/$(@F).o
@@ -948,7 +980,7 @@ $(SFS_DIR)/badptr64%: tools/badptr64%.S | $(SFS_DIR)
 PKG_CFLAGS64 := -x c -m64 -ffreestanding -fno-pic -fno-pie \
                 -fno-stack-protector -fno-asynchronous-unwind-tables \
                 -fno-builtin -mcmodel=large -O2 -Wall -Wextra
-$(SFS_DIR)/hello_win: packages/apps/hello/payload/crt0.S packages/apps/hello/payload/hello2.c | $(SFS_DIR)
+$(SFS_DIR)/hello_win: packages/apps/hello/payload/crt0.S packages/apps/hello/payload/hello2.c tools/pkg/payload_pages.py | $(SFS_DIR)
 	$(AS) $(AS64FLAGS) $< -o $(BUILD)/hello2_crt0.o
 	$(CC) $(PKG_CFLAGS64) -c packages/apps/hello/payload/hello2.c -o $(BUILD)/hello2.o
 	$(LD) -m elf_x86_64 -static -nostdlib -Ttext=0x8000000000 \
@@ -971,7 +1003,7 @@ MON_CFLAGS64 := -x c -m64 -ffreestanding -fno-pic -fno-pie \
                 -fno-builtin -mcmodel=large -O2 -Wall -Wextra \
                 -I packages/payload_common
 define PKG_PAYLOAD_RULE
-$(SFS_DIR)/$(1): packages/apps/$(2)/payload/crt0.S packages/apps/$(2)/payload/$(3).c packages/payload_common/nexgfx.h packages/payload_common/nexui.h | $(SFS_DIR)
+$(SFS_DIR)/$(1): packages/apps/$(2)/payload/crt0.S packages/apps/$(2)/payload/$(3).c packages/payload_common/nexgfx.h packages/payload_common/nexui.h packages/payload_common/nexfont_cjk.h packages/payload_common/nexfont_cjk_data.h tools/pkg/payload_pages.py | $(SFS_DIR)
 	$$(AS) $$(AS64FLAGS) $$< -o $$(BUILD)/$(3)_crt0.o
 	$$(CC) $$(MON_CFLAGS64) -c packages/apps/$(2)/payload/$(3).c -o $$(BUILD)/$(3).o
 	$$(LD) -m elf_x86_64 -static -nostdlib -Ttext=0x8000000000 \
@@ -994,11 +1026,93 @@ $(eval $(call PKG_PAYLOAD_RULE,settings,settings,settings))
 # Linux guest launcher: a desktop icon that hands the screen to the guest
 # (NEX_SYS_LXGUEST).  No window -- the guest console is the next screen.
 $(eval $(call PKG_PAYLOAD_RULE,linux,linux,linux))
+# M-064 media player: NV2 (QOI + PCM) decode + NEX_SYS_AUDIO_PLAY.
+$(eval $(call PKG_PAYLOAD_RULE,player,player,player))
+# M-065 MP3 playback: the payload vendors minimp3.h (public domain) next to
+# player.c; touching the decoder must re-link the payload.
+$(SFS_DIR)/player: packages/apps/player/payload/minimp3.h
 
 $(SFS_DIR)/ring64ok: tools/ring64ok.S | $(SFS_DIR)
 	$(AS) $(AS64FLAGS) tools/ring64ok.S -o $(BUILD)/ring64ok.o
 	$(LD) -m elf_x86_64 -static -Ttext=0x8000000000 -o $(BUILD)/ring64ok.elf $(BUILD)/ring64ok.o
 	$(OBJCOPY64) -O binary $(BUILD)/ring64ok.elf $@
+
+# fork64 (agent: procsys64): fork/wait/exec test payload.
+$(SFS_DIR)/fork64: tools/fork64.S | $(SFS_DIR)
+	$(AS) $(AS64FLAGS) tools/fork64.S -o $(BUILD)/fork64.o
+	$(LD) -m elf_x86_64 -static -Ttext=0x8000000000 -o $(BUILD)/fork64.elf $(BUILD)/fork64.o
+	$(OBJCOPY64) -O binary $(BUILD)/fork64.elf $@
+
+# spin64a / spin64b (agent: preempt64): PIT-preemption test payloads.
+# Never-returning spin loops; see tools/spin64a.S for the contract.
+$(SFS_DIR)/spin64a: tools/spin64a.S | $(SFS_DIR)
+	$(AS) $(AS64FLAGS) tools/spin64a.S -o $(BUILD)/spin64a.o
+	$(LD) -m elf_x86_64 -static -Ttext=0x8000000000 -o $(BUILD)/spin64a.elf $(BUILD)/spin64a.o
+	$(OBJCOPY64) -O binary $(BUILD)/spin64a.elf $@
+$(SFS_DIR)/spin64b: tools/spin64b.S | $(SFS_DIR)
+	$(AS) $(AS64FLAGS) tools/spin64b.S -o $(BUILD)/spin64b.o
+	$(LD) -m elf_x86_64 -static -Ttext=0x8000000000 -o $(BUILD)/spin64b.elf $(BUILD)/spin64b.o
+	$(OBJCOPY64) -O binary $(BUILD)/spin64b.elf $@
+
+# Demand paging test blob (probe64p variant)
+$(SFS_DIR)/demand64: tools/demand64.S | $(SFS_DIR)
+	$(AS) $(AS64FLAGS) tools/demand64.S -o $(BUILD)/demand64.o
+	$(LD) -m elf_x86_64 -static -Ttext=0x8000000000 -o $(BUILD)/demand64.elf $(BUILD)/demand64.o
+	$(OBJCOPY64) -O binary $(BUILD)/demand64.elf $@
+
+# W^X negative-test payload (agent: harden64): the blob's own code page is
+# mapped RX by user64.cpp, so the `mov byte [rax],0x90` below must fault.
+$(SFS_DIR)/wx64: tools/wx64.S | $(SFS_DIR)
+	$(AS) $(AS64FLAGS) tools/wx64.S -o $(BUILD)/wx64.o
+	$(LD) -m elf_x86_64 -static -Ttext=0x8000000000 -o $(BUILD)/wx64.elf $(BUILD)/wx64.o
+	$(OBJCOPY64) -O binary $(BUILD)/wx64.elf $@
+
+# =====================================================================
+#  libc64 -- REAL C programs in ring 3 (agent: libc64, usr64/ runtime)
+# ---------------------------------------------------------------------
+#  usr64/ is a freestanding C runtime for the 64-bit kernel's ring 3:
+#      usr64/nexos.h    inline int-0x80 syscall wrappers
+#                       (SYS_EXIT=1 / SYS_WRITE=4 / SYS_GETPID=20)
+#      usr64/crt0.S     _start: xor ebp -> call main -> SYS_EXIT(rax)
+#      usr64/libc.c     memcpy/memset/memmove/strlen/strcmp/strncmp/
+#                       puts/printf (%s %d %i %u %x %c %%, width +
+#                       zero-pad, chunked <=1 KiB writes; %n is
+#                       deliberately NOT implemented)
+#      usr64/hello64.c  first program: markers + stack pattern check
+#
+#  Flat-blob contract (kernel UNCHANGED, probe64 loads it verbatim):
+#    * crt0.S is linked FIRST at -Ttext=0x8000000000, so _start is the
+#      very first byte of .text;
+#    * -fcf-protection=none (no .note.gnu.property) and
+#      -fno-asynchronous-unwind-tables (no .eh_frame) plus
+#      --build-id=none (no .note.gnu.build-id) mean no allocatable
+#      section can sit at a lower LMA than .text -- objcopy -O binary
+#      starts the flat file at the LOWEST LMA, therefore the first
+#      byte of the blob is the first instruction (no padding anywhere);
+#    * the recipe asserts _start is at 0x8000000000 (nm) and that the
+#      blob's first byte is 0x31 ("xor ebp,ebp").
+#  Loaded by `probe64 hello64` exactly like the asm blobs above; the
+#  blob must stay below BLOB_MAX (64 KiB, user64.cpp authority).
+# =====================================================================
+LIBC64_CFLAGS := -x c -m64 -ffreestanding -fno-pic -fno-pie \
+                 -fno-stack-protector -fno-stack-clash-protection \
+                 -fno-asynchronous-unwind-tables -fcf-protection=none \
+                 -fno-builtin -fno-tree-loop-distribute-patterns \
+                 -mcmodel=large -O2 -Wall -Wextra -nostdlib -Iusr64
+
+$(SFS_DIR)/hello64: usr64/crt0.S usr64/libc.c usr64/hello64.c usr64/nexos.h | $(SFS_DIR)
+	$(AS) $(AS64FLAGS) usr64/crt0.S -o $(BUILD)/hello64_crt0.o
+	$(CC) $(LIBC64_CFLAGS) -c usr64/libc.c -o $(BUILD)/hello64_libc.o
+	$(CC) $(LIBC64_CFLAGS) -c usr64/hello64.c -o $(BUILD)/hello64_main.o
+	$(LD) -m elf_x86_64 -static -nostdlib --build-id=none -e _start \
+	   -T usr64/hello64.ld -o $(BUILD)/hello64.elf \
+	   $(BUILD)/hello64_crt0.o $(BUILD)/hello64_libc.o $(BUILD)/hello64_main.o
+	$(OBJCOPY64) -O binary $(BUILD)/hello64.elf $@
+	@ent=$$(nm $(BUILD)/hello64.elf | awk '$$3=="_start"{print $$1}' | sed 's/^0*//'); \
+	 test "$$ent" = "8000000000" || { echo "ERROR: hello64 _start at 0x$$ent, must be 0x8000000000 (entry == first byte of the flat blob)"; exit 1; }; \
+	 first=$$(od -An -tx1 -N1 $@ | tr -d ' '); \
+	 test "$$first" = "31" || { echo "ERROR: hello64 blob first byte $$first, expected 31 (xor ebp,ebp) -- entry padding?"; exit 1; }; \
+	 echo "==> hello64 blob: $$(stat -c%s $@) bytes (BLOB_MAX 65536)"
 
 # =====================================================================
 #  NexOS native user programs (.nex) -- P1 basic runtime demo
@@ -1936,7 +2050,7 @@ $(BUILD)/switch32to64.o: .attic64/switch32to64.asm $(BUILD)/kernel64.bin | $(BUI
 # the 64-bit kernel reported 'SFS not mounted' and could never load a driver.
 # Passing the Makefile's own SFS_LBA removes the second source of truth.
 $(BUILD)/kernel64.o: .attic64/kernel64.cpp drivers/driver_contract.h font_vec.h Makefile | $(BUILD)
-	$(CC64) $(CXX64FLAGS) -Isrc/gui -DNEX_HEADLESS_STAGE=$(HEADLESS_STAGE) -DNEX_MODEL_LAZY=$(NEX_MODEL_LAZY) -Idrivers -DSFS_LBA_FROM_MAKEFILE=$(SFS_LBA) -c .attic64/kernel64.cpp -o $@
+	$(CC64) $(CXX64FLAGS) -Isrc/gui -DNEX_HEADLESS_STAGE=$(HEADLESS_STAGE) -DNEX_MODEL_LAZY=$(NEX_MODEL_LAZY) -DNEX_PAGING_RESUME=$(NEX_PAGING_RESUME) -Idrivers -DSFS_LBA_FROM_MAKEFILE=$(SFS_LBA) -c .attic64/kernel64.cpp -o $@
 
 $(BUILD)/kernel64_threads.o: .attic64/kernel64_threads.cpp .attic64/kernel64_threads.h | $(BUILD)
 	$(CC64) $(CXX64FLAGS) -c .attic64/kernel64_threads.cpp -o $@
@@ -1950,6 +2064,101 @@ $(BUILD)/smp64.o: .attic64/smp64.cpp .attic64/smp64.h | $(BUILD)
 # slack and is the kernel that runs the desktop where audio is actually wanted.
 $(BUILD)/hda64.o: .attic64/hda64.cpp | $(BUILD)
 	$(CC64) $(CXX64FLAGS) -c .attic64/hda64.cpp -o $@
+
+# ---- New hardware/security modules (self-contained, freestanding) --------
+# Each TU is independent: it owns its own serial/PIO/MMIO helpers and does not
+# reference kernel64.cpp statics.  Exposed via the `hw` shell command.
+# The kernel64 load window was widened to LBA 2048..7808 (+128 KiB), so these
+# modules build at the normal -O2.  -Oz was tried but its aggressive push/pop
+# argument passing corrupted the stack inside nvme64 (#UD on controller init).
+HW64FLAGS := $(CXX64FLAGS) -O2
+$(BUILD)/paging64.o: .attic64/paging64.cpp .attic64/paging64.h | $(BUILD)
+	$(CC64) $(HW64FLAGS) -I.attic64 -c .attic64/paging64.cpp -o $@
+$(BUILD)/nvme64.o: .attic64/nvme64.cpp .attic64/nvme64.h | $(BUILD)
+	$(CC64) $(HW64FLAGS) -I.attic64 -c .attic64/nvme64.cpp -o $@
+$(BUILD)/usb64.o: .attic64/usb64.cpp .attic64/usb64.h | $(BUILD)
+	$(CC64) $(HW64FLAGS) -I.attic64 -c .attic64/usb64.cpp -o $@
+$(BUILD)/pm64.o: .attic64/pm64.cpp .attic64/pm64.h | $(BUILD)
+	$(CC64) $(HW64FLAGS) -I.attic64 -c .attic64/pm64.cpp -o $@
+$(BUILD)/wifi64.o: .attic64/wifi64.cpp .attic64/wifi64.h | $(BUILD)
+	$(CC64) $(HW64FLAGS) -I.attic64 -c .attic64/wifi64.cpp -o $@
+$(BUILD)/security64.o: .attic64/security64.cpp .attic64/security64.h | $(BUILD)
+	$(CC64) $(HW64FLAGS) -I.attic64 -c .attic64/security64.cpp -o $@
+
+# ---------------------------------------------------------------------------
+#  KerneTile CPU 瓦片光栅器（M-067，vendored MIT，third_party/kernetile）
+#
+#  只搬纯 CPU 路径：cpu_rasterizer + tile_binner + dirty_tracker + clip_stack +
+#  dual_kawase_blur。GPU compute 后端与平台文本引擎全部不搬（NexOS 无 GPU 驱动，
+#  文本走内核已有的 FreeType + HarfBuzz）。
+#
+#  垫片：third_party/kernetile/shim/{vector,cmath} 遮蔽被 libstdc++ 在
+#  -ffreestanding 下硬阻断的两个头；kt_alloc.cpp 接内核 kmalloc/kfree 并给出
+#  __cxa_atexit/__dso_handle 桩。
+#
+#  额外标志（相对 HW64FLAGS）：
+#    -I.../shim          必须排在系统头之前，才能遮蔽 <vector>/<cmath>
+#    -include prelude    注入 KT_THREAD_LOCAL + emmintrin 的 malloc/free 声明
+#    -DNEXOS_KT_NO_THREADS=1  走源码里已有的串行回退分支（内核未建 TLS，
+#                        且 std::thread/mutex 在 freestanding 下不可用）
+#    -fno-threadsafe-statics  去掉 __cxa_guard_acquire（函数内静态 LUT）
+#    -fno-math-errno     让 sqrt 落成 sqrtss，否则会残留 sqrtf 外部调用
+#    -DNDEBUG            关掉 log.hpp 里的 std::fprintf 分支
+#
+#  体积：text ~120.6 KiB + bss ~6.7 KiB，这是 SFS_LBA 7808->8320 的原因。
+# ---------------------------------------------------------------------------
+KTDIR      := third_party/kernetile
+KT64FLAGS  := $(HW64FLAGS) -DNEXOS_KT_NO_THREADS=1 -DNDEBUG \
+              -fno-threadsafe-statics -fno-math-errno \
+              -I$(KTDIR)/shim -I$(KTDIR)/include \
+              -include $(KTDIR)/shim/nexos_kt_prelude.h
+KTSRCS     := $(KTDIR)/src/cpu/cpu_rasterizer.cpp \
+              $(KTDIR)/src/tile/tile_binner.cpp \
+              $(KTDIR)/src/tile/dirty_tracker.cpp \
+              $(KTDIR)/src/fx/clip_stack.cpp \
+              $(KTDIR)/src/fx/dual_kawase_blur.cpp \
+              $(KTDIR)/shim/kt_alloc.cpp
+KTOBJS     := $(BUILD)/kt_cpu_rasterizer.o $(BUILD)/kt_tile_binner.o \
+              $(BUILD)/kt_dirty_tracker.o $(BUILD)/kt_clip_stack.o \
+              $(BUILD)/kt_dual_kawase_blur.o $(BUILD)/kt_alloc.o
+
+$(BUILD)/kt_cpu_rasterizer.o: $(KTDIR)/src/cpu/cpu_rasterizer.cpp | $(BUILD)
+	$(CC64) $(KT64FLAGS) -c $< -o $@
+$(BUILD)/kt_tile_binner.o: $(KTDIR)/src/tile/tile_binner.cpp | $(BUILD)
+	$(CC64) $(KT64FLAGS) -c $< -o $@
+$(BUILD)/kt_dirty_tracker.o: $(KTDIR)/src/tile/dirty_tracker.cpp | $(BUILD)
+	$(CC64) $(KT64FLAGS) -c $< -o $@
+$(BUILD)/kt_clip_stack.o: $(KTDIR)/src/fx/clip_stack.cpp | $(BUILD)
+	$(CC64) $(KT64FLAGS) -c $< -o $@
+$(BUILD)/kt_dual_kawase_blur.o: $(KTDIR)/src/fx/dual_kawase_blur.cpp | $(BUILD)
+	$(CC64) $(KT64FLAGS) -c $< -o $@
+$(BUILD)/kt_alloc.o: $(KTDIR)/shim/kt_alloc.cpp | $(BUILD)
+	$(CC64) $(KT64FLAGS) -c $< -o $@
+$(BUILD)/kt_glue.o: .attic64/kt_glue.cpp $(KTSRCS) | $(BUILD)
+	$(CC64) $(KT64FLAGS) -I.attic64 -c .attic64/kt_glue.cpp -o $@
+
+# ---- KTUI widget framework (KerneTile/KTUI subset, L1..L5) ------------------
+# 只搬 8 个控件 + 底座分层；不搬上游 gesture/animation/binding/a11y（会拖进
+# 1MB 头且依赖 std::string/全局 new）。实测 text ~20KB(core) + ~24KB(glue)，
+# 能塞进现有 KERNEL64 窗口余量，无需再推 SFS_LBA。
+KTUIDIR    := third_party/ktui
+KTUI64FLAGS := $(KT64FLAGS) -I$(KTUIDIR)/include
+KTUISRCS   := $(KTUIDIR)/src/ktui_core.cpp
+KTUIOBJS   := $(BUILD)/ktui_core.o $(BUILD)/ktui_glue.o $(BUILD)/ktui_compositor.o $(BUILD)/ktui_input.o $(BUILD)/ktui_desktop.o
+$(BUILD)/ktui_core.o: $(KTUIDIR)/src/ktui_core.cpp $(shell find $(KTUIDIR)/include -name '*.hpp' -o -name '*.h') | $(BUILD)
+	$(CC64) $(KTUI64FLAGS) -c $< -o $@
+$(BUILD)/ktui_glue.o: .attic64/ktui_glue.cpp $(KTUIDIR)/src/ktui_core.cpp | $(BUILD)
+	$(CC64) $(KTUI64FLAGS) -I.attic64 -c .attic64/ktui_glue.cpp -o $@
+# L7 compositor bridge: primitives -> dirty tiles -> 0x00RRGGBB surface.
+$(BUILD)/ktui_compositor.o: .attic64/ktui_compositor.cpp $(KTUIDIR)/src/ktui_core.cpp | $(BUILD)
+	$(CC64) $(KTUI64FLAGS) -I.attic64 -c .attic64/ktui_compositor.cpp -o $@
+# L8: winsrv input -> widget tree (focus / capture / hit test).
+$(BUILD)/ktui_input.o: .attic64/ktui_input.cpp $(shell find $(KTUIDIR)/include -name '*.hpp' -o -name '*.h') | $(BUILD)
+	$(CC64) $(KTUI64FLAGS) -I.attic64 -c .attic64/ktui_input.cpp -o $@
+# L9: full-screen desktop render tree -> dirty-tile blit into backbuffer.
+$(BUILD)/ktui_desktop.o: .attic64/ktui_desktop.cpp $(shell find $(KTUIDIR)/include -name '*.hpp' -o -name '*.h') | $(BUILD)
+	$(CC64) $(KTUI64FLAGS) -I.attic64 -c .attic64/ktui_desktop.cpp -o $@
+
 
 # ring-3 (user mode) subsystem for the 64-bit kernel (user64.cpp)
 $(BUILD)/user64.o: .attic64/user64.cpp .attic64/smp64.h | $(BUILD)
@@ -2183,6 +2392,8 @@ plugin-core-breach: plugins/loader/plugin_core.cpp plugins/loader/plugin_core.h 
 # strict re-link used by tools/check_k64_undefined.sh must never diverge,
 # otherwise the gate would validate a different binary than we ship.
 KERNEL64_OBJS := $(BUILD)/entry64.o $(BUILD)/switch64to32.o $(BUILD)/kernel64.o $(BUILD)/kernel64_threads.o $(BUILD)/silent_telemetry64.o $(BUILD)/ai_engine64.o $(BUILD)/ai_plugin64.o $(BUILD)/kb64.o $(BUILD)/gguf64.o $(BUILD)/gguf_infer64.o $(BUILD)/memory_adapter64.o $(BUILD)/file_adapter64.o $(BUILD)/gguf_loader64.o $(BUILD)/knowledge_base64.o $(BUILD)/net64.o $(BUILD)/net_tls64.o $(BUILD)/tls_crypto64.o $(BUILD)/tls1364.o $(BUILD)/tls_x50964.o $(BUILD)/ai_config64.o $(BUILD)/ai_tooluse64.o $(BUILD)/ai_context64.o $(BUILD)/ai_usage64.o $(BUILD)/ai_kb64.o $(BUILD)/ai_redact64.o $(BUILD)/ai_coop64.o $(BUILD)/ai_market64.o $(BUILD)/distnet64.o $(BUILD)/gui64.o $(BUILD)/driver_loader64.o $(BUILD)/driver_elf64.o $(BUILD)/addrman64.o $(BUILD)/winloader64.o $(BUILD)/win32_64.o $(BUILD)/gdt64.o $(BUILD)/proc64.o $(BUILD)/vfs64.o $(BUILD)/perm64.o $(BUILD)/clr64.o $(BUILD)/osapi64.o $(BUILD)/nexos_compat64.o $(BUILD)/nexos_compat_asm64.o $(BUILD)/mforms64.o $(BUILD)/smp_impl64.o $(BUILD)/ap_trampoline.o $(BUILD)/systemalgo64.o $(BUILD)/hda64.o \
+	$(BUILD)/paging64.o $(BUILD)/nvme64.o $(BUILD)/usb64.o $(BUILD)/pm64.o $(BUILD)/wifi64.o $(BUILD)/security64.o \
+	$(KTOBJS) $(BUILD)/kt_glue.o $(KTUIOBJS) \
 	$(BUILD)/vmm64.o $(BUILD)/vnc_client64.o $(BUILD)/linux_manager64.o $(BUILD)/linux_guest_backend64.o $(BUILD)/svga64.o $(BUILD)/nexos_ai64.o $(BUILD)/gfx_engine64.o $(BUILD)/gfx_ime64.o $(BUILD)/ttf_render64.o $(BUILD)/user64.o \
 	$(BUILD)/font_engine.o $(BUILD)/font_config.o $(BUILD)/pkgmgr.o \
 	$(BUILD)/font_kernel_shim.o $(BUILD)/hb-ft.o
@@ -2239,6 +2450,19 @@ check-k64: $(KERNEL64_OBJS) $(BUILD)/libfreetype.a $(BUILD)/libharfbuzz.a .attic
 	 fi
 
 .PHONY: check-k64
+
+# ---- M-062: second disk for the multi-volume file manager -----------------
+# The boot image has no partition table (flat SFS + MKFS layout), so a FAT32
+# partition can only live on a SECOND disk.  tools/make_vol_disk.py writes
+# LBA 0 MBR (one 0x0C partition) + MKFS at LBA 900 (+917 data) + a 24 MiB
+# FAT32 at LBA 20480, seeded with a few files.  The kernel probes this disk
+# through the ATA channel-1 path that kfsv_probe() only touches once MKFS has
+# proven a secondary disk exists.  test_files_fs.py auto-runs this target.
+.PHONY: data-vol
+data-vol: $(BUILD)/data_vol.raw
+$(BUILD)/data_vol.raw: tools/make_vol_disk.py | $(BUILD)
+	python3 tools/make_vol_disk.py --out $@
+
 $(BUILD)/ap_trampoline.o: .attic64/ap_trampoline.asm | $(BUILD)
 	$(AS) -f bin -o $(BUILD)/ap_trampoline.bin .attic64/ap_trampoline.asm
 	$(OBJCOPY64) -I binary -O elf64-x86-64 -B i386 --rename-section .data=.rodata $(BUILD)/ap_trampoline.bin $@
@@ -2324,6 +2548,4 @@ $(BUILD)/kernel64.zip: $(BUILD)/kernel64.bin | $(BUILD)
 
 $(BUILD)/kernel64.unzip: $(BUILD)/kernel64.zip | $(BUILD)
 	$(PYTHON) $(ZIP_TOOL) decompress $< $@
-
-
 
