@@ -490,6 +490,86 @@ int       g_win_n   = 0;        // windows are compacted; index = z-order
 int       g_focus   = -1;       // index into g_win, or -1
 int       g_next_handle = 1;    // handles are ids, not slots
 
+// ---------------------------------------------------------------------
+//  SMP: the one winsrv TABLE lock (M-039 closeout)
+// ---------------------------------------------------------------------
+//  Stage 5 made SMP real: an AP ticks its own resident payloads, so
+//  WIN_CREATE / WIN_DESTROY / BLIT / EV_POLL can now run on a second core
+//  WHILE the BSP's frame loop composites, hit-tests and raises windows
+//  over the very same table.  Every field below (g_win / g_win_n /
+//  g_focus / g_next_handle / desktop + drag state / the event rings) is
+//  cross-core reachable, so all of it is serialized by ONE table lock.
+//
+//  Style: test-and-set + pause exactly like smp64.h spin_lock(); IRQ
+//  saving like kernel.cpp serial_lock_acquire() -- pushfq, cli, then the
+//  TAS, and the saved RFLAGS restored on release -- so a tick interrupt
+//  can never re-enter the same lock on the holding CPU (that would be an
+//  instant self-deadlock).
+//
+//  RECURSIVE (owner CPU + depth) because the entry points call each
+//  other: winsrv_restore() -> winsrv_desktop_set(), winsrv_close_handle()
+//  -> w_destroy(), winsrv_mouse_button() -> w_destroy()/w_raise(), and
+//  winsrv_composite() -> winsrv_hit().  A plain non-recursive lock would
+//  self-deadlock on the first such chain; a per-helper lock/unlock split
+//  would need every one of ~30 entry points re-audited.  RFLAGS are saved
+//  only when the depth goes 0 -> 1, so a nested acquire cannot clobber
+//  the outer holder's IF state.
+//
+//  Inside the lock it is still forbidden to: call longjmp-style unwinds
+//  (the lock has no unwind protection; PROC_EXIT is never taken under
+//  it), or acquire the SMP runqueue locks.  serial output under the lock
+//  is kept to a few short lines in the input paths (the serial lock is
+//  never held while anything acquires this one, so the nesting cannot
+//  invert -- see the report for the four remaining sites).
+static volatile unsigned long g_wl_word  = 0;   // 0 = free, 1 = held
+static volatile int   g_wl_owner_cpu     = -1;  // cpu_index() of the holder
+static volatile unsigned g_wl_depth     = 0;
+static unsigned long  g_wl_saved_flags[MAX_CPUS];  // RFLAGS at depth 0
+
+static inline unsigned long wl_flags_save(void){
+    unsigned long f;
+    __asm__ __volatile__("pushfq\n\tpopq %0" : "=r"(f) :: "memory");
+    return f;
+}
+static inline void wl_flags_restore(unsigned long f){
+    __asm__ __volatile__("pushq %0\n\tpopfq" :: "r"(f) : "memory", "cc");
+}
+
+static void winsrv_lock(void){
+    int c = pkg_current_cpu();
+    if (g_wl_owner_cpu == c){                 // nested same-CPU acquisition
+        g_wl_depth = (unsigned)(g_wl_depth + 1);
+        return;
+    }
+    unsigned long f = wl_flags_save();
+    __asm__ __volatile__("cli" ::: "memory");
+    while (__sync_lock_test_and_set((volatile int*)&g_wl_word, 1))
+        __asm__ __volatile__("pause" ::: "memory");
+    g_wl_owner_cpu = c;                       // plain stores: we hold it
+    g_wl_depth     = 1;
+    g_wl_saved_flags[c] = f;                  // IF state to restore at depth 0
+}
+
+static void winsrv_unlock(void){
+    int c = pkg_current_cpu();
+    if (g_wl_depth == 0) return;              // never: guards against misuse
+    if (g_wl_depth > 1){ g_wl_depth = (unsigned)(g_wl_depth - 1); return; }
+    unsigned long f = g_wl_saved_flags[c];
+    g_wl_owner_cpu = -1;                      // cleared BEFORE the release:
+    g_wl_depth     = 0;                       // IF is still off here, so no
+                                              // same-CPU acquire can slip in
+    __sync_lock_release((volatile int*)&g_wl_word);
+    wl_flags_restore(f);
+}
+
+// RAII helper for the many entry points with early returns: the
+// destructor releases on EVERY exit path (plain returns only -- no
+// longjmp may cross a locked span; none does today).
+struct WinsrvGuard {
+    WinsrvGuard(){ winsrv_lock(); }
+    ~WinsrvGuard(){ winsrv_unlock(); }
+};
+
 // P2e: a window belongs to ONE virtual desktop.  Only the active desktop
 // is composited and hit-tested; a switch remembers each desktop's focus
 // as a STABLE handle (indices move when windows are compacted).
@@ -569,6 +649,47 @@ void w_ev_push(WinsrvWin& w, uint32_t type, int a, int b, int c){
     e.a = a; e.b = b; e.c = c;
     e.seq++; e.pad = 0; e.ts_ms = 0;
     w.ev_tail = next;
+}
+
+// M-039 SMP: the syscall-level WIN_CREATE does its validation and its
+// bigbuf_alloc OUTSIDE the table lock (allocator calls are not allowed in
+// a locked span), then installs the record atomically here.  Returns the
+// new handle, or a negative NEX_E* with *out_px already freed on failure.
+static long win_create_locked(uint32_t* px, int w, int h,
+                              const char* title, int* out_x, int* out_y){
+    winsrv_lock();
+    if (g_win_n >= WINSRV_MAX_WINDOWS){
+        winsrv_unlock();
+        return -(long)NEX_EAGAIN;
+    }
+    int slot = g_win_n++;
+    // &g_win[slot] instead of the reference form: the bounds guard above
+    // is not provable to the inliner and a bare reference trips -Warray-bounds
+    // (a false positive; slot < WINSRV_MAX_WINDOWS after the guard).
+    WinsrvWin* np = g_win + slot;             // pointer arithmetic: no
+    WinsrvWin& nw = *np;                      // subscript, no bounds trip
+    nw.handle = g_next_handle++;
+    nw.px = px; nw.w = w; nw.h = h; nw.pitch = w;
+    nw.att = 0; nw.att_w = 0; nw.att_h = 0;
+    nw.x = 80 + (slot % 5) * 24;
+    nw.y = 60 + (slot % 5) * 24;
+    // the frame extends WINSRV_TB+1 px above the content rect; a
+    // title bar clipped off the top of the screen is an unreachable
+    // close button
+    if (nw.y < WINSRV_TB + 2) nw.y = WINSRV_TB + 2;
+    if (nw.x < WINSRV_BW) nw.x = WINSRV_BW;
+    nw.visible = 1; nw.minimized = 0; nw.dirty = 1;
+    nw.desktop = g_active_desktop;   // P2e: born on the active desktop
+    nw.ev_head = nw.ev_tail = 0;
+    px_copy(nw.title, title, sizeof(nw.title));
+    px_copy(nw.owner, g_current->id, sizeof(nw.owner));
+    nw.inst = g_cur_inst;             // M-061: instance-scoped ownership
+    g_focus = slot;
+    long out = (long)nw.handle;       // stable 1-based id
+    if (out_x) *out_x = nw.x;
+    if (out_y) *out_y = nw.y;
+    winsrv_unlock();
+    return out;
 }
 
 // P2e/P2g cross-TU winsrv functions (desktop get/set, window desktop
@@ -863,6 +984,7 @@ extern "C" int winsrv_desktop_get(void){ return g_active_desktop; }
 extern "C" int winsrv_desktop_set(int d){
     if (d < 0 || d >= NEX_DESKTOP_COUNT) return -(int)NEX_ERANGE;
     if (d == g_active_desktop) return d;
+    winsrv_lock();
     if (g_focus >= 0 && g_focus < g_win_n)
         g_desktop_focus[g_active_desktop] = g_win[g_focus].handle;
     g_active_desktop = d;
@@ -875,6 +997,7 @@ extern "C" int winsrv_desktop_set(int d){
         g_root.dx0 = 0; g_root.dy0 = 0;
         g_root.dx1 = g_root.w; g_root.dy1 = g_root.h;
     }
+    winsrv_unlock();
     px_puts("[K64-WINSRV] desktop -> ");
     px_putdec((unsigned long)d);
     px_puts("\n");
@@ -884,15 +1007,18 @@ extern "C" int winsrv_desktop_set(int d){
 // Move one of the caller's windows to another desktop (0..3).
 extern "C" int winsrv_set_window_desktop(int handle, int d){
     if (d < 0 || d >= NEX_DESKTOP_COUNT) return -(int)NEX_ERANGE;
+    winsrv_lock();
     WinsrvWin* wp = w_by_handle(handle);
-    if (!wp) return -(int)NEX_ESTALE;
+    if (!wp){ winsrv_unlock(); return -(int)NEX_ESTALE; }
     wp->desktop = d;
     if (d != g_active_desktop && w_by_handle(g_desktop_focus[d]) == 0)
         g_desktop_focus[d] = 0;
     if (g_focus >= 0 && g_focus < g_win_n && &g_win[g_focus] == wp &&
         d != g_active_desktop) g_focus = -1;
+    int h = wp->handle;                  // for the line printed below
+    winsrv_unlock();
     px_puts("[K64-WINSRV] win ");
-    px_putdec((unsigned long)wp->handle);
+    px_putdec((unsigned long)h);
     px_puts(" -> desktop ");
     px_putdec((unsigned long)d);
     px_puts("\n");
@@ -905,8 +1031,10 @@ extern "C" int winsrv_set_window_desktop(int handle, int d){
 // single flag the compositor and hit-test already honour.  This avoids
 // a second "hidden" concept leaking into those paths.
 extern "C" int winsrv_minimize(int handle){
+    winsrv_lock();
     WinsrvWin* wp = w_by_handle(handle);
-    if (!wp) return -(int)NEX_ESTALE;
+    if (!wp){ winsrv_unlock(); return -(int)NEX_ESTALE; }
+    int did = 0;
     if (!wp->minimized){
         wp->minimized = 1;
         wp->visible   = 0;
@@ -922,31 +1050,39 @@ extern "C" int winsrv_minimize(int handle){
             g_desktop_focus[wp->desktop] =
                 (g_focus >= 0) ? g_win[g_focus].handle : -1;
         }
+        did = 1;
+    }
+    winsrv_unlock();
+    if (did){
         px_puts("[K64-WINSRV] minimize win ");
-        px_putdec((unsigned long)wp->handle);
+        px_putdec((unsigned long)handle);
         px_puts("\n");
     }
     return 0;
 }
 
 extern "C" int winsrv_restore(int handle){
+    winsrv_lock();
     WinsrvWin* wp = w_by_handle(handle);
-    if (!wp) return -(int)NEX_ESTALE;
+    if (!wp){ winsrv_unlock(); return -(int)NEX_ESTALE; }
     int was_min = wp->minimized;
     wp->minimized = 0;
     wp->visible   = 1;
     int target = wp->desktop;
     if (target != g_active_desktop){
+        // winsrv_desktop_set() re-enters the lock recursively; its own
+        // serial line lands after ITS unlock, still inside this span.
         int r = winsrv_desktop_set(target);
-        if (r < 0) return r;
+        if (r < 0){ winsrv_unlock(); return r; }
         wp = w_by_handle(handle);            // desktop switch may re-sort
-        if (!wp) return -(int)NEX_ESTALE;
+        if (!wp){ winsrv_unlock(); return -(int)NEX_ESTALE; }
     }
     int idx = (int)(wp - g_win);
     int handle_saved = wp->handle;           // w_raise shifts records: save it
     w_raise(idx);                            // compaction: idx moves to top
     g_focus = g_win_n - 1;
     g_desktop_focus[target] = handle_saved;
+    winsrv_unlock();
     if (was_min){
         px_puts("[K64-WINSRV] restore win ");
         px_putdec((unsigned long)handle_saved);
@@ -968,14 +1104,13 @@ extern "C" int winsrv_restore(int handle){
 // that handle would dangle and winsrv_desktop_set() would later look it
 // up, find nothing, and leave the desktop focusless.  Re-derive it here.
 extern "C" int winsrv_close_handle(int handle){
+    char title[WINSRV_TITLE_MAX];
+    int  desktop = 0;
+    winsrv_lock();
     WinsrvWin* wp = w_by_handle(handle);
-    if (!wp) return -(int)NEX_ESTALE;
-    int desktop = wp->desktop;
-    px_puts("[K64-WINSRV] close win ");
-    px_putdec((unsigned long)handle);
-    px_puts(" (");
-    px_puts(wp->title);
-    px_puts(")\n");
+    if (!wp){ winsrv_unlock(); return -(int)NEX_ESTALE; }
+    desktop = wp->desktop;
+    px_copy(title, wp->title, sizeof(title));  // for the line below
     w_destroy((int)(wp - g_win));
     if (g_desktop_focus[desktop] == handle){
         g_desktop_focus[desktop] = -1;
@@ -985,6 +1120,12 @@ extern "C" int winsrv_close_handle(int handle){
                 break;
             }
     }
+    winsrv_unlock();
+    px_puts("[K64-WINSRV] close win ");
+    px_putdec((unsigned long)handle);
+    px_puts(" (");
+    px_puts(title);
+    px_puts(")\n");
     return 0;
 }
 
@@ -995,8 +1136,10 @@ extern "C" int winsrv_close_handle(int handle){
 extern "C" int winsrv_close_owned(const char* id){
     if (!id || !id[0]) return 0;
     int n = 0;
+    winsrv_lock();
     for (int i = g_win_n - 1; i >= 0; i--)
         if (px_eq(g_win[i].owner, id)){ w_destroy(i); n++; }
+    winsrv_unlock();
     px_puts("[K64-WINSRV] close ");
     px_puts(id);
     px_puts(" -> ");
@@ -1056,6 +1199,12 @@ static void drx_paint(uint32_t* bb, int fbw, int fbh, int px, int py, int flags)
 
 extern "C" int winsrv_composite(uint32_t* backbuffer, int fbw, int fbh,
                                 WinsrvRect* out){
+    // M-039: the whole composite runs under the table lock (see the
+    // report for why a metadata snapshot was rejected: a snapshot's
+    // px pointer can dangle the moment a concurrent w_destroy() frees
+    // the surface).  The lock is uncontended on a single core; under
+    // SMP it serializes the frame against AP-side table mutations.
+    WinsrvGuard wg_;
     int painted = 0;
     int ux0 = 0, uy0 = 0, ux1 = 0, uy1 = 0;
     // ---- root surface (P2c): the ring-3 desktop background -----------
@@ -1180,6 +1329,7 @@ extern "C" int winsrv_composite(uint32_t* backbuffer, int fbw, int fbh,
 // click on a title bar used to fall through to the desktop underneath and
 // drag legacy windows around behind a package window's chrome.
 extern "C" int winsrv_hit(int x, int y){
+    WinsrvGuard wg_;                          // M-039: z-order scan is atomic
     for (int i = g_win_n - 1; i >= 0; i--){    // topmost first (newest)
         WinsrvWin& w = g_win[i];
         if (!w.visible || w.desktop != g_active_desktop) continue;
@@ -1267,6 +1417,7 @@ static void drag_finish(WinsrvWin* wp){
 // (the pointer may escape an earlier UP that hit-tested into a window
 // that moved under it).
 extern "C" int winsrv_motion(int x, int y, int left){
+    WinsrvGuard wg_;
     g_pt_x = x; g_pt_y = y;
     if (g_drag.active){
         if (!left){ drag_finish(w_by_handle(g_drag.handle)); return 1; }
@@ -1321,6 +1472,7 @@ extern "C" void winsrv_mouse(int x, int y, int down){
 }
 
 extern "C" void winsrv_mouse_button(int x, int y, int down, int right){
+    WinsrvGuard wg_;
     g_pt_x = x; g_pt_y = y;
     // M-063: the release ends an armed drag gesture no matter WHERE the
     // pointer is -- on another window, on the desktop, off every window.
@@ -1418,6 +1570,7 @@ extern "C" void winsrv_mouse_button(int x, int y, int down, int right){
 // release and reports where the frame landed.  It is a TEST DOOR, not a
 // replacement: the production gesture is the mouse path above.
 extern "C" int winsrv_drag_test(int handle, int x, int y){
+    WinsrvGuard wg_;                          // walks mouse/motion recursively
     WinsrvWin* wp = w_by_handle(handle);
     if (!wp) return -(int64_t)NEX_ESTALE;
     int tx = wp->x + 10;                 // title bar, clear of the close btn
@@ -1433,6 +1586,7 @@ extern "C" int winsrv_drag_test(int handle, int x, int y){
 }
 
 extern "C" int winsrv_key(char ch){
+    WinsrvGuard wg_;
     // M-063: ESC aborts a live drag gesture and is consumed -- an editor
     // that happens to be open in the source window must not also see the
     // ESC that cancelled the drag.
@@ -1464,6 +1618,7 @@ extern "C" int winsrv_focused(void){ return g_focus; }
 // volume-tile coordinates from this, so a window that moved between the
 // screenshot and the click cannot silently shift every target).
 extern "C" int winsrv_win_rect(int handle, int* out){
+    WinsrvGuard wg_;
     WinsrvWin* wp = w_by_handle(handle);
     if (!wp || !out) return -(int64_t)NEX_ESTALE;
     out[0] = wp->x; out[1] = wp->y; out[2] = wp->w; out[3] = wp->h;
@@ -1479,6 +1634,7 @@ extern "C" int winsrv_win_rect(int handle, int* out){
 //   out[0] handle, out[1] inst (1-based sched slot), out[2] focused?,
 //   out[3..6] x,y,w,h, out[7] desktop, out[8] visible, out[9] minimized
 extern "C" int winsrv_win_probe(int idx, int* out){
+    WinsrvGuard wg_;
     if (idx < 0 || idx >= g_win_n || !out) return 0;
     WinsrvWin& w = g_win[idx];
     out[0] = w.handle;
@@ -1492,6 +1648,7 @@ extern "C" int winsrv_win_probe(int idx, int* out){
 }
 
 extern "C" const char* winsrv_win_owner(int idx){
+    WinsrvGuard wg_;
     if (idx < 0 || idx >= g_win_n) return "";
     return g_win[idx].owner;
 }
@@ -1508,6 +1665,7 @@ extern "C" int winsrv_focus_handle(void){
 //   out[3] live (ghost on screen)           out[4] armed
 //   out[5] drop mailbox filled
 extern "C" int winsrv_drag_probe(int* out){
+    WinsrvGuard wg_;
     if (out){
         out[0] = g_drx.active ? g_drx.src : 0;
         out[1] = g_drx.x;
@@ -1535,6 +1693,7 @@ extern "C" int winsrv_window_alive(void){ return g_win_n > 0; }
 // P2d: how many windows `id` still owns (0 = the user closed them all --
 // the scheduler reaps such a process before its next tick).
 extern "C" int winsrv_owner_window_count(const char* id){
+    WinsrvGuard wg_;
     if (!id || !id[0]) return 0;
     int n = 0;
     for (int i = 0; i < g_win_n; i++)
@@ -1546,6 +1705,7 @@ extern "C" int winsrv_owner_window_count(const char* id){
  * closed its OWN last window, which owner-wide counting cannot tell apart
  * once the same package runs twice. */
 extern "C" int winsrv_instance_window_count(int inst){
+    WinsrvGuard wg_;
     if (inst <= 0) return 0;
     int n = 0;
     for (int i = 0; i < g_win_n; i++)
@@ -1718,7 +1878,9 @@ extern "C" long pkgexec_run(const char* id){
     // terminate.  Launching a foreground payload still works -- its
     // first real SYS_EXIT (not a yield) simply reaps it on the same
     // tick, so one-shot payloads behave as before, just asynchronously.
-    w_close_owned(p->id);                 // fresh window session per run
+    winsrv_lock();                 // M-039: fresh window session per run
+    w_close_owned(p->id);
+    winsrv_unlock();
     long pid = pkg_sched_launch(p->id);
     if (pid >= 0) return pid;
     // Scheduler full/refused: fall back to the synchronous probe path so
@@ -2029,6 +2191,7 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
     case NEX_SYS_DRAG_OP: {                   // 0x0149, M-063
         // System-level drag and drop.  a0 = NexDragReq*.  The payload is
         // opaque to the kernel: vol/path/flags are carried, not interpreted.
+        WinsrvGuard wg_;                      // M-039: drag state is table state
         if (a0 < USER_BASE64 || a0 + sizeof(NexDragReq) > USER_LIMIT64)
             return -(int64_t)NEX_EFAULT;
         NexDragReq* u = (NexDragReq*)(uintptr_t)a0;
@@ -2192,45 +2355,34 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
             px_puts("\n");
             return -(int64_t)NEX_EFAULT;
         }
-        if (g_win_n >= WINSRV_MAX_WINDOWS){
-            px_puts("[K64-WINSRV] WIN_CREATE: too many windows\n");
-            return -(int64_t)NEX_EAGAIN;
-        }
+        // M-039 SMP: capacity + allocation stay OUTSIDE the table lock
+        // (allocator calls are not allowed in a locked span); only the
+        // record install is atomic (win_create_locked re-checks capacity).
         uint32_t* px = (uint32_t*)bigbuf_alloc((uint32_t)len);
         if (!px) return -(int64_t)NEX_ENOMEM;
         for (uint64_t i = 0; i < len / 4; i++) px[i] = 0x002A2A2Au;
-        // cascade placement
-        int slot = g_win_n++;
-        WinsrvWin& nw = g_win[slot];
-        nw.handle = g_next_handle++;
-        nw.px = px; nw.w = w; nw.h = h; nw.pitch = w;
-        nw.att = 0; nw.att_w = 0; nw.att_h = 0;
-        nw.x = 80 + (slot % 5) * 24;
-        nw.y = 60 + (slot % 5) * 24;
-        // the frame extends WINSRV_TB+1 px above the content rect; a
-        // title bar clipped off the top of the screen is an unreachable
-        // close button
-        if (nw.y < WINSRV_TB + 2) nw.y = WINSRV_TB + 2;
-        if (nw.x < WINSRV_BW) nw.x = WINSRV_BW;
-        nw.visible = 1; nw.minimized = 0; nw.dirty = 1;
-        nw.desktop = g_active_desktop;   // P2e: born on the active desktop
-        nw.ev_head = nw.ev_tail = 0;
-        px_copy(nw.title, (const char*)(uintptr_t)tlo, sizeof(nw.title));
-        px_copy(nw.owner, g_current->id, sizeof(nw.owner));
-        nw.inst = g_cur_inst;             // M-061: instance-scoped ownership
-        g_focus = slot;
+        char ttl[WINSRV_TITLE_MAX];           // kernel copy for the log line
+        px_copy(ttl, (const char*)(uintptr_t)tlo, sizeof(ttl));
+        int cx = 0, cy = 0;
+        long hnd = win_create_locked(px, w, h, ttl, &cx, &cy);
+        if (hnd < 0){
+            bigbuf_free(px);                  // table full: do not leak
+            px_puts("[K64-WINSRV] WIN_CREATE: too many windows\n");
+            return (int64_t)hnd;
+        }
         px_puts("[K64-WINSRV] win_create ");
-        px_puts(nw.title);
+        px_puts(ttl);
         px_puts(" ");
         px_putdec((unsigned long)w); px_puts("x"); px_putdec((unsigned long)h);
-        px_puts(" at "); px_putdec((unsigned long)nw.x); px_puts(",");
-        px_putdec((unsigned long)nw.y);
-        px_puts(" -> handle "); px_putdec((unsigned long)nw.handle);
+        px_puts(" at "); px_putdec((unsigned long)cx); px_puts(",");
+        px_putdec((unsigned long)cy);
+        px_puts(" -> handle "); px_putdec((unsigned long)hnd);
         px_puts("\n");
-        return nw.handle;                     // stable 1-based id
+        return hnd;                           // stable 1-based id
     }
 
     case NEX_SYS_WIN_DESTROY: {               // 0x0121
+        WinsrvGuard wg_;
         WinsrvWin* wp = w_by_handle((int)a0);
         if (!wp) return -(int64_t)NEX_ESTALE;
         if (!px_eq(wp->owner, g_current->id))
@@ -2239,19 +2391,24 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         return 0;
     }
 
-    case NEX_SYS_SURFACE_BLIT:                // 0x0123
+    case NEX_SYS_SURFACE_BLIT: {              // 0x0123
         // a0 = win handle, a1 = packed (x|y<<12|w<<24|h<<36), a2 = src pixels
+        WinsrvGuard wg_;
         return w_blit_at((int)a0, a1, (uint64_t)a2);
+    }
 
-    case NEX_SYS_SURFACE_ATTACH:              // 0x0124
+    case NEX_SYS_SURFACE_ATTACH: {            // 0x0124
         // a0 = win, a1 = user pixel buffer, a2 = packed (w | h<<16).
         // The buffer stays in the caller's space; COMMIT copies out of it.
+        WinsrvGuard wg_;
         return w_attach((int)a0, a1, a2);
+    }
 
     case NEX_SYS_SURFACE_COMMIT:              // 0x0125
         // a0 = win, a1 = packed dest rect (x|y<<12|w<<24|h<<36).
         // Source is the attached buffer's top-left, w x h of the rect.
         {
+            WinsrvGuard wg_;
             WinsrvWin* wp = w_by_handle((int)a0);
             if (!wp) return -(int64_t)NEX_ESTALE;
             if (!px_eq(wp->owner, g_current->id)) return -(int64_t)NEX_EPERM;
@@ -2262,6 +2419,7 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         // a0 = user array of NexEv, a1 = max.  Non-blocking drain; events
         // are injected by the desktop's input hooks (device polling moves
         // into this handler once the kernel exposes a poll hook).
+        WinsrvGuard wg_;                      // M-039: ring drains are atomic
         if (!(g_current->caps & NEX_CAP_EV_INPUT)) return -(int64_t)NEX_EPERM;
         // P2c: the SHELL package polls the ROOT surface queue.  It owns
         // no regular windows, so every poll it makes is a root poll --
@@ -2329,6 +2487,7 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         // a real operation, not the cosmetic no-op it was in P1b.
         if (!(g_current->caps & NEX_CAP_GUI_WINDOW))
             return -(int64_t)NEX_EPERM;
+        WinsrvGuard wg_;
         int handle = (int)a1;
         WinsrvWin* wp = handle > 0 ? w_by_handle(handle)
                                    : (g_focus >= 0 ? &g_win[g_focus] : 0);
@@ -2348,12 +2507,17 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         // focus and z-order are one mechanism here, so both stay
         // owner-only.  The user clicking is the cross-package path.
         int handle = (int)a0;
+        winsrv_lock();
         WinsrvWin* wp = w_by_handle(handle);
-        if (!wp) return -(int64_t)NEX_ESTALE;
-        if (!px_eq(wp->owner, g_current->id)) return -(int64_t)NEX_EPERM;
+        if (!wp){ winsrv_unlock(); return -(int64_t)NEX_ESTALE; }
+        if (!px_eq(wp->owner, g_current->id)){
+            winsrv_unlock();
+            return -(int64_t)NEX_EPERM;
+        }
         int idx = (int)(wp - g_win);
         w_raise(idx);
         g_focus = g_win_n - 1;
+        winsrv_unlock();
         px_puts("[K64-WINSRV] focus win ");
         px_putdec((unsigned long)handle);
         px_puts("\n");
@@ -2364,14 +2528,19 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         // a0 = handle, a1 = (y<<16)|x.  Own window only, clamped so the
         // frame stays reachable.
         int handle = (int)a0;
+        winsrv_lock();
         WinsrvWin* wp = w_by_handle(handle);
-        if (!wp) return -(int64_t)NEX_ESTALE;
-        if (!px_eq(wp->owner, g_current->id)) return -(int64_t)NEX_EPERM;
+        if (!wp){ winsrv_unlock(); return -(int64_t)NEX_ESTALE; }
+        if (!px_eq(wp->owner, g_current->id)){
+            winsrv_unlock();
+            return -(int64_t)NEX_EPERM;
+        }
         int nx = (int)(a1 & 0xFFFF);
         int ny = (int)((a1 >> 16) & 0xFFFF);
         if (nx < WINSRV_BW) nx = WINSRV_BW;
         if (ny < WINSRV_TB + 2) ny = WINSRV_TB + 2;
         wp->x = nx; wp->y = ny;
+        winsrv_unlock();
         px_puts("[K64-WINSRV] move win ");
         px_putdec((unsigned long)handle);
         px_puts(" to ");
@@ -2411,11 +2580,19 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
             return -(int64_t)NEX_EFAULT;
         }
         const uint32_t* src = (const uint32_t*)(uintptr_t)a0;
+        // M-039 SMP: only the damage bookkeeping below goes under the
+        // table lock.  The band copy touches the retained backbuffer,
+        // which the frame loop itself only ever drives from one core
+        // (the shell tick and the composite are sequential phases of the
+        // SAME BSP frame loop), so the copy needs no cross-core
+        // exclusion -- holding the table lock for megabytes of copying
+        // would just starve the other core for no safety gain.
         for (int r = 0; r < bh; r++){
             uint32_t* d = bb + (uint64_t)(y + r) * sw + x;
             const uint32_t* s = src + (uint64_t)r * bw;
             for (int c = 0; c < bw; c++) d[c] = s[c];
         }
+        winsrv_lock();
         if (!g_root.live){ g_root.dx0 = x; g_root.dy0 = y;
                            g_root.dx1 = x + bw; g_root.dy1 = y + bh; }
         else {
@@ -2426,6 +2603,7 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         }
         g_root.w = sw; g_root.h = sh;
         g_root.live = 1;
+        winsrv_unlock();
         return 0;
     }
 
@@ -2517,6 +2695,7 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         // window and package counts, bigbuf spans/pages.  Deliberately
         // no fake "uptime" or "free memory" -- those need a timer and a
         // PMM free-list walk that nothing upstream consumes yet.
+        WinsrvGuard wg_;
         if (a0 < USER_BASE64 || a0 + sizeof(NexSysStat) > USER_LIMIT64)
             return -(int64_t)NEX_EFAULT;
         NexSysStat* o = (NexSysStat*)(uintptr_t)a0;
@@ -2566,6 +2745,7 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
         // a0 = user NexWinInfo*, a1 = max rows -> live window count.
         // The shell uses this to draw taskbar buttons; only the shell
         // (the one package with NEX_CAP_SHELL) may enumerate windows.
+        WinsrvGuard wg_;                      // M-039: consistent snapshot
         if (!(g_current->caps & NEX_CAP_SHELL)) return -(int64_t)NEX_EPERM;
         int max = (int)a1;
         if (max <= 0) return 0;
@@ -2598,6 +2778,7 @@ extern "C" int64_t pkg_syscall(uint64_t nr, uint64_t a0, uint64_t a1,
     case NEX_SYS_WIN_ACTIVATE: {              // 0x0137, shell only
         // a0 = handle.  Taskbar buttons must raise any package's window,
         // so this is deliberately SHELL-only (WIN_FOCUS stays owner-only).
+        WinsrvGuard wg_;
         if (!(g_current->caps & NEX_CAP_SHELL)) return -(int64_t)NEX_EPERM;
         WinsrvWin* wp = w_by_handle((int)a0);
         if (!wp) return -(int64_t)NEX_ESTALE;
@@ -3037,8 +3218,18 @@ extern "C" void pkg_sched_tick_cpu(int cpu){
         // ticks > 0 guard: a freshly launched process has not had a
         // chance to create its window yet -- reaping it here would kill
         // every GUI package before its first tick.
-        if (pr.ticks > 0 && (pr.row->caps & NEX_CAP_GUI_WINDOW) &&
-            winsrv_instance_window_count(i + 1) == 0){
+        // M-039 SMP: the count check and the window teardown are ONE
+        // locked decision (this tick can race the BSP compositor or
+        // another payload's WIN_CREATE); the runqueue removal and the
+        // frees stay OUTSIDE the table lock.
+        int inst_windows = 1;
+        if (pr.ticks > 0 && (pr.row->caps & NEX_CAP_GUI_WINDOW)){
+            winsrv_lock();
+            inst_windows = winsrv_instance_window_count(i + 1);
+            if (inst_windows == 0) w_close_instance(i + 1);
+            winsrv_unlock();
+        }
+        if (inst_windows == 0){
             if (cpu == 0){
                 px_puts("[K64-SCHED] reap pid=");
                 px_putdec((unsigned long)(i + 1));
@@ -3123,7 +3314,9 @@ extern "C" void pkg_sched_tick_cpu(int cpu){
             px_putdec((unsigned long)(rc < 0 ? (unsigned long)(-rc) : (unsigned long)rc));
             px_puts("\n");
         }
+        winsrv_lock();                  // M-039: table teardown under lock
         w_close_instance(i + 1);        // M-061: only this instance's windows
+        winsrv_unlock();
         smp_rq_remove(pr.cpu, i);
         user64_res_free(pr.slot);
         if (pr.kstack_base) kfree((void*)(uintptr_t)pr.kstack_base);
@@ -3204,12 +3397,16 @@ extern "C" void pkg_shell_reset(void){
     g_shell_booted = 0;
     g_shell_row    = nullptr;
     g_shell_failed = 0;
+    winsrv_lock();                        // M-039: root + window teardown
     g_root.live = 0;
     g_root.ev_head = g_root.ev_tail = 0;
+    winsrv_unlock();
     for (int i = 0; i < SCHED_MAX; i++){
         if (g_sched[i].used){
             smp_rq_remove(g_sched[i].cpu, i);
+            winsrv_lock();                // M-039: window table teardown
             w_close_owned(g_sched[i].row->id);
+            winsrv_unlock();
             user64_res_free(g_sched[i].slot);
             g_sched[i].used = 0;
             g_sched[i].cpu = -1;
