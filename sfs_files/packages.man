@@ -10,10 +10,13 @@
 # =====================================================================
 
 nexos.app.about|native|about|GUI_WINDOW,EV_INPUT,PKG_LIST|About
+nexos.app.calc|native|calc|GUI_WINDOW,EV_INPUT|Calculator
 nexos.app.desktop|native|desktop|SHELL,EV_INPUT,PKG_LIST,PKG_LAUNCH,GUI_WINDOW|Desktop
+nexos.app.files|native|files|GUI_WINDOW,EV_INPUT,FS_READ,FS_LIST,FS_WRITE|Files
 nexos.app.hello|native|hello_win|GUI_WINDOW,EV_INPUT|Hello Package
 nexos.app.linux|native|linux|VM_GUEST|Linux
 nexos.app.monitor|native|monitor|GUI_WINDOW,EV_INPUT|Monitor
-nexos.base.pkgservice|service|main.mex|FS_READ,FS_WRITE,FS_LIST,FS_MKDIR,PKG_LIST,PKG_INSTALL,PKG_REMOVE|NexOS Package Service
-nexos.base.settings|managed|app.mex|GUI_WINDOW,FS_READ,FS_WRITE,EV_INPUT|NexOS Settings
-nexos.base.shell|managed|app.mex|GUI_WINDOW,FS_READ,FS_LIST,PKG_LIST,PKG_LAUNCH,EV_INPUT|NexOS Desktop Shell
+nexos.app.notepad|native|notepad|GUI_WINDOW,EV_INPUT|Notepad
+nexos.app.player|native|player|GUI_WINDOW,EV_INPUT,FS_READ,FS_LIST,AUDIO_PLAY|Player
+nexos.app.settings|native|settings|GUI_WINDOW,EV_INPUT,PKG_LIST,FS_LIST,NET_TCP|Settings
+nexos.app.wifi|native|wifi|GUI_WINDOW,EV_INPUT,NET_TCP|WiFi Setup

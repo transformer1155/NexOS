@@ -1,0 +1,259 @@
+// =============================================================================
+//  NexOS freestanding <cmath> 垫片 —— 供 third_party/kernetile 使用
+//
+//  为什么需要：GCC 16 的 libstdc++ <cmath> 在 -ffreestanding 下被
+//  bits/requires_hosted.h 硬阻断（#error），而 KerneTile 的 CPU 光栅器
+//  用了 abs/floor/ceil/round/lround/sqrt/pow/cbrt/hypot/exp。
+//
+//  设计原则：
+//    1. 零 libm 符号依赖 —— 全部内联，不生成 floorf/powf/expf 等外部调用。
+//       （内核用 -nostdlib 链接，且 --unresolved-symbols=ignore-all 会把
+//         缺失符号静默置 0，运行时才会炸，所以必须自给自足。）
+//    2. floor/ceil/round/lround 走整数截断，floor/ceil 在 SSE2 基线下
+//       原本会退化成 libm 调用；这里用 (int32_t) 截断 + 修正，零调用。
+//    3. sqrt 走 __builtin_sqrtf/sqrt —— x86-64 基线即有 sqrtss/sqrtsd 指令。
+//    4. pow/exp/cbrt 用 log2/exp2 多项式实现，float 精度 ~1e-4、
+//       double 精度 ~4e-5，对 sRGB/OkLab/gamma 这类渲染用途足够。
+//    5. 域外输入（NaN/inf/越界）统一降级为安全值，不 trap。
+//
+//  注意：不得被 libstdc++ 内部头间接包含。已验证 <algorithm>/<span>/
+//  <array>/<optional>/<atomic>/<cstring>/<cstdio>/<type_traits> 在
+//  -ffreestanding 下均不拉 <cmath>，故遮蔽安全。
+// =============================================================================
+#pragma once
+
+#include <cstdint>
+#include <cstddef>
+#include <cstring>
+#include <limits>
+#include <type_traits>
+
+namespace ktmath {
+
+// ---- 内部常量 ---------------------------------------------------------------
+constexpr float  kInfF   = __builtin_inff();
+constexpr double kInfD   = __builtin_inf();
+constexpr float  kLn2F   = 0.6931471805599453f;
+constexpr double kLn2D   = 0.6931471805599453;
+constexpr float  kLog2EF = 1.4426950408889634f;
+constexpr double kLog2ED = 1.4426950408889634;
+constexpr float  kMinNormF = 1.17549435e-38f;   // FLT_MIN
+constexpr double kMinNormD = 2.2250738585072014e-308;
+
+// ---- floor / ceil / round（零 libm 调用）------------------------------------
+// |x| >= 2^31 时 int32 截断未定义，直接原样返回（渲染坐标不会到这么大）。
+inline float floor_f(float x) noexcept {
+    if (!(x == x)) return x;                                   // NaN
+    if (x >= 2147483648.0f || x <= -2147483648.0f) return x;
+    const int32_t i = static_cast<int32_t>(x);                // 向零截断
+    const float   f = static_cast<float>(i);
+    return (f > x) ? f - 1.0f : f;
+}
+inline double floor_d(double x) noexcept {
+    if (!(x == x)) return x;
+    if (x >= 2147483648.0 || x <= -2147483648.0) return x;
+    const int32_t i = static_cast<int32_t>(x);
+    const double  f = static_cast<double>(i);
+    return (f > x) ? f - 1.0 : f;
+}
+inline float ceil_f(float x) noexcept {
+    if (!(x == x)) return x;
+    if (x >= 2147483648.0f || x <= -2147483648.0f) return x;
+    const int32_t i = static_cast<int32_t>(x);
+    const float   f = static_cast<float>(i);
+    return (f < x) ? f + 1.0f : f;
+}
+inline double ceil_d(double x) noexcept {
+    if (!(x == x)) return x;
+    if (x >= 2147483648.0 || x <= -2147483648.0) return x;
+    const int32_t i = static_cast<int32_t>(x);
+    const double  f = static_cast<double>(i);
+    return (f < x) ? f + 1.0 : f;
+}
+// std::round 语义：half away from zero
+inline float round_f(float x) noexcept {
+    return (x >= 0.0f) ? floor_f(x + 0.5f) : -floor_f(-x + 0.5f);
+}
+inline double round_d(double x) noexcept {
+    return (x >= 0.0) ? floor_d(x + 0.5) : -floor_d(-x + 0.5);
+}
+
+// ---- ldexp（位操作缩放，分段避免指数越界）-----------------------------------
+inline float ldexp_f(float x, int32_t e) noexcept {
+    if (e > 127)  return (x > 0.0f) ? kInfF : ((x < 0.0f) ? -kInfF : x);
+    if (e < -140) return 0.0f;
+    while (e > 100)  { x *= 1.2676506e30f;  e -= 100; }   // 2^100
+    while (e < -100) { x *= 7.888609052e-31f; e += 100; } // 2^-100
+    const uint32_t b = static_cast<uint32_t>(e + 127) << 23u;
+    float s = 1.0f;
+    std::memcpy(&s, &b, sizeof(s));
+    return x * s;
+}
+inline double ldexp_d(double x, int32_t e) noexcept {
+    if (e > 1023)  return (x > 0.0) ? kInfD : ((x < 0.0) ? -kInfD : x);
+    if (e < -1074) return 0.0;
+    while (e > 500)  { x *= 3.273390607896142e150;  e -= 500; }  // 2^500
+    while (e < -500) { x *= 3.054936363499605e-151; e += 500; }  // 2^-500
+    const uint64_t b = static_cast<uint64_t>(e + 1023) << 52u;
+    double s = 1.0;
+    std::memcpy(&s, &b, sizeof(s));
+    return x * s;
+}
+
+// ---- log2 -------------------------------------------------------------------
+// float：m in [1,2) 上二阶 minimax（与 cpu_rasterizer.cpp 的 fast_pow_unit 同源）
+inline float log2_f(float x) noexcept {
+    if (x < kMinNormF) return (x <= 0.0f) ? -kInfF : -126.0f;
+    uint32_t b = 0u;
+    std::memcpy(&b, &x, sizeof(b));
+    const int32_t  e  = static_cast<int32_t>((b >> 23u) & 0xFFu) - 127;
+    const uint32_t mb = (b & 0x007FFFFFu) | 0x3F800000u;
+    float m = 1.0f;
+    std::memcpy(&m, &mb, sizeof(m));
+    // -0.34484843 m^2 + 2.02466578 m - 1.67981735  （m=1 → 0，m=2 → 0.9901）
+    const float p = ((-0.34484843f * m + 2.02466578f) * m) - 1.67981735f;
+    return p + static_cast<float>(e);
+}
+// double：atanh 级数 ln(m) = 2*(t + t^3/3 + t^5/5 + ...)，t=(m-1)/(m+1) in [0,1/3]
+inline double log2_d(double x) noexcept {
+    if (x < kMinNormD) return (x <= 0.0) ? -kInfD : -1022.0;
+    uint64_t b = 0ull;
+    std::memcpy(&b, &x, sizeof(b));
+    const int32_t  e  = static_cast<int32_t>((b >> 52u) & 0x7FFu) - 1023;
+    const uint64_t mb = (b & 0x000FFFFFFFFFFFFFull) | 0x3FF0000000000000ull;
+    double m = 1.0;
+    std::memcpy(&m, &mb, sizeof(m));
+    const double t  = (m - 1.0) / (m + 1.0);
+    const double t2 = t * t;
+    const double s  = t * (2.0 + t2 * (2.0 / 3.0 + t2 * (2.0 / 5.0 +
+                      t2 * (2.0 / 7.0 + t2 * (2.0 / 9.0 + t2 * (2.0 / 11.0))))));
+    return s * kLog2ED + static_cast<double>(e);
+}
+
+// ---- exp2 -------------------------------------------------------------------
+inline float exp2_f(float y) noexcept {
+    const float   yf   = floor_f(y);
+    const int32_t yi   = static_cast<int32_t>(yf);
+    const float   frac = y - yf;
+    // 2^frac on [0,1) 三阶 minimax（frac=0 → 1，frac=1 → 2）
+    const float p = ((0.07944154f * frac + 0.22741128f) * frac + 0.69314718f) * frac + 1.0f;
+    return ldexp_f(p, yi);
+}
+inline double exp2_d(double y) noexcept {
+    const double  yf   = floor_d(y);
+    const int32_t yi   = static_cast<int32_t>(yf);
+    const double  frac = y - yf;
+    const double  z    = frac * kLn2D;
+    const double  p    = 1.0 + z * (1.0 + z * (0.5 + z * (1.0 / 6.0 + z * (1.0 / 24.0 +
+                       z * (1.0 / 120.0 + z * (1.0 / 720.0 + z * (1.0 / 5040.0)))))));
+    return ldexp_d(p, yi);
+}
+
+// ---- pow / exp / cbrt / hypot ------------------------------------------------
+inline float pow_ff(float x, float y) noexcept {
+    if (y == 0.0f) return 1.0f;
+    if (x == 0.0f) return (y > 0.0f) ? 0.0f : kInfF;
+    if (x < 0.0f) {
+        const float yf = floor_f(y);
+        if (yf != y) return 0.0f;                       // 非整数指数，域外
+        const float r = exp2_f(y * log2_f(-x));
+        return ((static_cast<int32_t>(yf) & 1) != 0) ? -r : r;
+    }
+    return exp2_f(y * log2_f(x));
+}
+inline double pow_dd(double x, double y) noexcept {
+    if (y == 0.0) return 1.0;
+    if (x == 0.0) return (y > 0.0) ? 0.0 : kInfD;
+    if (x < 0.0) {
+        const double yf = floor_d(y);
+        if (yf != y) return 0.0;
+        const double r = exp2_d(y * log2_d(-x));
+        return ((static_cast<int32_t>(yf) & 1) != 0) ? -r : r;
+    }
+    return exp2_d(y * log2_d(x));
+}
+inline float exp_f(float x) noexcept  { return exp2_f(x * kLog2EF); }
+inline double exp_d(double x) noexcept { return exp2_d(x * kLog2ED); }
+
+inline float cbrt_f(float x) noexcept {
+    if (x < 0.0f) return -exp2_f(log2_f(-x) * (1.0f / 3.0f));
+    if (x == 0.0f) return x;
+    return exp2_f(log2_f(x) * (1.0f / 3.0f));
+}
+inline double cbrt_d(double x) noexcept {
+    if (x < 0.0) return -exp2_d(log2_d(-x) * (1.0 / 3.0));
+    if (x == 0.0) return x;
+    return exp2_d(log2_d(x) * (1.0 / 3.0));
+}
+
+inline float hypot_ff(float x, float y) noexcept  { return __builtin_sqrtf(x * x + y * y); }
+inline double hypot_dd(double x, double y) noexcept { return __builtin_sqrt(x * x + y * y); }
+
+} // namespace ktmath
+
+// =============================================================================
+//  std:: 导出（与 libstdc++ <cmath> 同名的重载集合）
+// =============================================================================
+namespace std {
+
+// ---- abs --------------------------------------------------------------------
+inline float  abs(float x)  noexcept { return x < 0.0f ? -x : x; }
+inline double abs(double x) noexcept { return x < 0.0  ? -x : x; }
+inline long double abs(long double x) noexcept { return x < 0.0L ? -x : x; }
+inline int          abs(int x)          noexcept { return x < 0 ? -x : x; }
+inline long         abs(long x)         noexcept { return x < 0 ? -x : x; }
+inline long long    abs(long long x)    noexcept { return x < 0 ? -x : x; }
+
+// ---- floor / ceil / round / trunc --------------------------------------------
+inline float  floor(float x)  noexcept { return ktmath::floor_f(x); }
+inline double floor(double x) noexcept { return ktmath::floor_d(x); }
+inline float  ceil(float x)   noexcept { return ktmath::ceil_f(x); }
+inline double ceil(double x)  noexcept { return ktmath::ceil_d(x); }
+inline float  round(float x)  noexcept { return ktmath::round_f(x); }
+inline double round(double x) noexcept { return ktmath::round_d(x); }
+inline float  trunc(float x)  noexcept { return (x < 0.0f) ? ktmath::ceil_f(x) : ktmath::floor_f(x); }
+inline double trunc(double x) noexcept { return (x < 0.0)  ? ktmath::ceil_d(x) : ktmath::floor_d(x); }
+
+// ---- lround / llround --------------------------------------------------------
+inline long      lround(float x)      noexcept { return static_cast<long>(ktmath::round_f(x)); }
+inline long      lround(double x)     noexcept { return static_cast<long>(ktmath::round_d(x)); }
+inline long long llround(float x)     noexcept { return static_cast<long long>(ktmath::round_f(x)); }
+inline long long llround(double x)    noexcept { return static_cast<long long>(ktmath::round_d(x)); }
+
+// ---- sqrt（sqrtss / sqrtsd，零 libm）----------------------------------------
+inline float  sqrt(float x)  noexcept { return __builtin_sqrtf(x); }
+inline double sqrt(double x) noexcept { return __builtin_sqrt(x); }
+
+// ---- pow --------------------------------------------------------------------
+inline float  pow(float x, float y)   noexcept { return ktmath::pow_ff(x, y); }
+inline double pow(double x, double y) noexcept { return ktmath::pow_dd(x, y); }
+inline float  pow(float x, int y)     noexcept { return ktmath::pow_ff(x, static_cast<float>(y)); }
+inline double pow(double x, int y)    noexcept { return ktmath::pow_dd(x, static_cast<double>(y)); }
+
+// ---- exp / cbrt / hypot ------------------------------------------------------
+inline float  exp(float x)  noexcept { return ktmath::exp_f(x); }
+inline double exp(double x) noexcept { return ktmath::exp_d(x); }
+inline float  cbrt(float x)  noexcept { return ktmath::cbrt_f(x); }
+inline double cbrt(double x) noexcept { return ktmath::cbrt_d(x); }
+inline float  hypot(float x, float y)   noexcept { return ktmath::hypot_ff(x, y); }
+inline double hypot(double x, double y) noexcept { return ktmath::hypot_dd(x, y); }
+
+// ---- fabs（部分代码路径用 C 风格名）-----------------------------------------
+inline float  fabs(float x)  noexcept { return x < 0.0f ? -x : x; }
+inline double fabs(double x) noexcept { return x < 0.0  ? -x : x; }
+
+// ---- fmin / fmax（std::clamp 的常见搭档）------------------------------------
+inline float  fmin(float a, float b)   noexcept { return a < b ? a : b; }
+inline double fmin(double a, double b) noexcept { return a < b ? a : b; }
+inline float  fmax(float a, float b)   noexcept { return a > b ? a : b; }
+inline double fmax(double a, double b) noexcept { return a > b ? a : b; }
+
+// ---- 分类谓词 ---------------------------------------------------------------
+inline bool isfinite(float x)  noexcept { return __builtin_isfinite(x); }
+inline bool isfinite(double x) noexcept { return __builtin_isfinite(x); }
+inline bool isnan(float x)     noexcept { return __builtin_isnan(x); }
+inline bool isnan(double x)    noexcept { return __builtin_isnan(x); }
+inline bool isinf(float x)     noexcept { return __builtin_isinf(x); }
+inline bool isinf(double x)    noexcept { return __builtin_isinf(x); }
+
+} // namespace std

@@ -29,7 +29,9 @@ void InitializeLib(EFI_HANDLE Image, EFI_SYSTEM_TABLE *SystemTable)
 /* ---- serial mirror (COM1, 0x3F8) ---- */
 static void serial_putc(char c)
 {
-    __asm__ __volatile__("outb %0, %1" : : "a"((UINT8)c), "Nd"(0x3F8));
+    /* unsigned short, not int: see the note on SERIAL_PUTC in bootuefi.c --
+     * GCC >= 15 puts a plain int port in %edx and gas rejects `outb %al,%edx`. */
+    __asm__ __volatile__("outb %0, %1" : : "a"((UINT8)c), "Nd"((unsigned short)0x3F8));
 }
 
 static const CHAR16 HEX[] = L"0123456789ABCDEF";

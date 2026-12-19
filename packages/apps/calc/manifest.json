@@ -1,0 +1,39 @@
+{
+  "id": "nexos.app.calc",
+  "name": "Calculator",
+  "version": "1.0.0",
+  "abi": 1,
+  "runtime": "native",
+  "entry": "ring3/calc.bin",
+  "publisher": "NexOS",
+  "description": "Native ring-3 four-function calculator on the P2 window server. Resident scheduler process: one keypress batch and one surface commit per compositor frame.",
+  "license": "MIT",
+  "provides": [
+    "app.calc"
+  ],
+  "capabilities": [
+    "GUI_WINDOW",
+    "EV_INPUT"
+  ],
+  "window": {
+    "max": 1,
+    "default": [
+      420,
+      280
+    ],
+    "layer": "normal"
+  },
+  "desktop": {
+    "categories": [
+      "Utility"
+    ],
+    "icon": "icon.png"
+  },
+  "sandbox": {
+    "address_space": "process",
+    "heap_mb": 4,
+    "network": false,
+    "restart": "no"
+  },
+  "requires": []
+}

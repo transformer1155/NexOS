@@ -118,7 +118,7 @@ def main():
     # none works for the headless registry+executor test.
     qemu = subprocess.Popen([
         "qemu-system-x86_64",
-        "-m", "128M",
+        "-m", "512M",
         "-display", "none",
         "-no-reboot",
         "-chardev", f"socket,id=ser,path={SER},server=on,wait=off",

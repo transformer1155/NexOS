@@ -1,0 +1,21 @@
+#pragma once
+// KTUI umbrella header (NexOS freestanding subset, L1..L5)
+#include <ktui/core/string.hpp>
+#include <ktui/core/fn.hpp>
+#include <ktui/core/strings.hpp>
+#include <ktui/pal/types.hpp>
+#include <ktui/layout/box_constraints.hpp>
+#include <ktui/theme/theme.hpp>
+#include <ktui/theme/style_registry.hpp>
+#include <ktui/paint/font_engine.hpp>
+#include <ktui/paint/paint_context.hpp>
+#include <ktui/tree/render_node.hpp>
+#include <ktui/tree/render_box.hpp>
+#include <ktui/widgets/widget.hpp>
+#include <ktui/widgets/label.hpp>
+#include <ktui/widgets/button.hpp>
+#include <ktui/widgets/stack.hpp>
+#include <ktui/widgets/checkbox.hpp>
+#include <ktui/widgets/toggle.hpp>
+#include <ktui/widgets/slider.hpp>
+#include <ktui/widgets/textbox.hpp>

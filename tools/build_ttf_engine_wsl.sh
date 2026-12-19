@@ -73,10 +73,11 @@ EOF
     rm -rf builddir-k64
     meson setup builddir-k64 \
         -Ddefault_library=static \
+        -Db_staticpic=false \
         -Dzlib=disabled -Dbzip2=disabled -Dpng=disabled \
         -Dharfbuzz=disabled -Dbrotli=disabled -Dtests=disabled \
         -Dmmap=disabled \
-        -Dc_args="-ffreestanding $KFLAGS" \
+        -Dc_args="-ffreestanding $KFLAGS -fno-pic" \
         --buildtype=release 2>&1 | tail -3
     ninja -C builddir-k64 2>&1 | tail -2
     cp -f builddir-k64/libfreetype.a "$ROOT/$BUILD_DIR/libfreetype.a"
@@ -113,8 +114,8 @@ else
         -Dicu=disabled -Dgraphite=disabled -Dfreetype=disabled \
         -Dtests=disabled -Ddocs=disabled -Dbenchmark=disabled \
         -Dintrospection=disabled -Dutilities=disabled \
-        -Dc_args="$KFLAGS $HBDEFS" \
-        -Dcpp_args="$KFLAGS -fno-exceptions -fno-rtti -fno-threadsafe-statics $HBDEFS" \
+        -Dc_args="$KFLAGS -fno-pic $HBDEFS" \
+        -Dcpp_args="$KFLAGS -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-pic $HBDEFS" \
         --buildtype=release 2>&1 | tail -3
     ninja -C builddir-k64 2>&1 | tail -2
     cp -f builddir-k64/src/libharfbuzz.a "$ROOT/$BUILD_DIR/libharfbuzz.a"

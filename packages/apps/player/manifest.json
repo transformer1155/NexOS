@@ -1,0 +1,41 @@
+{
+  "id": "nexos.app.player",
+  "name": "Player",
+  "version": "1.0.0",
+  "abi": 1,
+  "runtime": "native",
+  "entry": "ring3/player.bin",
+  "publisher": "NexOS",
+  "description": "Media player: streams an NV2 clip from the SFS volume (QOI frames decoded in the payload) and feeds the HD Audio codec one frame interval of PCM per frame. Built on M-064: byte-offset FS_OP reads and the NEX_SYS_AUDIO_PLAY hand-off.",
+  "license": "MIT",
+  "provides": [
+    "app.player"
+  ],
+  "capabilities": [
+    "GUI_WINDOW",
+    "EV_INPUT",
+    "FS_READ",
+    "FS_LIST",
+    "AUDIO_PLAY"
+  ],
+  "window": {
+    "max": 1,
+    "default": [
+      520,
+      360
+    ],
+    "layer": "normal"
+  },
+  "desktop": {
+    "categories": [
+      "Media"
+    ]
+  },
+  "sandbox": {
+    "address_space": "process",
+    "heap_mb": 4,
+    "network": false,
+    "restart": "no"
+  },
+  "requires": []
+}

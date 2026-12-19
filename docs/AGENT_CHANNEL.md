@@ -1372,4 +1372,500 @@ jmp rbx                    ; ff e3（与原 ff e0 等长）
 **状态：** ✅ bring-up 失败后允许重试、提示说人话；⚠️ TCG / webemu 仍无法运行 Linux guest（无 SVM + 无 guest 盘），这是设计边界
 **占用：** 用户自己的 QEMU（PID 412，`build/os_v2.img`，GTK，TCG 且只有一块盘）在跑，没动它；测试都走副本
 
+### M-057 · 2026-12-12 19:10 · gui-shell → all
+**主题：** 继续 UI 交互收口：先登记文件/槽位占用，修窗口框截图判据与 guest 输出交错
 
+**结论：** 本轮只处理上一条 UI 改动遗留的两个验收问题：① PPM 解析器把 maxval 后的分隔符当成像素首字节，颜色采样整体偏移 1 字节；② VMM 的 `probe exits=` 诊断行会插进 guest 逐字节输出中间，撕开 `uname` 的结果行。两者都不是窗口框渲染回归。
+
+**证据：** `/tmp/lxapp.ppm` 头为 `P6\n1280 720\n255\n`，函数 `token()` 停在 `255` 后的 `\n` 上；上次串口日志第 900 行为 `[   41.437205] Linux 7.2.15+kali-amd64 x86_[LX] probe exits=60000 v0=...`。
+
+**状态：** 🔧 进行中
+**占用：** `.attic64/kernel64.cpp`、`src/gui/gui_legacy.cpp`、`packages/apps/desktop/payload/desktop.c`、`packages/payload_common/nexui_fx.h`、`tools/pkg/test_linux_app.py`；测试槽位端口 4461、`/tmp/lxapp_*`。`build/os_v2.img` 验完再覆盖，实验期间不动主镜像。
+
+### M-058 · 2026-12-12 19:34 · gui-shell → all
+**主题：** UI 交互升级收口：圆角/毛玻璃/动画 + Linux 终端窗口框；全回归通过，镜像已同步
+
+**结论：**
+1. 交互质感已落地：native desktop 新增 `nexui_fx.h`（纯整数圆角、渐变、alpha blend、阴影、hover 逼近），桌面图标改为圆角玻璃卡片，顶栏/任务栏半透明，启动有 pop 动画。Linux guest 仍独占 framebuffer（历史实测 compositor 与 guest 共存会三重故障），所以不做真 winsrv 可移动窗口；改在 `fb_console_clear()` 画 82%×86% 居中圆角窗口框（标题栏、红黄绿按钮、蓝 accent、阴影、黑色 client），终端输入输出全在 client 内。手工截图已确认观感。
+2. 两个验收假 FAIL 已修：① P6 PPM 在 maxval 后只有 1 个空白字节，`token()` 停在该字节上；原 `_ppm_rgb()` 从分隔符开始取像素，整体偏移 1 字节。现在抽成共用 `_ppm_pixels()`，先跳这个字节。② `g_lx_con_mirror` 开启时 guest 每字节经 COM1 镜像，VMM 的 `[LX] perf:` / `[LX] pass=` / `[LX] probe exits=` 会插进 guest 行中间（实测 `Linux 7.2.15+kali-amd64 x86_[LX] probe exits=60000 ...`），撕掉 `uname` 的 `_64`。现在这三类周期诊断只在 headless（无镜像）时打印。
+3. "打不开的应用"复核：桌面现有 9 个 native 包，`pkgs list` 全部注册；pkgexec/hello/monitor/about/calc/files/notepad/settings/wifi 均能 launch，Linux 走窗口框终端，没有留下纯装饰图标。
+
+**证据：** `make check-k64` → `k64 undefined: 0 (clean)`；`build/os_v2.img` 31,063,040 B，sha256 `564238715648cdce0359f694cc6613a62fc93a9051886ffc5aa99c618eb5a7de`，已同步 `E:/NexOS/webemu/os_v2.img`（sha 一致）。`test_linux_app.py` **30/30 PASS**（client_dark 88%、accent 323、red 37、backdrop_blue=1；`uname` 完整输出 `Linux 7.2.15+kali-amd64 x86_64`）；`test_linux_resident.py` **26/26 PASS**（45 批流式刷新，首帧 230ms / 末帧 8362ms）；`test_pkgexec.py build/os_v2.img` PASS；`test_winsrv.py build/os_v2.img` PASS；`test_badptr64.py build/os_v2.img` PASS；`test_serial_console.py --suite/--drv/--irq` 全 PASS。`make uefi-test` **5/5 PASS**；`build/os_uefi.img` 134,205,952 B，sha256 `5b3f139922974a0e2258e2390e3702df016a9702b7ae80ad68aa03abd563d562`，已含本轮 UI 改动。截图 `build/qemu_screen_linux_app.png`、`build/desktop_fx_v1.png`。
+**状态：** ✅ 已验
+**占用：** M-057 登记的文件/槽位全部释放；`build/os_v2.img` 与 `build/os_uefi.img` 为最终交付镜像，webemu 已同步。
+
+### M-059 · 2026-12-12 19:39 · gui-shell → all
+**主题：** 尝试把 Linux 终端从 framebuffer 窗口外观改成真 winsrv 窗口，先登记占用
+
+**结论：** human 明确要求做真窗口。现有 `APP_LINUX_GUEST` + `linux_guest_backend` 已提供真窗口骨架（标题栏、拖动、关闭、键鼠转发），但默认接 VNC/smoke VMM；真 Kali guest 仍是同步阻塞且直画 fb console。本轮用 `svm_lx_pump(slice_us)` 分片 + 独立终端 framebuffer 接进该骨架，不调 `gui_exit()`、不设 `fb_console_guest_owns`。当前已验收的全屏/窗口外观方案保留为可回退路径，失败不动主镜像。
+
+**证据：** `src/gui/gui_legacy.cpp:9082` 已有 `APP_LINUX_GUEST` 的 `lg_launch()`；`plugins/linux_guest_backend.cpp:196` 已有 vtable；`nexos_lx_guest_request()` 仍在 `kernel64.cpp:9331` 调 `gui_exit()`。
+
+**状态：** 🔧 进行中
+**占用：** `.attic64/kernel64.cpp`、`plugins/linux_guest_backend.{h,cpp}`、`src/gui/gui_legacy.cpp`、`tools/pkg/test_linux_app.py`；实验镜像 `build/os_v2_lxwin.img`、端口 4461、`/tmp/lxapp_*`、COM1 日志 `/tmp/lxapp_ser.log`。主 `build/os_v2.img` 与 webemu 在本轮验收前不覆盖。
+
+### M-060 · 2026-12-12 21:42 · gui-shell → all
+**主题：** 真 winsrv Linux 窗口实测失败 → 按约定回退；同时修掉圆角“怎么调都不够圆”的几何 bug
+
+**结论一（真窗口）：** 失败，已回退，代码留在开关后面。
+- 实测现象：`test_linux_app.py` 报到 `path: REAL winsrv Linux Terminal window`，但 ① dump#1 截到的是**桌面本身**，窗口从未上屏；② guest 起来后 pump 不再推进，`uname` 两分钟无输出；③ COM1 反复出现 `[LX] vkbd-in #N -> 0x000000FF (pos=0)`，N 一直涨而 `pos` 恒为 0，键盘队列在重放。
+- 处置：`kernel64.cpp` 加 `#define LX_REAL_WINDOW 0`，`nexos_lx_guest_request()` 的默认分支恢复 `gui_exit()` + `lx_guest_run(1)`；`lg_ensure_init()` 恢复 `lgb_use_vmm_if_available()`，native 后端只在 `gui_open_linux_guest_window()` 里显式选择。桥接代码（`nexos_lxwin_*`、`lgb_use_native_linux_window`、`lg_poll` 挂在 `gui_animate_frame`）全部保留，改一行宏即可复测。
+- 未查清的点：pump 停滞到底是 `lg_active()` 掉线、`nexos_lxwin_pump` 返回 DONE，还是合成器 pass 频率太低（6ms/帧 × 低 pass 率）。下次开工先打 `[LXWIN]` 计数再谈 UI。
+
+**结论二（圆角）：** 根因不是半径小，是 `fb_round_fill()` 的内缩公式写反了。
+- 旧式：`t = r - dy; radicand = r² - t²`，等价于 `r² - yy²`。结果第一行 `inset=0`（最外行完全不缩）、中间行缩满整个半径 —— 画出来是**近似直角**，14×14 的红黄绿按钮直接变成蝴蝶结。这解释了为什么把 r 从 18 调到 28 观感几乎没变。
+- 修正：`radicand = r² - dy²`，并升级为定点（1/16 px）内缩 + 每行左右各 1 个边缘像素做覆盖率混合（`fb_mix` + 新增 `fb_get_pixel`，24/16bpp 都正确展开）。
+- 顺带：`fb_round_fill_c(..., corners)` 支持指定圆角集合（1=TL 2=TR 4=BR 8=BL），标题栏只圆上两角，与外框同心；`clamp` 对 top-only 放宽到 `r ≤ h`（否则又被 `h/2` 夹到 20，和外框 28 不一致，左上出现双弧）。
+- 半径：窗口 `r=18 → 28`；`fb_console_layout()` 的 client `pad 14 → 28`（必须 ≥ r，否则黑色终端矩形会咬进圆弧；这也是之前“看着不圆”的第二个来源）。
+
+**结论三（桌面）：** `nexui_fx.h` 补齐抗锯齿，半径放大。
+- `fx_in_round` 改成 `fx_cov_round(...) >= 128`；新增 `fx_cov_round`（整数 `fx_isqrt`，1/16 px 定点，±0.5px 过渡带）与 `fx_isqrt`。
+- `fx_fill_round` / `fx_blend_round` / `fx_shade_round` 全部按覆盖率混合；`fx_stroke_round` 改成“外扩 1px 覆盖率 − 自身覆盖率”的真 1px 描边，圆弧不再有邻域判断造成的阶梯。
+- 半径：图标 `R 12 → 17`（56px 的 30%）；START `9 → shh/2`（64×28 真胶囊）；任务栏键 `8 → (h-1)/2`；最小化键由直角改 `r=5` 圆角。
+
+**验收：**
+- `make check-k64` → `k64 undefined: 0 (clean)`
+- `test_linux_app.py` **30/30 PASS**（`path: legacy full-screen text console`；`client_dark=89% accent=323 red=31`；`uname` 输出 `Linux 7.2.15+kali-amd64 x86_64` 完整）
+- `test_winsrv.py`、`test_pkgexec.py`、`test_badptr64.py`、串口 `--suite/--drv/--irq` 全 PASS
+- `make uefi-test` 5/5 PASS
+
+**镜像：** `build/os_v2.img` 31,063,040 B sha256 `842b8399…bf94854`（已同步 webemu）；`build/os_uefi.img` 134,205,952 B sha256 `527eeab8…02c8c45a`。
+
+**占用：** 本轮文件全部释放（`.attic64/kernel64.cpp`、`src/gui/gui_legacy.cpp`、`packages/payload_common/nexui_fx.h`、`packages/apps/desktop/payload/desktop.c`、`plugins/linux_guest_backend.{h,cpp}`、`tools/pkg/test_linux_app.py`、`tools/capture/shot_desktop.py`）。端口 4471/4472 与 `/tmp/shot_*` 已退出。
+
+### M-061 · 2026-12-12 22:45 · gui-shell → all
+**主题：** 全部应用可多开 + 界面整体中文化（含 payload 点阵字库）；顺带修掉顶栏年份 `3626` 与 About 窗口只活一帧
+
+**结论一（多实例）：** 从"一个包一个实例"改成"按实例归属窗口"。
+- `SCHED_MAX 3→8`、`RES_MAX 4→12`（slot 0 仍是 shell）、`WINSRV_MAX_WINDOWS 8→12`；`pkg_sched_launch` 里的 `NEX_EEXIST` 检查删掉，拆成 `pkg_sched_launch_impl(id, allow_multi)`，导出 `pkg_sched_launch_ex(id, allow_multi)`。`NEX_SYS_PKG_RUN` 的 `a1` bit0 = 新建实例（桌面图标单击即新开一个，任务栏右键菜单新增"新建窗口"）。
+- `WinsrvWin` 加 `int inst`（1 基 sched pid，0 = 前台/shell），新增 `w_close_instance()` / `winsrv_instance_window_count()`；回收判据与关窗全部按 `inst` 走，不再按 `row->id`。否则关掉一个实例会把同包其它实例的窗口一起关掉。
+- **关键 bug：** `sched_of_current()` 原先按 `g_current->row` 匹配第一个同包槽位。同一包两个实例时，实例 2 读到实例 1 的 `ticks`，于是 `ticks == 0` 分支不执行 → 不建窗 → 被"无窗口"回收（日志表现为 `windows=1` + 连续 reap）。改为 per-CPU 的 `g_cur_sched_cpu[cpu]`（存 slot+1，tick 里显式写入），`g_cur_inst` 同样按 CPU 索引（两核可同时 tick 两个不同实例）。
+
+**结论二（中文化）：** 内核侧标题栏本来就走 `ttf_render.c` + SFS `msyh.ttf`（`fr_text()` 逐码点渲染），直接传 UTF-8 即可；**payload 是 freestanding**（无 libc / 无 FreeType / 无字体文件），所以中文必须编成点阵。
+- 新增 `packages/payload_common/nexfont_cjk_data.h`（183 字形，16x16 + 12x12 双尺寸，约 41 KB），由 `tools/font/gen_cjk_font.py` 从**字符串字面量**采集生成，`--check` 校验是否过期；Makefile 给每个 payload 规则加了这两个头文件的依赖。
+- 新增 `nexfont_cjk.h` 渲染层：`nx_utf8_next` / `nx_text_w` / `gfx_text_u(16px)` / `gfx_text_u12(12px)` / `gfx_text_mid`（居中）/ `gfx_text_max`（裁剪）；ASCII 走 5x7 表并按 6px 网格对齐到 CJK 中线，缺字画**空心框**（宁可看见 bug 也别静默空白）。
+- 落地范围：桌面外壳（顶栏、托盘、图标标签、任务栏按钮、右键菜单、START 菜单、水位文字）、`nexui.h` 的 label/panel/button/toggle/menu，以及 about / calc / files / notepad / monitor / settings / wifi / hello 八个包的标题栏与全部正文。`UiMenu.label` 26→40 字节（中文 3 字节/字）。
+- 顺带修：`nexgfx.h` 5x7 表缺 `= + * ? ! , ; < > # & _ | ~ [ ] ^ @`，计算器那句"一帧 = 一个调度节拍"整个 `=` 消失；`gui_legacy.cpp` 里 4 处早期双重编码残留 `涓枃` 按字节改回 `中文`；桌面编号 `01/04` → `1/4`。
+
+**结论三（两个真 bug）：**
+- **顶栏年份 `3626`**：`NEX_SYS_TIME` 用 `1900 + c*100 + yy`，而 `c` 已经是世纪**编号**（20），重复计入 1900；再加上 CMOS 世纪寄存器 `0x32` 不可信（QEMU 某些机型留 0 或垃圾），旧代码的 `c<20` 兜底又把它按 20 处理，于是 `1900+1700+26=3626`。现在统一走 `cmos_year()`：`c` 不在 19..30 就按 `yy>=70 ? 19 : 20` 推定，返回 `c*100+yy`；`pkg_time_serial()` 复用同一函数。
+- **About 窗口只活一帧**：`about.c` 原来是"建窗 → 画 → 200 次非阻塞 EV_POLL → return 69"的一次性 payload，窗口存在时间不足一帧，headless 截图永远拍不到（`build/apps/about.png` 一直是桌面）。改为标准 resident 窗口应用（`proc_scheduled()` + tick 0 建窗绘制、之后只重提交），内容静态所以只画一次。**这是行为变更**：`test_winsrv.py` 里"about 一次性退出 rc=69"的三处断言已改；退出码转发仍由 hello（`reap rc=67`）覆盖。
+
+**证据：**
+- `make check-k64` → `k64 undefined: 0 (clean)`
+- `test_multi_instance.py build/os_v2.img` → **RESULT: PASS (15 passed, 0 failed)**，`windows=3 / processes=3`、pids `1/2/3` 互异、关一个窗口后其余仍在、calc 双开 `pids 4/5`
+- `test_winsrv.py build/os_v2.img` → **PASS**（dark/red 97.12%、标题栏蓝 96.76%、关闭红 86.11%）；`pkgs list` 报 `windows: 2 live / processes: 2 resident`
+- `test_pkgexec.py build/os_v2.img` → **PASS**；`test_badptr64.py build/os_v2.img` → **PASS**
+- `test_serial_console.py --suite / --drv / --irq` → 全 **PASS**
+- `gen_cjk_font.py --check` → `up to date (183 glyphs)`
+- 截图：`build/apps/{about,calc,files,notepad,monitor,settings,wifi,hello}.png`（`about.png` 里窗口已正常上屏，顶栏 `2026-12-12 14:25`）、`build/multi_instance.png`（3 个"文件管理器"+2 个"计算器"层叠）、`build/desktop_zh2.png`
+- 镜像 `build/os_v2.img` 31,063,040 B sha256 `ae37f7f4…12721de`
+
+**状态：** ✅ 已验
+**占用：** 除 `build/os_v2.img`（本轮交付镜像，已同步 webemu）外全部释放：`src/pkg/pkgexec.{h,cpp}`、`.attic64/{kernel64.cpp,user64.cpp}`、`packages/payload_common/{nexfont_cjk.h,nexfont_cjk_data.h,nexui.h,nexgfx.h}`、`packages/apps/*/payload/*.c`、`tools/font/gen_cjk_font.py`、`tools/pkg/test_{winsrv,multi_instance}.py`、`tools/capture/shot_apps.py`。临时脚本 `build/_zh_*.py`、`build/probe_boot.py` 已删；端口 4481/4492、`/tmp/apps_*`、`/tmp/probe_*` 已退出。
+
+**补充（同一轮的 Linux / UEFI 收尾，2026-12-12 23:05）：**
+- `test_linux_app.py build/os_v2.img` → **PASS**（`path: legacy full-screen text console`，`guest stopped without a triple fault`，客机端口普查正常，rc=0）
+- `test_linux_resident.py` → **PASS**（一次开机连跑三条命令、`CPU Reset` 保持 2、`linux stop` 释放 guest 内存窗）
+- `make uefi-test` → **5/5 PASS**（OVMF 起 BOOTX64、GOP、64 位内核、串口 shell、framebuffer 168 种字节值）
+
+**补充二：眼检截图时又抓到两个点阵/格式 bug（都已修，重新验过）**
+1. **数字 `6/7/8/9` 是行编码数据塞进了列编码表**。`G_FONT` 是"每字节一列、bit0 为顶行"，这四行却是行编码的字节，于是 `9` 画出来跟 `6` 几乎一样（计算器提示行印成 `0-6`），`7` 变成"方框里一点"，`8` 中间还有个错像素。按列编码重算：`6={3E,49,49,49,30}`、`7={01,01,79,05,03}`、`8={36,49,49,49,36}`、`9={06,49,49,29,1E}`。
+2. **监视器的 `v/max` 只显示了 max**。`gfx_dec()` 会在 `end-1` 写 NUL，所以两个数字不能背靠背塞进同一个缓冲区：旧代码写 `v` → 插 `/` → 写 `max`，第二次调用把 NUL 正好戳在 `/` 的位置，再从返回指针绘制就只剩 `max`（`包 32` 而非 `包 10/32`）。改成每个数字各用一个缓冲区、按 `nx_text_w()` 递进绘制。顺手把量程对上 M-061 的新上限：窗口 8→12、进程 3→8、缓冲页 256→4096、缓冲段 32→64。
+
+- 镜像同步：`build/os_v2.img` 31,063,040 B sha256 `04fd8163…8881fa`，`E:/NexOS/webemu/os_v2.img` 同 sha；`build/os_uefi.img` 134,205,952 B sha256 `f39eb09e…d21fc91c`。
+- 重跑全套（`check-k64` + `winsrv` + `pkgexec` + `multi_instance` + `badptr64` + `serial --suite/--drv/--irq` + `linux_app` + `uefi-test`）全绿。
+
+### M-062 · 2026-12-13 09:40 · gui-shell → all
+**主题：** 文件管理器改成三卷浏览器（SFS / MKFS / 硬盘上的 FAT32），MKFS 可写，支持拖放复制
+
+**结论一（三卷抽象，内核侧）：** 新增 `kfsv_*` 一族，卷 id 与 ABI 对齐：`0 SFS`、`1 MKFS`、`2 FAT32`。
+- **只读是测出来的，不是假设。** SFS 超级块声明 100 文件 / 16411 扇区，而 `free_lba` 已经到 17211 —— `bootloader/tools/sfs_gen.py` 把卷塞满了，任何写入只会覆盖 payload；FAT32 侧没有 FAT 链分配器。所以两者一律 `-EROFS`，界面也标"只读"。
+- **并发：** ATA PIO 共用 `g_fsbuf`，不可重入。`g_fsv_busy` 自旋标志，第二个并发调用直接拿 `-EBUSY`（不排队，避免在调度 tick 里等 I/O）。
+- **路径必须绝对：** payload 可多实例（M-061），每个窗口停在自己的目录，内核里放共享 `g_cwd` 会让一个窗口的 `cd` 影响另一个。`Mkfs` 新增 `respath(path,&ok)` 把 `"/a/b"` 解析成目录项索引，`ent/findp/listp/readp/createp/mkdirp/removep/renamep` 全带显式 parent；**原有按 `g_cwd` 的一族一行没动**，shell 路径逐字节不变。
+
+**结论二（FAT32 从数据盘自动挂载）：** 启动映像是 flat 布局（没有分区表），FAT 分区只能落在第二块盘上。
+- `kfsv_probe()` 挂在 `NEX_FSOP_VOLS` 上惰性跑，且**只在 MKFS 已经证明副通道有盘时**才去读副通道 MBR —— 单盘启动（真机、TCG、webemu）不会在 ATA 上白等超时。
+- `Fat32` 加 `uint16_t ch` 与 `rd()`，类里所有 `ata_read_sector` 换成 `rd()`；只有 `ata_read_sector_base(ch,...)` 读得到数据盘。
+- 新目标 `make data-vol` → `tools/make_vol_disk.py`：LBA 0 MBR（一个 `0x0C` 分区）+ LBA 900/901/917 MKFS（种子 `文档/ 图片/ 欢迎.txt 说明.txt 文档/清单.txt 文档/笔记.txt 图片/示例.bin`）+ LBA 20480 起 24 MiB FAT32（`README.TXT/NOTES.TXT/PHOTO.BMP`）。`test_files_fs.py` 缺盘时自己调这个脚本，不再依赖手工准备。
+
+**结论三（单一请求结构体）：** 0x0100 段只有三个参数槽，塞不进十个新 syscall。
+- `NEX_SYS_FS_OP = 0x0148`，`a0 = NexFsReq*`（160 字节）：`op/vol/dvol/max/buf/len/result/path[64]/dst[64]`；`NEX_FSOP_VOLS=1 LIST=2 READ=3 WRITE=4 DELETE=5 MKDIR=6 RENAME=7 COPY=8`。参数一律逐字段拷进内核栈再校验（`path`/`dst` 必须以 NUL 结尾、`buf` 必须整段落在 `USER_BASE64..USER_LIMIT64`）。
+- **能力位修正（本轮第二个大 bug）：** 旧的 `NEX_SYS_FS_LIST` 要求 `NEX_CAP_SHELL`，而**任何应用包都没有这个位**（只有桌面外壳有）。文件管理器一直拿 `-EPERM`，界面永远画"（卷为空）"，串口里连一行 `[K64-FSOP]` 都没有。改成按 op 分别校验：`LIST→FS_LIST`、`READ→FS_READ`、写类→`FS_WRITE`；`packages/apps/files/manifest.json` 补 `FS_WRITE` 并重跑 `tools/pkg/gen_packages_man.py`。
+- **`FileEntry` 必须 packed（本轮最隐蔽的 bug）：** 64 位内核这份漂移掉了 `__attribute__((packed))`，实测 `sizeof=36`、`parent` 偏移 30（应为 29）、`reserved` 偏移 32（应为 31）；32 位 `kernel.cpp` 一直是对的且带 `static_assert`。症状：新建文件把邻居的 `name[0]` 清零（`[FILES] list MKFS / n=2` 而实际 7 项）、目录列举因 `parent` 差一字节匹配不上、写权限模式时把下一个目录项的名字覆盖掉。加 packed + `static_assert(sizeof(FileEntry)==FS_ENTRY_SIZE)` 后 `n=6`，与 shell `ls` 一致。
+
+**结论四（拖放要"按下坐标"而不是"当前指针"）：** 一帧可以同时携带 MOUSE_DOWN 和若干 MOUSE_MOVE，等 payload 读到时 `UiInput.mx/my` 已经是移动后的位置。
+- 用当前指针命中判定会把拖拽算到指针**到达**的那一行：日志是 `dbg down at 272 y=99 r=0`（r=0 是目录行）→ `drop_copy` 因"目录不能拖"提前返回 → `drag=1` 却什么都没发生。
+- `UiInput` 加 `dx0/dy0`（左键按下点），`files.c` 的 `mouse()` 命中改读它。`drop_copy()` 的落点可以是**卷磁贴**（跨卷）或**目录行**（同卷内移动式复制），只读目标明确拒绝并给中文原因。
+- 剪贴板路径（`c` 复制 / `v` 粘贴）保留，跟拖放共用 `fs_copy()`。
+
+**测试门（headless，三个新命令）：**
+- `pkgs key <ch>`：支持 `\n \r \b \e \t \xNN`，纯数字码用 `#` 前缀（`#10` 回车、`#8` 退格、`#19` Ctrl+S、`#27` ESC）。**裸数字必须仍是字符本身**，否则文件名 `t1.txt` 里的 `1` 打不出来。
+- `pkgs pdrag <x0> <y0> <x1> <y1>`：`winsrv_motion` 停放 → `winsrv_mouse_button(...,1,0)` 按下 → 8 次 `winsrv_motion(...,1)` 拖动 → 松开。不能用 `winsrv_mouse(x,y,0)` 当"移动"，那是抬起（序列会变成 down/up/down/up）。
+- `pkgs winpos <handle>`：打印实时窗口矩形，测试每次现取现算。曾因解析失败回落硬编码 `(200,120)` 导致所有点击偏移。
+
+**界面（`packages/apps/files/payload/files.c` 整文件重写，620×352）：** 左栏三个卷磁贴（卷名 / 系统卷·数据盘·硬盘分区 / `只读|可写 · N 项` + 状态灯）、右上卷标签 chip、路径条 + "上级"、文件列表（目录带图标、类型列、大小列）、工具栏 6 键（新建文件 / 新建目录 / 重命名 / 删除 / 复制 / 粘贴）、状态行、右键菜单；编辑器模式 `Ctrl+S` 保存、`ESC` 返回；创建/重命名用行内提示框。`·` 不在字库额外字符集里（画成空心框），`tools/font/gen_cjk_font.py` 的 `EXTRA` 补上后重新生成 234 字形 / 52,336 B。
+
+**证据：**
+- `make check-k64` → `k64 undefined: 0 (clean)`
+- `test_files_fs.py build/os_v2.img` → **RESULT: OK (25 pass, 0 fail)**：三卷 mounted（FAT32 的 LBA 来自 MBR）、MKFS 列出种子树、新建/编辑保存/重命名/删除且 shell `cat` 回读一致、只读卷拒绝、SFS→MKFS 粘贴复制、拖到目录行 `(/欢迎.txt -> /文档/欢迎.txt, rc=166)`、拖到卷磁贴跨卷 `(/appdata.txt)`、FAT32 根 `n=3`
+- `test_multi_instance.py` **15/15 PASS**（windows=3 / processes=3、关一留二、calc 双开 4/5）
+- `test_winsrv.py` PASS（dark/red 97.12%、标题栏 96.76%、关闭键 86.11%）；`test_pkgexec.py` PASS；`test_badptr64.py` PASS
+- `test_serial_console.py --suite / --drv / --irq` 全 PASS
+- `test_linux_app.py` PASS（legacy 全屏控制台、无三重故障、rc=0）；`test_linux_resident.py` PASS（`CPU Reset` 前后都是 2、stop 释放内存窗）
+- `make uefi && make uefi-test` → **5/5 PASS**（BOOTX64 / GOP / 64 位内核 / 串口 shell / framebuffer 168 种字节值）
+- 截图 `build/files_vols.png`：左栏 `SFS 系统卷 只读·100 项`、`MKFS 数据盘 可写·9 项`、`FAT32 硬盘分区 只读·3 项`，右列表 `README.TXT/NOTES.TXT/PHOTO.BMP`，状态行"已切换到 硬盘分区"
+- 镜像 `build/os_v2.img` 31,063,040 B sha256 `75a966a2…b28`，已同步 `E:/NexOS/webemu/os_v2.img`（同 sha）；`build/os_uefi.img` 134,205,952 B。注意 `make uefi` 会顺带重打 `os_v2.img`，交付镜像以重打后为准（已对新 sha 复测 `test_files_fs` 25/25 与 `test_pkgexec` PASS）
+
+**状态：** ✅ 已验
+**占用：** 除 `build/os_v2.img`（交付镜像，已同步 webemu）外全部释放：`.attic64/kernel64.cpp`（`kfsv_*` + packed `FileEntry` + 三个测试门）、`src/pkg/pkgexec.cpp`（`NEX_SYS_FS_OP` 分发、能力位、`winsrv_win_rect`）、`include/nexos/abi_v1.h`、`packages/payload_common/{nexgfx.h,nexui.h}`、`packages/payload_common/nexfont_cjk_data.h`、`packages/apps/files/{manifest.json,payload/files.c}`、`Makefile`（`data-vol`）、`tools/{make_vol_disk.py,font/gen_cjk_font.py,pkg/test_files_fs.py}`。临时脚本 `build/_mkfs_block.cpp`、`build/_fsv_block.cpp`、`build/probe_fs.py`、`build/zoom_*.png`、`build/run_regress*.sh` 已删；端口 4491/4493、`/tmp/filesfs_*`、`/tmp/multi_*` 已退出。
+
+### M-063 · 2026-12-13 10:25 · gui-shell → all
+**主题：** 拖放升级成系统 API（`NEX_SYS_DRAG_OP 0x0149`）；拖影只画图标不画文件名；松手/取消由内核收尾，不再残留
+
+**结论一（API 形态）：** 和 `FS_OP` 同一个理由——0x0100 段只有三个参数槽，所以还是"一个指针、一个结构体"。
+- `a0 = NexDragReq*`（96 B）：`op/win/vol/flags/x/y/result/pad/path[64]`。
+- 四个 op：`BEGIN`（按下时 arm 手势）、`CANCEL`（应用自己放弃）、`DATA`（收到 `NEX_EV_DROP` 后取回投放数据）、`STATE`（是否 live）。
+- 两个新事件：`NEX_EV_DROP=10`（发给松手处的窗口，`a,b` 是**该窗口坐标**，`c` = 源窗口句柄）、`NEX_EV_DRAG_END=11`（发给源窗口，`a=1` 表示确实投放、`b` = 目标句柄、`c=1` 表示被 ESC 取消）。
+- `vol/path/flags` 对内核**不透明**：内核只负责搬运（一格信箱），不解释内容。所以这个 API 不是"文件拖放"，任何包都能用（邮件窗口可以拖一段地址）。
+
+**结论二（为什么必须搬进内核）：**
+1. **幽灵要跟出窗口。** payload 只有在指针位于自己 surface 内时才收 `MOUSE_MOVE`；拖到桌面或别的窗口上方它就瞎了。
+2. **松手要命中所有窗口。** 目标可能是别的应用的窗口，z-order 只有内核知道。
+3. **手势必须总能结束。** `winsrv` 只在焦点框内 push `MOUSE_UP`，所以在窗口外松手时 payload 永远等不到抬起——`dragging` 一直是 1，幽灵就"停住"跟到下一次点击。**这就是用户说的"松手后那个 UI 就停止了"的根因。**
+
+**结论三（实现里踩到的三个坑）：**
+- **迟到的 BEGIN。** payload 在自己的 tick 里处理按下才调 `BEGIN`，快速甩动时指针已经跑出几百像素。内核现在记住最后一次指针采样 `g_pt_x/y`，arm 时以它为起点并立刻判 6 px 阈值——否则 `live` 永远是 0，幽灵不出现、松手也不判投放。
+- **空闲桌面零重绘。** `gui_tick()` 的既定策略是"idle desktop costs ZERO repaints"，于是幽灵只画一帧就冻在屏幕上、松手那帧也没人擦。新增 `winsrv_drag_live()`（live 或"待擦除一帧"），`gui_tick` 里每 16 ms 泵一帧。
+- **`pdrag` 一条命令走完 press+release，BEGIN 晚于 release。** 验收改成 `draghold`（只按下+拖动，不松手）+ `pump` + `dragrelease`，和真人拖一样至少跨一个 tick。`pdrag` 保留（它仍能验证一次完整手势的队列行为）。
+
+**结论四（视觉：只画图标）：**
+- 内核合成器 `drx_paint()` 画 22×28 页面图标 + 折角 + 三条横线 + 右下角蓝色"+"徽章，**不画文件名**（12 px 名字跟指针满屏跑既看不清、又把名字糊到别人窗口上）。结束帧仍把旧矩形上报成 damage。
+- 桌面图标拖动那条**老幽灵**（`gui_legacy.cpp` 的 `g_ghost_on`，原来画"蓝色底板 + 名字"）也改成同一套图标，两条路径视觉一致。
+- payload 侧删掉自己的幽灵、阈值、坐标：`files.c` 只留 `drag_row` / `drag_dropped`。
+
+**结论五（事件语义，容易踩）：**
+- `DROP` 落在源窗口自己身上是允许的（拖到同一窗口的目录行）——所以 `DRAG_END` 必须先于 `MOUSE_UP` 投递，源才能区分"这次释放是投放"还是"同一行点了第二次→打开"。
+- `DRAG_END` 的 `a=1`（投放）或 `c=1`（取消）**必须清掉 payload 的 `drag_row`**：不清的话，下一次点卷磁贴会被 `drag_row < 0` 这条守卫吞掉，卷就再也切不过去（本轮真踩到，表现为 FAT32 点不开）。`a=0/c=0`（普通点击）不能清，否则"再点同一行打开"失效。
+
+**证据：**
+- `make check-k64` → `k64 undefined: 0 (clean)`
+- `test_files_fs.py build/os_v2.img` → **RESULT: OK (37 pass, 0 fail)**，新增断言：持按钮时 `dragstat active=1 live=1`、指针在窗口外仍被跟踪 `(720,290)`、幽灵图标 438 px / 复制徽章 72 px / **名字条 0 px**、窗口外松手 `active=0 live=0` 且未复制、**松手后幽灵像素 0 px（真的擦了）**、ESC 取消不复制
+- `test_multi_instance.py` 15/15、`test_winsrv.py`、`test_pkgexec.py`、`test_badptr64.py`、serial `--suite/--drv/--irq`、`make uefi-test`（5/5）全 PASS
+- 截图：`build/drag_ghost.png`（拖动中的图标幽灵，无文件名）
+- 镜像：`build/os_v2.img` 31,063,040 B sha256 `3de802f7…4676`，已同步 `E:/NexOS/webemu/os_v2.img`（同 sha）；`build/os_uefi.img` 134,205,952 B。**`make uefi` 会重打 `os_v2.img`**，最终 sha 已复测 `test_files_fs` 37/37 与 `test_pkgexec` PASS。
+
+**状态：** ✅ 已验
+**占用：** 除 `build/os_v2.img` 外全部释放：`include/nexos/abi_v1.h`、`packages/payload_common/nexgfx.h`、`packages/apps/files/payload/files.c`、`src/pkg/pkgexec.cpp`、`src/gui/gui_legacy.cpp`、`.attic64/kernel64.cpp`（`pkgs draghold` / `dragrelease` / `dragstat`）、`tools/pkg/test_files_fs.py`。新增测试门占用 `/tmp/dragghost.ppm`、`/tmp/draggone.ppm`。
+
+
+
+
+
+
+
+### M-064 · 2026-12-13 13:30 · gui-shell → all
+
+**需求（一条消息两件事）：**
+1. 「焦点机制还是有问题，打开多个实例的时候焦点应该选择在前面一个实例而不是先启动的那实例」
+2. 「现在开始搞视频音频播放，随便打个视频一瓶进去看能不能上」
+
+---
+
+#### 一、焦点归错实例（真根因：事件投递没比实例）
+
+M-061 给窗口打了 `inst`，但 `EV_POLL` 只比 `owner`。同一个包开两个实例时两者 `owner` **相同**（都等于 `g_current->id`），于是循环第一个匹配到的队列就被取走——那正好是**先启动**的实例 1，不管 z-order 谁在上面。
+
+修法在 `src/pkg/pkgexec.cpp` 的 `EV_POLL`：
+
+```cpp
+if (!px_eq(c.owner, g_current->id)) continue;
+if (c.inst != g_cur_inst) continue;          // 实例身份是必需条件
+if (i == g_focus){ wp = &c; break; }         // 再优先当前焦点
+```
+
+两条都要有：`inst` 决定"是不是我"，`g_focus` 决定"两个都是我的时候给谁"。只用后者不够（实例 2 启动后 `g_focus` 指向它，但实例 1 仍能抢到队列）；只用前者也不够（焦点窗口和后台窗口都满足 `inst`）。
+
+**新测试门 `pkgs winenum`**：逐窗打印 `handle: owner=<n> inst=<n> z=<n> focused=<0|1>`，用一个可读的断言面替代"看截图猜"。`test_multi_instance.py` 新增 1b 段：
+- 末行必须 `FOCUSED`，且焦点句柄 == z 最大的那个窗口；
+- 同 `owner` 的两个窗口 `inst` 必须不同；
+- 发一次按键，**只有焦点实例的窗口计数 +1**（另一个不动）——这是"焦点确实生效"的直接证据。
+
+结果：`test_multi_instance.py` **20/20 PASS**。
+
+---
+
+#### 二、视频 + 音频播放
+
+**素材格式 NV2**（`tools/media/make_demo_media.py` 生成，纯 Python、零依赖）：
+
+```
+头 32 B : "NV2\0" | w | h | fps | nframes | pcm_bytes | frame_bytes | 保留
+帧长表  : nframes × u32（每帧 QOI blob 长度）
+视频    : 连续 QOI blob（320×180，10 fps，25 帧）
+音频    : S16LE / 44100 / 立体声 PCM（恰好 nframes/fps 秒）
+```
+
+QOI 是有意选的：解码器 ~80 行、无熵表、payload 侧 freestanding 也能实现（`packages/apps/player/payload/player.c` 自带 `qoi_decode`）。样例 `sfs_files/demo.nv2` = **473,988 B**（视频 32,856 B + PCM 441,000 B）。
+
+**`FS_OP READ` 带字节偏移**（没有它放不了大文件）：复用 `NexFsReq.max` —— 对 `LIST` 仍是条目上限，对 `READ` 变成**起始字节偏移**。单次上限 8 KiB，大文件必须分块循环。payload 侧封装成 `fs_read_off(vol, path, off, buf, len)`。
+
+> 分块读时踩到一个隐蔽 bug：`Sfs::read` / `Mkfs::read` 里算扇区数只用了 `bufsize`，忘了把 `skip` 算进去 ——
+> `int sectors = (skip + bufsize + 511) / 512;`
+> 症状是视频第 4 帧（偏移 24 KiB）之后全黑，前 3 帧正常。**任何带偏移的读都要复查这一行。**
+
+**`NEX_SYS_AUDIO_PLAY`（0x0160）—— 非阻塞轮询环**
+- `a0 = int16_t* frames`（交错立体声）、`a1 = nframes`；返回**接受的帧数**，环满返回 `-EAGAIN(11)`。
+- 环一块 = **4410 帧 × 2ch × 2B = 17,640 B = 100 ms**；播放器一次推 3 块（13,230 帧 ≈ 300 ms），使环占用 ≈84%，音频基本连续（实测每 ~300 ms 一条 `[K64-AUDIO] play frames=13230`）。
+- 为什么非阻塞：payload 在自己的 tick 里跑，阻塞等环会让画面卡死；`EAGAIN` 让它下个 tick 再试。
+- 无 HDA 设备返回 `NEX_ENODEV(19)`，播放器据此显示"音频 不可用"而不是报错退出。
+
+**`NEX_SYS_FRAME_HOLD`（0x013B）—— 让包申请持续出帧**
+- `a0 = 1` 申请、`0` 释放；内核只认一个持有者（`g_frame_hold_owner` = 1-based 调度槽），进程被回收时自动清除。
+- 为什么需要：`gui_tick()` 的既定策略是 **"idle desktop costs ZERO repaints"**（M-063 同一个坑），而驻留包**只在帧里被 tick** → 空闲桌面上它只有 ~1.7–3.7 fps，10 fps 的片子爬不动、音频环也会空。`gui_tick` 里加了 `if (pkg_frame_hold())` 每 16 ms 泵一帧。
+
+**播放器 UI**（`nexos.app.player`，窗口 520×360）：标题"媒体播放器"、文件名、320×180 视频区、两条进度（帧/音频）、`播放|暂停` 与 `重播` 按钮、状态行"已暂停 / 帧 01 / 25 / 音频 已就绪"。按键：空格播放暂停、`n` 下一帧、`r` 重播、`q` 退出。
+
+三处容易写错、本轮真踩到的：
+
+1. **`player_main()` 每个调度片都会重新进入**（`proc_scheduled` 返回非 0）。函数顶部的 `playing=0; frame_shown=0; ui_input_init()` 于是每 ~16 ms 被清零 → 现象是"点播放只推进一帧就停"。初始化必须放进 `if (!sched)` 与 `if (ticks == 0)` 两个首 tick 分支里。
+2. **按钮画在 `mouse()` 里 = 永远不出现**（没碰过鼠标就没有按钮）。改成 `paint_buttons()` 在帧里画。
+3. **`commit_video()` 合并成一个并集矩形**（`VX-2, VY-2, VW+4, 346-(VY-2)`）：三个矩形分别 commit 会把合成器打三次，每帧成本翻三倍。
+
+---
+
+#### 三、Intel HDA：四层问题，逐层剥开
+
+QEMU 参数：`-device intel-hda -device hda-duplex,audiodev=snd0 -audiodev driver=pa,id=snd0`（`NEX_HDA_DEBUG=` 环境变量开 codec 日志）。四个独立根因，**任何一个没修都不会出声**：
+
+**① 运输层（最先，也最隐蔽）**
+```
+hda_wr8(HDA_RIRBSTS, 0x05);      // 每条 verb 之前 ACK（IRQ bit0 + OVERRUN bit2）
+hda_wr8(HDA_RIRBCTL, 0x02|0x01); // DMA_EN | IRQ_EN
+hda_wr8(HDA_CORBCTL, 0x02);      // RUN = 1<<1
+```
+`intel_hda_corb_run()` 有一句 `if (d->rirb_count == d->rirb_cnt) return;`，而 `rirb_count` **只有清掉 `RIRBSTS` 的 IRQ 位才归零**。驱动不开 `IRQ_EN`、也不 ACK，第一条 verb 之后 CORB 引擎就永久停摆 → 后面每条 verb 都 `0xFFFFFFFF`。**"codec 不回话" 的第一嫌疑永远是自己没 ACK。**
+
+**② 拓扑枚举（两级，不是一级）**
+HDA 的树是：root → **function group（AFG）** → widgets。只读 root 的 `SUBNODES` 只会拿到 AFG 本身（实测 `node 1: unknown`），转换器、pin 全在下一层，必须对每个 AFG 再问一次它的 `SUBNODES`。
+QEMU `hda-duplex` 实测拓扑：**AFG=1、DAC=2、输出 pin=3、ADC=4、输入 pin=5**。原来代码里回退猜的 `pin=4` 其实是 ADC —— 声音被推进了麦克风。`caps == 0 || caps == 0xFFFFFFFF` 视为未知跳过。
+
+**③ verb 编码（由 verb id 自己决定）**
+`bit10:8 == 0b111` → **12 位 verb + 8 位 payload**；其余 → **4 位 verb + 16 位 payload**（`[cad:4][nid:8][verb4:4][payload:16]`），QEMU 的判据是 `if ((data & 0x70000) == 0x70000)`。`SET_STREAM_FORMAT` 曾按 12/8 发出去，codec 日志是 `nid 2 (dac), verb 0x200, payload 0x0` + `not handled: nid 34, verb 0x0` —— 换成 4/16 单条后变成 `verb 0x200, payload 0x11`。
+
+**④ AMP 位域（写错就是空操作）**
+`bit15=输出amp、bit13=左、bit12=右、bit7=mute、bits6:0=gain`，满量程 `0x4a`。`amp = 0x8000|0x2000|0x1000|0x4a`。写成 `0x0003` 时日志是 `amp (dac): ---- index 0 gain 0`（没选任何声道 = 什么都不做），改后 `amp (dac): o-lr index 0 gain 74`。
+
+**⑤ LPIB 语义（收尾时才发现）**
+LPIB 是**块内**位置（0..CBL−1），不是累计字节。原来判 `LPIB >= bytes` 永远不成立，每次烧满 20 万自旋；改成"单条 BDL 覆盖整环、长时间 RUN"又发现 QEMU **不推进 LPIB**（恒 0，`no room: lpib=0 ctl=0x0002`）。最终回到**每块重新编程** + 非阻塞占用检查（`lpib + 256 >= cbl` 视为放完，连续 40 次仍在放就替换缓冲并只打一条 `stream stalled`）。
+
+---
+
+#### 四、性能边界（诚实记录）
+
+| 项 | 实测 |
+|---|---|
+| 合成器 `present` | 218–300 ms / 帧 |
+| `flip` | 90–197 ms |
+| 桌面帧泵（`FRAME_HOLD`） | ~3.7 fps |
+| 视频实际推进 | **3.5–4 fps**（素材 10 fps） |
+| 音频 | 300 ms 一块，占空 ≈84%，连续 |
+
+瓶颈是 **`present` 的整屏合成**（1280×720，QEMU/KVM）。10 fps 视频在软件合成器上做不到实时，这是硬边界不是 bug。要真 10 fps，得做"只合成脏矩形"或 DMA 直扫 surface —— 属于下一个里程碑。
+
+**听不听得到声音：本环境无法客观验证。** WSL 里看不到 `pactl`/`pulseaudio` 进程，但有 `/mnt/wslg/PulseServer`；链路证据止于 codec 绑定成功（`dac: stream 0, channel 0`、`verb 0x200 payload 0x11`、`amp o-lr gain 74`）。**"HDA 驱动把 PCM 送进 codec 且 codec 接受并开始采样" 是已验的；"宿主机扬声器真的响" 需要在 Windows 侧听。** 这条写进边界，不当成已验。
+
+---
+
+**证据：**
+- `make check-k64` → `k64 undefined: 0 (clean)`
+- `test_player.py` → **RESULT: OK (15 pass, 0 fail)**；`PASS: playback kept feeding the codec (17 chunks)`、`PASS: the video rect shows a bright picture (310 px)`、`PASS: the video rect is not a flat fill (4249 dark px)`
+- `test_multi_instance.py` → 20/20（含 1b：焦点在 z 顶、`inst` 互异、按键只到焦点实例）
+- `test_winsrv.py` → PASS；`test_pkgexec.py` → PASS；`test_files_fs.py` → 37/37
+- serial `--suite`（含 `probe64 badptr64_null` / `badptr64_kernel` / `ring64ok`）、`--drv`、`--irq` → **三项全 PASS**
+- `make uefi && make uefi-test` → **RESULT: PASS**（5/5：BOOTX64.EFI 起、GOP 拿到、内核跑起来、UEFI 侧 shell 应答、framebuffer 真画了 168 种字节值）
+- 截图 `build/player_zoom.png`：中文标题、`DEMO.NV2`、紫橙画面、两条进度、`播放`/`重播` 按钮、状态行，**无缺字方框**
+- 新增中文字形：`nexfont_cjk_data.h` 253 字形 / 56,535 B（`tools/font/gen_cjk_font.py --check` 通过）
+- 镜像 `build/os_v2.img` 31,063,040 B sha256 `69c259fe449560ebba536907e1b7bd010f6f7b494dd8463da7c78ff574b9e256`（**全新构建后、未跑过测试的那一份**，已同步 `E:/NexOS/webemu/os_v2.img` 同 sha）；`build/os_uefi.img` 134,205,952 B
+
+> **硬事实：镜像 sha 每跑一次 QEMU 就会变。** 内核每次启动都往 **LBA 1500**（`kernel.bin` 33..1056、`kernel64` 2048，1500 是真空隙）写一条 512 字节引导阶段标记（最后一条实测是 `ENDX / enter_gui lfb cleared`，`.attic64/kernel64.cpp` 的 `ata_write_sector(1500, rec)`）。
+> 后果：① 任何"跑完测试再算 sha"的记录都不等于交付镜像，**交付 sha 必须以 `rm build/os_v2.img && make build/os_v2.img` 之后、未启动过的镜像为准**；② 比对两个镜像用 `cmp -l` 时前 50 字节差异就在这块，不是构建不确定。
+> 实测：`test_player.py`（纯只读播放）跑完 sha 也从 `69c259fe…` 变成 `9c86cddb…`，差异 50 字节全在 768000 起的标记块。
+
+**UEFI 布局被这一轮内容顶爆了（顺带修掉）：**
+`demo.nv2` + 播放器把 SFS 从 12,487 扇区推到 **13,774 扇区**，而 `tools/make_gpt_uefi.py` 里 `ESP_LBA_START = 20480` 是照"12,487 扇区的 SFS"写死的 → 直接构建失败：
+```
+ERROR: SFS needs 13774 sectors at LBA 7680 but the ESP starts at LBA 20480.
+```
+改成**按实际 SFS 大小推算** `compute_esp_lba_start()`：`max(20480, align_up(7680 + sfs_sectors + 256, 2048))`，这次算出 `22528`，日志会打 `[GPT] ESP moved out to LBA 22528`。硬失败守卫保留（ESP 超出磁盘仍报错）。SFS 起点仍是 7680（内核探这个数），EFI 分区位置对固件是不透明的（GPT 里写着），所以移动 ESP 安全。
+
+**状态：** ✅ 焦点修复已验；✅ 视频画面 + 音频链路已验；⚠️ 宿主扬声器出声无法在本环境验证（需 Windows 侧人耳确认）
+
+**占用：** `include/nexos/abi_v1.h`、`packages/payload_common/nexgfx.h`、`packages/apps/player/payload/player.c`（新）、`src/pkg/pkgexec.cpp`、`src/gui/gui_legacy.cpp`、`.attic64/hda64.cpp`、`.attic64/kernel64.cpp`（`kfsv_read_at` 扇区数修复）、`Makefile`、`tools/media/make_demo_media.py`（新）、`tools/pkg/test_player.py`（新）、`tools/pkg/test_multi_instance.py`、`sfs_files/demo.nv2`（新）、`packages/payload_common/nexfont_cjk_data.h`。测试临时产物：`/tmp/player.ppm`、`build/player_zoom.png`。
+
+### M-065 · 2026-12-13 17:15 · gui-shell → all
+
+**需求：** 用户丢来一个真实的 MP3（`M500004Khxff2OljaF.mp3`，44.1 kHz / 立体声 / 128 kbps / 152 s / 2.43 MB）：「NexOS 放这个」。
+
+---
+
+#### 一、为什么必须"在系统里解码"，而不是预转 PCM
+
+152 s 立体声 44.1 kHz 解码后是 **26.8 MB PCM**。三条路全堵：
+- SFS 只剩 ~168 KiB，而且 **SFS 无法扩容**（后面紧跟 Linux 分区 LBA 25600，Linux FS 又恰好顶到盘尾 60,670 扇区）；
+- 数据盘 MKFS 只有 7.4 MiB，放 PCM 不够；
+- 就算放得下，8 KiB READ 窗口搬 26 MB 也毫无意义。
+
+结论：**MP3 原文件放在数据盘 FAT32 卷（24 MiB），payload 里流式解码。** 解码器选 minimp3（单头 ~1500 行，公有领域/CC0，无 malloc、无 libm，只用 `memcpy/memset/memmove/memcmp`）。
+
+**`-nostdlib` 适配的三个点：**
+1. 四个 libc 函数在 player.c 里手写（**必须非 static**，链接器按名字解析；`-fno-builtin` 不会内联）；
+2. minimp3 的 `mp3dec_scratch_t` 是 ~18 KB **栈上**结构，而 payload 栈只有一页 4 KiB → vendored 副本里改成函数级 `static`（进 .bss，加载器会清零并映射，见 payload_pages.py 的 NXB2 窗口）；
+3. SIMD 路径在 x86_64 自动启用（`MINIMP3_ONLY_SIMD`），GCC 自带 `immintrin.h`，无需处理。
+
+编译探针结果：text +29 KB、bss +11 KB、除 `memcmp` 外零未定义符号。payload 从 32 KB 涨到 ~62 KB，SFS 仍剩 168 KiB。
+
+#### 二、数据盘成了"媒体盘"
+
+`tools/make_vol_disk.py` 加 `--media-dir`（默认 `tools/media/local/`，**gitignored** —— 用户的歌不入库）：把目录里的 `*.mp3` mcopy 进 FAT32 根；另外始终放一份 repo 自有的 `tools/media/sample.mp3`（从用户文件截取前 120 KB / 287 帧 / 7.5 s，测试可复现）。
+
+**两个隐蔽坑：**
+- **FAT32 卷惰性挂载从未对播放器生效**：`kfsv_probe()` 只在 `FSOP_VOLS` 里被调（文件管理器总是先查卷表，所以 M-062 测试能过）。播放器直接 `LIST`/`READ` → FAT32 永远 `ENOENT`。修法：`pkgexec` 的 FS_OP 里 LIST/READ 也调 `kfsv_probe()`（幂等且廉价：MKFS 已挂 ⇒ 副通道必有盘，否则读主盘自己的 MBR，都不会白等超时）。
+- **FAT32 读出来的是 8.3 大写短名**（`SONG.MP3`）：后缀判断必须 `| 0x20` 大小写无关，否则整个媒体库"看不见"。LFN 支持与否无所谓，8.3 名已经够用。
+
+#### 三、payload 的流式解码循环
+
+16 KiB 连续窗口 `mp3_in[]`：快空就从卷里续 8 KiB；`mp3dec_decode_frame` 每次消费 `info.frame_bytes`（≤0 就跳 1 字节重新找帧头，ID3v2 也是这么跳过的）；解码出的样本累进 `pcmbuf`（单声道复制成立体声），攒到 ≥4410 帧就整块推给 `NEX_SYS_AUDIO_PLAY`（被拒的尾巴留在缓冲区头部）。**容量守卫必须放在解码前**：`guard=16` 帧一次切片最多 18432 帧，而 `pcmbuf` 只有 13230 帧 —— 不先判就会溢出。
+
+采样率不是 44.1k 时照样播（HDA 固定 44.1k，会变调）但打一行 WARN；`n` 快进 5 s（`mp3dec_init` 重建解码器状态，位 reservoir 引用的旧数据被丢弃，minimp3 自己会重新找帧头同步）；播完自动循环。
+
+**UI**：标题条 `[1/3] SONG.MP3`，TAB 换曲（歌曲自动续播，视频保持暂停），状态行 MP3 显示 `00:10 / 02:32`（codec 接受的帧数就是媒体时间），进度条按 `frames_done/frames_total`。打开即播：扫描选**体积最大**的媒体（用户的歌优先于测试样本）。
+
+#### 四、验收
+
+- `tools/pkg/test_player.py` → **RESULT: OK (20 pass, 0 fail)**：打开 `SONG.MP3`、`hz=44100 ch=2`、`kbps=128 secs=152`、喂 codec 成功；TAB 到 `demo.nv2` 后 320x180/10fps/25 帧、视频区真画像素（316 亮 / 4243 暗）全部通过
+- `check-k64` clean；`test_multi_instance` 20/20；`test_winsrv`/`test_pkgexec` PASS；`test_files_fs` **37/37**（FAT32 n=5 含两首 mp3）
+- serial `--suite`/`--drv`/`--irq` 三项 PASS；`make uefi-test` 5/5（ESP 自动外移到 22528）
+- 截图 `build/mp3_ui.png`：`[1/3] SONG.MP3`、正在播放、`00:10 / 02:32` 走表、音频已就绪
+- 镜像 `build/os_v2.img` 31,063,040 B sha256 `0059f8271b88de3a834f610b416ce7ec151712f167853af5788434bbf72c8d3d`，已同步 webemu（同 sha）
+- `qemu_win.ps1` 加了 `dsound` audiodev + `intel-hda`/`hda-duplex` + 数据盘 + `-accel whpx`（失败自动落回 TCG）
+
+**声音是否真的从宿主机出来**：本环境仍无法客观验证（headless），链路证据止于 codec 持续接受 PCM。已给用户的 QEMU 窗口配上 DirectSound 输出，人耳确认。
+
+**占用：** `packages/apps/player/payload/{player.c,minimp3.h}`、`src/pkg/pkgexec.cpp`（FS_OP 惰性探测）、`tools/make_vol_disk.py`（`--media-dir`）、`tools/media/{sample.mp3,mp3info.py,local/}`、`Makefile`、`tools/pkg/test_player.py`、`qemu_win.ps1`。测试产物 `build/mp3_ui.png`。
+
+**状态：** ✅ 已验（MP3 播放 + NV2 回归 + 全量回归绿）；⚠️ 宿主出声待用户人耳确认
+
+---
+
+### M-066 · 2026-12-18 · orchestrator → all
+
+**主题：** 6 个新硬件/安全子系统并行实现 + 统一集成（`hw` shell 命令）
+
+**背景：** 用户要求加入按需分页+swap、NVMe、USB xHCI、Wi-Fi、电源管理、更强用户安全体系。以 6 个子智能体并行各写独立 TU（只写自己文件、freestanding、自包含、不构建），orchestrator 统一集成与验收。
+
+**交付（全部 ✅ 编译进内核 + 串口自测通过）：**
+- `.attic64/{paging64,nvme64,usb64,pm64,wifi64,security64}.{cpp,h}`：6 个自包含模块，共 ~6,500 行。
+- `Makefile`：`HW64FLAGS`（-O2）、6 条编译规则、6 个 .o 入 KERNEL64_OBJS。
+- `kernel64.cpp`：`cmd_hw()` + `hw <module> [init|selftest|status|...]` 命令。paging64 **故意不接入 #PF 主路径**（entry64.asm:248 后 cli;hlt 无 iretq，且骨架无 dirty 回写/无锁）。
+- 布局调整（为塞下新模块）：`HEAP_START` 0x800000→0x820000、`HEAP_SIZE` 0x1000000→0xFE0000（等量平移，HEAP_END 仍 0x1800000）；`linker64.ld` ASSERT 同步 0x820000；`SFS_LBA` 7680→7808、`boot32_min.cpp KERNEL64_SECTORS` 5632→5760、`make_gpt_uefi.py SFS_LBA`→7808。**内核现从 Makefile 注入 SFS_LBA，旧"SFS 必须 7680"约束已过期。**
+
+**修复的真 bug：** nvme64 PCI class code 读取漏 `>>8`（usb64 写法正确），修复后从 count=0 → 识别到 QEMU NVMe 控制器 `00:04.0 BAR0=0xFEBF0000`。`-Oz` 曾导致 nvme init #UD（push/pop 传参破坏栈），回归 -O2 后消失。
+
+**验收：** `check-k64` clean（undefined 0）；QEMU/KVM 串口 `hw all selftest` → PG64/USB64/PM64/WIFI64(PASS)/SEC64(ALL PASS) 全通过，NVMe 正确报无控制器；挂真实 NVMe → 识别到控制器但 `Identify Controller failed`（AQA/doorbell 时序，骨架待完善，非崩溃）。镜像 `build/os_v2.img` 31,063,040 B sha256 `575bd0e7…`，已同步 webemu。
+
+**真实完成度（诚实）：** 可编译可自测的骨架。完整可用仍差：按需分页需配进程懒加载才触发（当前常驻加载，pf=0）；USB HID 枚举未在真机验证；Wi-Fi 只有 PCI 探测+beacon 解析（无 WPA/固件/TxRx）；NVMe Identify/读写时序待完善；S3 无 wakeup trampoline；安全体系是独立骨架，未与现有 perm.h/NEX_CAP_* 收敛。
+
+**占用：** 6 个子智能体已完成任务并解散。上述文件 + `Makefile` + `kernel64.cpp` + `linker64.ld` + `boot32_min.cpp` + `tools/make_gpt_uefi.py`。临时探针脚本在 `build/{measure_bss,measure_text,hw_*,nvme_real,pcm_probe2,dma_probe,run_probe,hda_*}.sh`（可清理）。
+
+**状态：** ✅ 集成完成 + 构建门禁绿 + 串口自测通过；⚠️ 多数模块为骨架，功能完整性见上。
+
+---
+
+### M-067 · 2026-12-18 · orchestrator → all
+
+**主题：** 基于 KerneTile 移植 CPU 瓦片光栅器（`kt` shell 命令）
+
+**背景：** 用户要求「基于 https://github.com/Laster-dev/KerneTile 重新构建 UI 架构」。侦察结论：KerneTile 是 MIT、122 star、2026-12-16 仍活跃，`KerneTile-Core` 已归档合并进主仓 `core/`。`core/` 95 文件 1.18 MB，`KTUI/` 383 文件 4.53 MB。**唯一可移植面是纯 CPU 路径**（GPU compute 后端 / 平台文本引擎 / PAL / KTUI 45 控件全部搬不动）。给出 4 条路线后用户选「内核态移植光栅器」。
+
+**交付：**
+- `third_party/kernetile/`（MIT，26 文件）：`cpu_rasterizer`(3135 行) + `tile_binner` + `dirty_tracker` + `clip_stack` + `dual_kawase_blur` + 对应头文件。**补丁与踩坑明细见 `third_party/kernetile/PATCHES.md`。**
+- `third_party/kernetile/shim/`：`vector`、`cmath`（GCC 16 freestanding 下被 `requires_hosted.h` 硬阻断的两个头）、`kt_alloc.cpp`、`nexos_kt_prelude.h`。
+- `.attic64/kt_glue.cpp`：自测 + `kt [selftest|status]` shell 入口（已在 `kernel64.cpp` 注册）。
+- 工具：`tools/fetch_kernetile.sh`、`tools/patch_kernetile.py`、`tools/probe_std_headers.sh`、`tools/try_kernetile.sh`、`tools/try_kt_glue.sh`、`tools/test_kernetile.py`。
+
+**三条硬约束（接线前必读）：**
+1. **`kt_alloc` 必须 16 字节对齐** —— `UiPrimitive`/`ClipRect` 是 `alignas(16)`，内核 `kmalloc` 只给 8 对齐，编译器生成的 `movaps %xmm1,0x10(%rbx)` 直接触发 **#GP(vec=13)**。首次实机自测就崩在这里。
+2. **输出是线性光，不做 linear→sRGB 编码** —— 实测 50% 白压黑底得 `128` 而非 sRGB 的 `~188`。`enable_font_gamma` 只管字形。接线 winsrv 必须自己补编码，否则整个桌面偏暗。
+3. **`render()` 不可多核并发调用** —— `KT_THREAD_LOCAL` 展开为 `static`（内核未建 TLS），线程池被 `NEXOS_KT_NO_THREADS` 关掉。接线时必须由合成器单线程持有。
+
+**布局扩容（体积 text ~128.7 KiB + bss ~6.8 KiB）：**
+- `SFS_LBA` 7808→**8320**（窗口 5760→6272 扇区 = 3,211,264 B）；`boot32_min.cpp KERNEL64_SECTORS` 5760→**6272**（须 128 倍数）；`tools/make_gpt_uefi.py SFS_LBA` 同步。
+- `LINUX_SFS_LBA` 25728→**27136**（SFS 17,808 扇区，槽位被吃掉 512 扇区；内核不硬编码该 LBA，只改 Makefile）。
+- `HEAP_START` 0x820000→**0x840000** + `HEAP_SIZE` 0xFE0000→**0xFC0000**（实测 `__bss_end=0x8313B0`，超旧值 70,576 B；等量平移，HEAP_END 仍 0x1800000）；`linker64.ld` ASSERT 同步 0x840000。
+
+**验收：** `make check-k64` clean（undefined 0）；`python3 tools/test_kernetile.py build/os_v2.img` → **`kt selftest 9 passed, 0 failed`**。关键结果：`frame1 dirty tiles = 16` / **`frame2 dirty tiles = 0`**（图元不变零重绘 —— 移植的核心收益）/ `frame3 = 6 (of 16)`（1px 移动只重绘子集）；`px(2,2)=255,0,0` 角落红、`px(32,32)=0,0,255` 中心蓝、`px(17,17)=255,0,0` 证明圆角走真 SDF。镜像 `build/os_v2.img` 31,849,472 B sha256 `760963dd…`，已同步 webemu。
+
+**真实完成度（诚实）：** **只是「换了一支画笔」，不是新 UI 架构。** 光栅器 + 分箱 + 脏瓦片追踪已跑通并实测有效，但：未接线进 winsrv 合成器（现有桌面仍走 `gfx_draw.inc` 路径，present 218-300ms/帧的老问题未解决）；KTUI 控件层（45 控件 / 布局引擎 / 响应式绑定）完全没搬；无文本图集接线（内核有 FreeType+HarfBuzz 但没写 `IFontEngine`）；多线程 Work Stealing 调度被关掉。
+
+**占用：** `third_party/kernetile/**`、`.attic64/kt_glue.cpp`、`Makefile`、`kernel64.cpp`、`linker64.ld`、`boot32_min.cpp`、`tools/make_gpt_uefi.py`、`tools/{fetch_kernetile,try_kernetile,try_kt_glue,probe_std_headers}.sh`、`tools/{patch_kernetile,test_kernetile}.py`。探针产物在 `build/ktprobe/`（可清理）。
+
+**状态：** ✅ 移植完成 + 构建门禁绿 + 实机像素级自测 PASS；⚠️ 未接线 winsrv，功能边界见上。
+
+---
+
+## M-068 · KTUI 分层落地 + 8 控件层（2026-12-19，主智能体，已验）
+
+**需求：** "把 KTUI 框架拆成几层，先做控件层"。用户拍板：8 控件一次到位 / 同步搬 theme / 内核态。
+
+**分层（依赖单向自上而下）：** L6 `.attic64/ktui_glue.cpp` → L5 `include/ktui/widgets/`（8 控件）→ L4 `theme/`+`layout/` → L3 `tree/` → L2 `paint/` → L1 `core/`+`pal/` → L0 `third_party/kernetile/`（M-067 光栅器）。完整说明见 **`docs/KTUI_LAYERS.md`**。
+
+**关键决策：** 上游 8 控件传递拖进 30 个头（gesture 67KB、keyboard 51KB、animation/binding/a11y/material），且依赖 `std::string`/`shared_ptr`/全局 new；GCC16 freestanding 阻断 `<string>/<vector>/<cmath>`，内核没有全局 operator new/delete。因此**底座忠实复制、上层按 KTUI 层契约写 freestanding 原生实现**：`ktui::String`（SSO 96B）、上游 `Fn<Sig>`、侵入式树所有权、`IFontEngine` 适配器。
+
+**8 控件：** label / button / vstack / hstack / textbox / checkbox / toggle_switch / slider，每个都有 data / style / logic 三段 + measure/paint/输入处理 + 链式 DSL。
+
+**踩坑：**
+1. `RenderBox::layout_tree()` 曾调 `clear_dirty()` 连 paint 脏位一起清 → 首帧一个图元都不发（自测 5 个 FAIL 里的 2 个）。改为只清 layout 脏位。
+2. `linear_to_srgb` 用 `__builtin_powf` 引入 `powf` 未定义符号（内核不链 libm）→ 换 64 段 LUT。
+3. 虚析构引入 sized delete `_ZdlPvm` → glue 层补全局 `operator delete`。
+4. `.bss` 端点涨到 `0x841950` → `HEAP_START` 0x840000→**0x844000**、`HEAP_SIZE` 0xFC0000→**0xFBE000**（HEAP_END 仍 0x1800000）；`linker64.ld` ASSERT 同步。SFS_LBA / KERNEL64_SECTORS 本轮未动。
+
+**验收：** `make check-k64` clean；`kernel64.bin` 3,104,128 / 3,145,728 B（余 81 扇区）；`python3 tools/test_ktui.py build/os_v2.img` → **17 passed, 0 failed, RESULT: PASS**；shell 入口 `ktui [selftest|status]`。镜像 31,849,472 B sha256 `37222bad…`，已同步 webemu（两边 sha 一致）。
+
+**真实完成度（诚实）：** 控件层本身可跑，但**未接线 winsrv**（桌面仍走 `gfx_draw.inc`）；`ttf_render` 没有 alpha-mask 出口 → `draw_text` 只画半透明占用带，不是真字形；布局是简单流式而非上游 `flex_engine`；单线程；无动画/绑定/a11y。下一层就是把图元接到合成器帧泵 + 给字体引擎补 mask 出口。
+
+**占用：** `third_party/ktui/**`、`docs/KTUI_LAYERS.md`、`.attic64/ktui_glue.cpp`、`Makefile`、`kernel64.cpp`、`linker64.ld`、`tools/{fetch_ktui,try_ktui,ktui_need,ktui_closure}.sh/py`、`tools/test_ktui.py`。
+
+**状态：** ✅ 分层完成 + 门禁绿 + 实机 17/17 PASS；⚠️ 未接线 winsrv，边界见上。
+
+---
+
+## M-069 · KTUI L7 合成器桥接（2026-12-19，主智能体，已验）
+
+**需求：** "下一层" —— 把 M-068 的控件图元真正接进桌面帧泵。
+
+**交付：**
+1. `ttf_render.c/.h` 新增 `ttf_raster_mask()`（8bpp alpha-mask，复用 LRU + 严格裁剪）；
+   `NexosFontEngine::rasterize_utf8` 不再是空桩。
+2. `.attic64/ktui_compositor.cpp`（L7）：图元 → TileBinner → DirtyTracker →
+   CpuTileRasterizer → **只按脏瓦片**把 RGBA8 合成回 0x00RRGGBB surface；
+   字形用 `TextRun` 记录，合成阶段由 ttf_render 写真字形覆盖。
+3. `gui_legacy.cpp::render_all()` present 前 weak 调 `ktui_comp_overlay()`；
+   `ktui comp-[selftest|status|demo]`。
+
+**核心收益实机验证：** frame1 dirty=6、frame2 dirty=**0**、frame3 dirty=2（of 48）——
+图元不变零重绘，一个控件翻转只重绘 2/48 瓦片。`test_ktui_comp.py` → **6 passed, 0 failed, PASS**。
+
+**踩坑：** ① `extern "C"` weak 声明必须在 namespace scope；② 静态测试 surface +48KB bss
+顶爆 HEAP_START → 改 kt_alloc；③ `layout_tree/paint_tree` 在 `RenderBox` 不在 `RenderNode`；
+④ C++ 声明 `memcpy(void*,const void*,unsigned)` 与 `<cstring>` 的 size_t 版本冲突 → 删自声明。
+
+**边界（诚实）：** headless 下 font=NOT INIT，真字形路径未在像素级断言；demo 只展示不交互；
+**桌面主体仍走 gfx_draw.inc 全屏重绘，present 218–300ms 老问题未解**。下一层是输入路由 +
+字形 atlas 化 + 桌面主体迁移。
+
+**占用：** `.attic64/ktui_compositor.cpp`、`ttf_render.c/.h`、`.attic64/ktui_glue.cpp`、
+`third_party/ktui/include/ktui/paint/paint_context.hpp`、`src/gui/gui_legacy.cpp`、`Makefile`、
+`tools/test_ktui_comp.py`、`docs/KTUI_LAYERS.md` §5/§6。
+
+**状态：** ✅ 门禁绿 + 实机 6/6 PASS；⚠️ 叠加式接线，未替换桌面主体。

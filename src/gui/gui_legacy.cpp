@@ -19,6 +19,12 @@ extern "C" void mforms_set_window_slot(int win, int slot);
 
 extern "C" void gui_build_marker(void);
 
+// L7 KTUI compositor overlay (M-069).  Weak on purpose: the 32-bit build and
+// any headless configuration link without it, and the call site simply no-ops
+// when the symbol is absent.
+extern "C" int ktui_comp_overlay(void*, int, int, int*)
+    __attribute__((weak));
+
 #if defined(__x86_64__)
 #  define SERIAL_LINKAGE   /* external: gfx_ime.cpp (64-bit) calls these */
 #else
@@ -238,7 +244,11 @@ static bool g_lgb_inited = false;
 static void lg_ensure_init(void) {
     if (g_lgb_inited) return;
     lg_init();
-    lgb_use_vmm_if_available();   // on bare metal w/ VT-x/AMD-V, switch to VMM
+    /* Default backend: the proven VNC/smoke VMM.  The native sliced-SVM
+     * terminal is selected explicitly (see gui_open_linux_guest_window),
+     * because that path is still broken -- see the LX_REAL_WINDOW note in
+     * kernel64.cpp. */
+    lgb_use_vmm_if_available();
     g_lgb_inited = true;
 }
 
@@ -662,7 +672,7 @@ static bool bga_detect(void) {
 static bool g_bga_available = false;  // true if Bochs VBE ports detected
 
 // =====================================================================
-//  Pinyin IME (涓枃杈撳叆娉?
+//  Pinyin IME (中文杈撳叆娉?
 //  Global state bound to the active Terminal window. Typing a-z composes
 //  pinyin; digits pick a candidate; space picks #1; ESC cancels.
 // =====================================================================
@@ -678,7 +688,7 @@ static int    g_ime_len = 0;
 static bool   g_ime_active = false;
 static int    g_ime_cands[9];       // candidate unicode codepoints
 static int    g_ime_cand_count = 0;
-static bool   g_ime_cn = false;     // language mode: true=涓枃, false=鑻辨枃
+static bool   g_ime_cn = false;     // language mode: true=中文, false=鑻辨枃
 
 static void ime_reset(){
     g_ime_len = 0;
@@ -1793,10 +1803,14 @@ typedef struct WinsrvRect { int x, y, w, h; } WinsrvRect;
 int  winsrv_composite(uint32_t* backbuffer, int fbw, int fbh, WinsrvRect* out);
 int  winsrv_hit(int x, int y);
 void winsrv_mouse(int x, int y, int down);
+void winsrv_mouse_button(int x, int y, int down, int right);  // P2f
 int  winsrv_motion(int x, int y, int left);
 int  winsrv_key(char ch);
 int  winsrv_focused(void);
 int  winsrv_drag_active(void);
+int  winsrv_drag_live(void);              // M-063: a ghost is on screen
+int  winsrv_desktop_get(void);           // P2e
+int  winsrv_desktop_set(int idx);        // P2e
 }
 
 // ---- Ring-3 desktop shell (P2c) --------------------------------------
@@ -1810,6 +1824,7 @@ int  winsrv_drag_active(void);
 extern "C" {
 int  g_shell_desktop = 0;             // P2c: ring-3 shell owns the desktop
 void pkg_shell_tick(void);            // one shell tick per frame
+int  pkg_frame_hold(void);            // M-064: a package asked for frames
 }
 // Framebuffer size for the package ABI (NexSysStat.screen_w/h).  Defined
 // AFTER g_wm below (the getters read its Graphics descriptor).
@@ -6384,16 +6399,10 @@ struct Win11Desktop {
             cursor.saved_valid = false;
         }
 
-        // Drive the WSL2-style Linux Guest lifecycle (VM boot, connect, frame
-        // ingest) from the GUI tick via the backend-agnostic bridge.  Only tick
-        // while a Linux window is actually open: at boot (no session) the extra
-        // per-frame serial/network poll races the vmsvga scanout and blanks the
-        // screen on VirtualBox.  The state machine is non-blocking, so ticking
-        // only when active is still correct.
-        if (lg_active()) {
-            lg_ensure_init();
-            lg_poll(tS);
-        }
+        // The Linux window backend is pumped from animate_frame() on EVERY
+        // GUI loop pass.  Rendering only on damage means render_all() can go
+        // minutes without running on a settled desktop; pumping here made the
+        // guest look frozen.  Keep this frame path free of VMM work.
         // DIAG markers moved to AFTER the managed (C#) paint (see cyan/
         // yellow/magenta below) so they survive on screen -- the managed
         // desktop fills the whole framebuffer and would otherwise erase a
@@ -7037,18 +7046,30 @@ struct Win11Desktop {
         // restored a stale patch over the new highlight and then snapshotted
         // it.  Erasing at frame start removes the need for the guess entirely.
         // ---- drag ghost: the dragged item follows the pointer ---------
+        //  M-063: ICON ONLY.  This used to draw the item's NAME on an accent
+        //  plate: a 12 px label riding on the pointer is unreadable, and it
+        //  paints the name of the dragged thing over whatever window it
+        //  crosses.  Same page shape the kernel's package ghost uses
+        //  (winsrv_composite), so desktop drags and window drags look alike.
         if (g_ghost_on && g_ghost_name[0]) {
-            int gw = 16, gh2 = g_font_h + 10;
-            for (const char* p = g_ghost_name; *p; p++) gw += g_font_w;
-            int gx = mouse_x + 14, gy = mouse_y + 10;
-            if (gx + gw > gfx.width)   gx = gfx.width - gw - 2;
-            if (gy + gh2 > gfx.height) gy = gfx.height - gh2 - 2;
+            int gx = mouse_x + 12, gy = mouse_y + 8;
+            if (gx + 36 > gfx.width)  gx = gfx.width - 38;
+            if (gy + 42 > gfx.height) gy = gfx.height - 44;
             if (gx < 0) gx = 0;
             if (gy < 0) gy = 0;
-            gfx.fill_rect(gx + 2, gy + 2, gw, gh2, 0x00101010);   // shadow
-            gfx.fill_rect(gx, gy, gw, gh2, 0x002A6DB0);           // accent plate
-            gfx.draw_text_transparent(gx + 8, gy + 5, g_ghost_name, 0x00FFFFFF);
-            dirty_add(gx, gy, gw, gh2);
+            gfx.fill_rect(gx + 2, gy + 2, 22, 28, 0x000E1620);   // shadow
+            gfx.fill_rect(gx, gy, 22, 28, 0x00E8EEF7);           // page
+            gfx.fill_rect(gx, gy, 22, 1, 0x008FA2BA);            // border
+            gfx.fill_rect(gx, gy + 27, 22, 1, 0x008FA2BA);
+            gfx.fill_rect(gx, gy, 1, 28, 0x008FA2BA);
+            gfx.fill_rect(gx + 21, gy, 1, 28, 0x008FA2BA);
+            gfx.fill_rect(gx + 4, gy + 11, 12, 1, 0x009AAAC0);   // ruled lines
+            gfx.fill_rect(gx + 4, gy + 15, 12, 1, 0x009AAAC0);
+            gfx.fill_rect(gx + 4, gy + 19, 12, 1, 0x009AAAC0);
+            gfx.fill_rect(gx + 16, gy + 22, 9, 9, 0x002F7BE0);   // copy badge
+            gfx.fill_rect(gx + 18, gy + 26, 5, 1, 0x00FFFFFF);
+            gfx.fill_rect(gx + 20, gy + 24, 1, 5, 0x00FFFFFF);
+            dirty_add(gx, gy, 36, 42);
         }
 
         // ---- Package windows (winsrv): composited ABOVE the legacy layers.
@@ -7085,6 +7106,17 @@ struct Win11Desktop {
         // full-screen flip (cheaper than many small copies).
         // Split `pres` into post-process vs flip so a 32/64 difference (or a
         // before/after optimisation) is attributable to one of them.
+        //
+        // ---- L7 KTUI compositor overlay (M-069) -------------------------
+        // Weak hook, no-op until `ktui demo` attaches a view.  The compositor
+        // owns its own dirty tiles; we only need to tell the flipper which
+        // screen rectangle the overlay landing changed.
+        {
+            int ktd[4] = {0, 0, 0, 0};
+            if (ktui_comp_overlay &&
+                ktui_comp_overlay(gfx.backbuffer, gfx.width, gfx.height, ktd) > 0)
+                dirty_add(ktd[0], ktd[1], ktd[2], ktd[3]);
+        }
         if (g_dirty_valid) {
             int total = 0;
             for (int n = g_dmg_head; n >= 0; n = g_dnode[n].next)
@@ -8235,6 +8267,17 @@ struct Win11Desktop {
     // legacy desktop is active.
     void handle_mouse_down_right() {
         if (!gui_mode) return;
+        // ---- P2f: ring-3 shell owns the desktop surface --------------
+        //  Right clicks are context-menu gestures: deliver them through
+        //  winsrv with c=NEX_MOUSE_RIGHT (root queue for the taskbar /
+        //  wallpaper, window queue for applications).  Never let the
+        //  legacy managed-desktop menu code below see a shell click --
+        //  that would open a menu the ring-3 shell never paints.
+        if (g_shell_desktop) {
+            winsrv_mouse_button(mouse_x, mouse_y, 1, 1);
+            render_all();
+            return;
+        }
         // A right-click outside a Win32 popup menu dismisses it; a right
         // click on an item also chooses it (same as the left button).
         if (w32_popup_hit(mouse_x, mouse_y) >= 0) {
@@ -8852,7 +8895,7 @@ struct Win11Desktop {
         telem_app_launch_start(tk);
         // The Terminal is opened as a managed C# GUI window (just like
         // Notepad/Browser) so it gets the same Chinese-IME support on every
-        // keypress (Shift toggles 涓枃/EN, pinyin commits via mforms_key).
+        // keypress (Shift toggles 中文/EN, pinyin commits via mforms_key).
         // The text-mode shell remains reachable by exiting the GUI (Esc on
         // the desktop); this entry point no longer drops out of the GUI.
 
@@ -9336,7 +9379,7 @@ struct Win11Desktop {
     void gui_toggle_ime() {
         g_ime_cn = !g_ime_cn;
         ime_reset();
-        if (g_ime_cn) serial_puts("[GUI] IME mode -> Chinese (涓枃)\n");
+        if (g_ime_cn) serial_puts("[GUI] IME mode -> Chinese (中文)\n");
         else          serial_puts("[GUI] IME mode -> English (EN)\n");
         if (gui_mode) { g_desk_needs_full = true; render_all(); }
     }
@@ -9826,6 +9869,19 @@ struct Win11Desktop {
 //  C interface for kernel integration
 // =====================================================================
 static Win11Desktop g_wm;
+
+// Called from nexos_lx_guest_request() when LX_REAL_WINDOW is enabled.
+// Opens the SAME APP_LINUX_GUEST window the legacy shell has always used, so
+// it is draggable/minimisable/closable and composited like any other window.
+// Experimental: the native sliced-SVM backend it selects still does not paint
+// or advance reliably (see the LX_REAL_WINDOW note in kernel64.cpp), which is
+// why the desktop icon currently takes the full-screen text path instead.
+extern "C" void gui_open_linux_guest_window(void) {
+    if (!g_wm.gfx.initialized) return;
+    if (!g_lgb_inited) { lg_init(); g_lgb_inited = true; }
+    lgb_use_native_linux_window();      // the real Kali guest, sliced
+    g_wm.launch_app(APP_LINUX_GUEST);
+}
 
 // P2c: framebuffer size for NexSysStat (see the forward decl above).
 extern "C" int gui_screen_w(void){ return g_wm.gfx.initialized ? (int)g_wm.gfx.width  : 0; }
@@ -11352,6 +11408,15 @@ int gui_handle_key(char ch) {
     return g_wm.handle_key(ch) ? 1 : 0;
 }
 
+// P2e: Ctrl+1..4 arrive as a dedicated KbdEvent (not a printable char),
+// so the switch is done here, in the GUI layer that owns render_all().
+// winsrv hides windows outside the active desktop; the forced full root
+// damage in winsrv_desktop_set() makes the next composite clean.
+extern "C" void gui_desktop_switch(int idx) {
+    if (winsrv_desktop_set(idx) < 0) return;
+    g_wm.render_all();
+}
+
 void gui_handle_ctrl(int code) {
     g_wm.handle_ctrl(code);
 }
@@ -11460,6 +11525,36 @@ void gui_tick(void) {
         if ((uint32_t)(dpnow - last_drag_paint_ms) >= 15u) {
             last_drag_paint_ms = dpnow;
             g_drag_repaint_pending = false;
+            g_wm.render_all();
+        }
+    }
+    // ---- M-063: keep the frame pump alive while a drag ghost is up ------
+    //  The repaint policy below is "an idle desktop costs ZERO repaints".
+    //  That is right for a desktop, and wrong for a ghost that follows the
+    //  pointer: without a frame the icon is drawn once and then FREEZES in
+    //  place (and the frame after the release never presents the erased
+    //  corner).  winsrv_drag_live() is true while the gesture has a ghost
+    //  on screen and for the single erase frame after it ends.
+    if (winsrv_drag_live()) {
+        static uint32_t last_ghost_paint_ms = 0;
+        uint32_t gnow = g_wm.tick_ms_now();
+        if ((uint32_t)(gnow - last_ghost_paint_ms) >= 16u) {
+            last_ghost_paint_ms = gnow;
+            g_wm.render_all();
+        }
+    }
+    // ---- M-064: keep the frame pump alive while a package plays media ----
+    //  Same reasoning as the drag ghost above: the repaint policy is "an idle
+    //  desktop costs ZERO repaints", and a resident package is only ticked
+    //  from inside a frame -- so an idle desktop ticks it about twice a
+    //  second.  Measured, that was the reason a 10 fps clip crawled and the
+    //  audio ring ran dry.  A package asks for continuous frames through
+    //  NEX_SYS_FRAME_HOLD; the request dies with the process.
+    if (pkg_frame_hold()) {
+        static uint32_t last_media_paint_ms = 0;
+        uint32_t mno = g_wm.tick_ms_now();
+        if ((uint32_t)(mno - last_media_paint_ms) >= 16u) {
+            last_media_paint_ms = mno;
             g_wm.render_all();
         }
     }
@@ -11578,6 +11673,13 @@ void gui_tick(void) {
 
 void gui_animate_frame(void) {
     if (!g_wm.gui_mode) return;
+    /* A settled desktop does NOT call render_all(), so pumping the Linux
+     * window from there starves the guest.  This runs on every event-loop
+     * pass; the backend's slice is short and returns IF to the GUI. */
+    if (lg_active()) {
+        lg_ensure_init();
+        lg_poll(g_wm.tick_ms_now());
+    }
     g_wm.animate_frame();
 }
 
@@ -12249,6 +12351,104 @@ static int fb_off_y = 0;
 // the only thing that should be visible.  Cleared when the guest returns.
 static bool fb_console_guest_owns = false;
 
+// ---- Linux terminal "window frame" ------------------------------------
+// The guest still owns the whole display (VMRUN freezes the compositor, so a
+// real winsrv window cannot stay live), but we dress its console as an
+// application WINDOW: an acrylic desktop backdrop, a rounded glass frame,
+// a title bar and a soft shadow.  The 80x25 text grid is laid out INSIDE the
+// client rect, so typing and output all happen "in the window".  Interaction
+// focus (input, close hint) is in the title bar.
+struct FbTermWindow { int x, y, w, h, title_h, r; };
+static FbTermWindow fb_term_win = { 0, 0, 0, 0, 40, 28 };
+
+// Blend src over dst with 0..255 alpha, integer-only (0x00RRGGBB).
+static uint32_t fb_mix(uint32_t dst, uint32_t src, int a) {
+    if (a <= 0) return dst;
+    if (a >= 255) return src;
+    int dr = (int)((dst >> 16) & 0xFF), dg = (int)((dst >> 8) & 0xFF), db = (int)(dst & 0xFF);
+    int sr = (int)((src >> 16) & 0xFF), sg = (int)((src >> 8) & 0xFF), sb = (int)(src & 0xFF);
+    int r = dr + ((sr - dr) * a) / 255;
+    int g = dg + ((sg - dg) * a) / 255;
+    int b = db + ((sb - db) * a) / 255;
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+// Rounded rectangle fill on the LFB.  The interior rows go through the fast
+// fb_fill_cell path; the two EDGE pixels of every row are blended with the
+// already-painted pixels so the arc gets a one-pixel anti-aliased rim.
+//
+// The old version inset whole rows by an integer amount, which quantises the
+// arc to a staircase: at r=18 on a 1049px-wide window that read as a filed
+// rectangle, not a rounded corner.  Fixed-point inset (1/16 px) plus edge
+// blending costs two extra pixel reads per row and removes the jaggies.
+static void fb_fill_cell(int x0, int y0, int w, int h, uint32_t color); // fwd decl
+static void fb_put_pixel(int x, int y, uint32_t color);                 // fwd decl
+static uint32_t fb_get_pixel(int x, int y);                             // fwd decl
+// Horizontal inset (1/16 px) for a corner row at vertical distance dy from
+// the corner centre of a circle of radius r.  dy = r is the outer edge,
+// dy = 0 the centre line.
+static int fb_inset16(int r, int dy){
+    if (dy <= 0) return 0;
+    if (dy >= r) return r << 4;
+    int radicand = (r * r - dy * dy) << 8;   // sqrt()*16
+    int lo = 0, hi = r << 4;
+    while (lo < hi){
+        int mid = (lo + hi + 1) >> 1;
+        if (mid * mid <= radicand) lo = mid; else hi = mid - 1;
+    }
+    return (r << 4) - lo;
+}
+
+// Rounded rectangle with a SELECTABLE corner set: bit 1 = top-left,
+// 2 = top-right, 4 = bottom-right, 8 = bottom-left.  The title bar needs
+// only its top corners rounded -- squaring the bottom ones is what makes it
+// meet the client area flush instead of showing a crescent of body colour.
+static void fb_round_fill_c(int x, int y, int w, int h, int r,
+                            uint32_t color, int corners){
+    if (w <= 0 || h <= 0) return;
+    if (r > w / 2) r = w / 2;
+    /* Top and bottom arcs only collide when BOTH are requested; a
+     * top-only fill (the title bar) may use a radius up to the full height,
+     * otherwise r gets clamped to h/2 and the bar's arc stops matching the
+     * window's own. */
+    int max_h = ((corners & 3) && (corners & 12)) ? h / 2 : h;
+    if (r > max_h) r = max_h;
+    int right = x + w - 1;
+    for (int yy = 0; yy < h; yy++){
+        int py = y + yy;
+        int from_top = r - yy;                  // dy while inside the top arcs
+        int from_bot = r - (h - 1 - yy);        // dy while inside the bottom arcs
+        int iL = 0, iR = 0;
+        if (yy < r){
+            if (corners & 1) iL = fb_inset16(r, from_top);
+            if (corners & 2) iR = fb_inset16(r, from_top);
+        } else if (yy >= h - r){
+            if (corners & 8) iL = fb_inset16(r, from_bot);
+            if (corners & 4) iR = fb_inset16(r, from_bot);
+        }
+        int aL = 255 - (iL & 15) * 16;
+        int aR = 255 - (iR & 15) * 16;
+        if (aL < 0) aL = 0;
+        if (aR < 0) aR = 0;
+        int x0 = x + (iL >> 4);
+        int x1 = right - (iR >> 4);
+        if (x1 < x0) continue;
+        if (x1 == x0){
+            int a = aL < aR ? aL : aR;
+            fb_put_pixel(x0, py, fb_mix(fb_get_pixel(x0, py), color, a));
+        } else {
+            if (x1 - x0 >= 2) fb_fill_cell(x0 + 1, py, x1 - x0 - 1, 1, color);
+            fb_put_pixel(x0, py, fb_mix(fb_get_pixel(x0, py), color, aL));
+            fb_put_pixel(x1, py, fb_mix(fb_get_pixel(x1, py), color, aR));
+        }
+    }
+}
+
+static void fb_round_fill(int x, int y, int w, int h, int r, uint32_t color){
+    fb_round_fill_c(x, y, w, h, r, color, 15);
+}
+
+
 // ---- Cell geometry ---------------------------------------------------
 // The console keeps the 80x25 character grid (VGA_MEMORY, the software
 // cursor and the mouse selection are all keyed on it), but the PIXEL size of
@@ -12260,6 +12460,7 @@ static bool fb_console_guest_owns = false;
 static int fb_cell_w  = 8;
 static int fb_cell_h  = 16;
 static int fb_term_px = 0;
+
 // ---- Dirty-cell rendering state --------------------------------------
 // The classic fbcon repainted the WHOLE screen (clear LFB + all 80x25 cells)
 // on every term.render(), which made the terminal visibly flicker.  We now
@@ -12285,6 +12486,28 @@ static void fb_put_pixel(int x, int y, uint32_t color) {
         uint16_t b5 = (color >> 3)  & 0x1F;
         ((volatile uint16_t*)pixel)[x] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
     }
+}
+
+// Read one pixel back as 0x00RRGGBB.  Only the rounded-corner edge pixels use
+// this (two per row), so the branchy widening below is not on a hot path.
+static uint32_t fb_get_pixel(int x, int y) {
+    if (x < 0 || x >= (int)fb_width || y < 0 || y >= (int)fb_height) return 0;
+    volatile uint8_t* pixel = (volatile uint8_t*)fb_lfb + (uint32_t)y * fb_pitch;
+    if (fb_bpp == 32) {
+        return ((volatile uint32_t*)pixel)[x] & 0x00FFFFFFu;
+    } else if (fb_bpp == 24) {
+        // fb_put_pixel writes B,G,R in that order.
+        return (uint32_t)pixel[x * 3]
+             | ((uint32_t)pixel[x * 3 + 1] << 8)
+             | ((uint32_t)pixel[x * 3 + 2] << 16);
+    } else if (fb_bpp == 16) {
+        uint16_t v = ((volatile uint16_t*)pixel)[x];
+        uint32_t r5 = (v >> 11) & 0x1F;
+        uint32_t g6 = (v >> 5)  & 0x3F;
+        uint32_t b5 = v & 0x1F;
+        return (r5 << 19) | (g6 << 10) | (b5 << 3);
+    }
+    return 0;
 }
 
 // Fill one cell rectangle.  The 32bpp path is the one that matters (every VBE
@@ -12400,10 +12623,36 @@ static void fb_draw_cell(int row, int col, uint16_t entry, bool invert) {
 // cell: 1280x720 gives 16x28 cells, which is 2x the classic 8x16 cell in both
 // directions and fills the screen instead of leaving a 640x400 island.
 static int fb_console_layout(void) {
+    // Compute the terminal's cell size from its AVAILABLE rect.  In guest
+    // "window" mode the rect is the window client area; otherwise the full
+    // screen (classic behaviour).
+    int avail_w = (int)fb_width, avail_h = (int)fb_height;
+    int avail_x = 0, avail_y = 0;
+    if (fb_console_guest_owns && fb_width >= 800 && fb_height >= 480){
+        int ww = (int)fb_width * 82 / 100;
+        int wh = (int)fb_height * 86 / 100;
+        int wx = ((int)fb_width - ww) / 2;
+        int wy = ((int)fb_height - wh) / 2;
+        fb_term_win.x = wx;
+        fb_term_win.y = wy;
+        fb_term_win.w = ww;
+        fb_term_win.h = wh;
+        fb_term_win.title_h = 40;
+        fb_term_win.r = 28;
+        // Client padding must be at least the corner radius: the 80x25 grid is
+        // centred inside the client rect, and a pad smaller than r lets the
+        // black text area bite into the rounded corners (it did at pad=14 with
+        // r=18, and the rectangle's hard corners read as "not rounded").
+        int pad = fb_term_win.r;
+        avail_x = wx + pad;
+        avail_y = wy + fb_term_win.title_h + pad;
+        avail_w = ww - pad * 2;
+        avail_h = wh - fb_term_win.title_h - pad * 2;
+    }
     int cw = 8, ch = 16, px = 0;
-    if (vec_ready() && fb_width >= 640 && fb_height >= 400) {
-        cw = (int)fb_width / 80;
-        ch = (int)fb_height / 25;
+    if (vec_ready() && avail_w >= 640 && avail_h >= 400) {
+        cw = avail_w / 80;
+        ch = avail_h / 25;
         if (cw < 8) cw = 8;
         if (ch < 16) ch = 16;
         px = (ch * 5) / 7;             // em box leaves room for the descender
@@ -12415,8 +12664,8 @@ static int fb_console_layout(void) {
     fb_cell_h = ch;
     fb_term_px = px;
     int tw = cw * 80, th = ch * 25;
-    int ox = ((int)fb_width - tw) / 2;
-    int oy = ((int)fb_height - th) / 2;
+    int ox = avail_x + (avail_w - tw) / 2;
+    int oy = avail_y + (avail_h - th) / 2;
     fb_off_x = ox > 0 ? ox : 0;
     fb_off_y = oy > 0 ? oy : 0;
     return changed;
@@ -12510,6 +12759,98 @@ extern "C" void fb_console_render(void) {
     }
 }
 
+// Draw a glyph string onto the LFB with alpha, at an arbitrary pixel spot.
+// Used for the guest window's title bar; reuses the same vector engine as the
+// console cells so the two share one look.
+static void fb_text_xy(int x, int y, const char* s, int px, uint32_t color){
+    if (!vec_ready() || !s) return;
+    int cx = x;
+    for (const char* p = s; *p; p++){
+        int w = 0, h = 0, xo = 0, yo = 0;
+        const uint8_t* g = vec_glyph(*p, px, &w, &h, &xo, &yo);
+        int adv = vec_advance(*p, px);
+        if (adv <= 0) adv = (px * 3) / 5;
+        if (g && w > 0 && h > 0){
+            int fr = (int)((color >> 16) & 0xFF);
+            int fg = (int)((color >> 8) & 0xFF);
+            int fb = (int)(color & 0xFF);
+            for (int ry = 0; ry < h; ry++){
+                int py = y + yo + ry;
+                if (py < 0 || py >= (int)fb_height) continue;
+                const uint8_t* src = g + ry * w;
+                if (fb_bpp == 32){
+                    volatile uint32_t* d = (volatile uint32_t*)
+                        ((volatile uint8_t*)fb_lfb + (uint32_t)py * fb_pitch);
+                    for (int rx = 0; rx < w; rx++){
+                        int px2 = cx + xo + rx;
+                        if (px2 < 0 || px2 >= (int)fb_width) continue;
+                        int a = src[rx];
+                        if (a == 0) continue;
+                        if (a >= 250){ d[px2] = color; continue; }
+                        uint32_t dst = d[px2];
+                        int br = (int)((dst >> 16) & 0xFF);
+                        int bg = (int)((dst >> 8) & 0xFF);
+                        int bb = (int)(dst & 0xFF);
+                        int r = (fr * a + br * (255 - a)) / 255;
+                        int gg = (fg * a + bg * (255 - a)) / 255;
+                        int b = (fb * a + bb * (255 - a)) / 255;
+                        d[px2] = (uint32_t)((r << 16) | (gg << 8) | b);
+                    }
+                } else {
+                    for (int rx = 0; rx < w; rx++){
+                        int a = src[rx];
+                        if (a > 0) fb_put_pixel(cx + xo + rx, py, color);
+                    }
+                }
+            }
+        }
+        cx += adv;
+    }
+}
+
+// Paint the acrylic window frame that hosts the guest console.  Called once
+// from fb_console_clear() on the first guest frame; dirty-cell repaints after
+// that only touch character cells inside the client rect, so the chrome stays.
+static void fb_paint_guest_window_frame(void){
+    FbTermWindow& W = fb_term_win;
+    if (W.w <= 0 || W.h <= 0) return;
+    // Desktop backdrop: vertical gradient (mirrors the ring-3 desktop shell).
+    for (int y = 0; y < (int)fb_height; y++){
+        int t = y * 255 / (fb_height > 1 ? (int)fb_height - 1 : 1);
+        int r = 0x1B - (0x1B - 0x0B) * t / 255;
+        int g = 0x2A - (0x2A - 0x12) * t / 255;
+        int b = 0x41 - (0x41 - 0x20) * t / 255;
+        fb_fill_cell(0, y, (int)fb_width, 1,
+                     (uint32_t)((r << 16) | (g << 8) | b));
+    }
+    // Soft drop shadow: outer rings use a larger radius so the shadow hugs the
+    // window's own arc instead of sticking out at the corners.
+    for (int s = 10; s >= 2; s -= 2){
+        fb_round_fill(W.x + 4, W.y + s, W.w, W.h, W.r + 2, 0x04070Cu);
+    }
+    // Glass window body (frosted slate blue).
+    fb_round_fill(W.x, W.y, W.w, W.h, W.r, 0x182234u);
+    // 1px accent rim.
+    fb_round_fill(W.x + 1, W.y + 1, W.w - 2, W.h - 2, W.r - 1, 0x21334Au);
+    fb_round_fill(W.x + 2, W.y + 2, W.w - 4, W.h - 4, W.r - 2, 0x141C2Cu);
+    // Title bar: top corners follow the window arc (r-2, i.e. inset 2px like
+    // the body rim); its bottom edge stays square so it meets the client area
+    // flush.
+    fb_round_fill_c(W.x + 2, W.y + 2, W.w - 4, W.title_h, W.r - 2, 0x243958u, 3);
+    // Accent separator, inset so it cannot run into the corner arcs.
+    fb_fill_cell(W.x + W.r, W.y + W.title_h - 2, W.w - W.r * 2, 2, 0x3FA0FFu);
+    // Traffic-light buttons (r = half of 14 => true circles).
+    fb_round_fill(W.x + 22, W.y + 13, 14, 14, 7, 0xE05260u);
+    fb_round_fill(W.x + 44, W.y + 13, 14, 14, 7, 0xE8B23Au);
+    fb_round_fill(W.x + 66, W.y + 13, 14, 14, 7, 0x5BC98Cu);
+    // Title text and a subtle "window app" hint on the right.
+    int tpx = 18;
+    fb_text_xy(W.x + 94, W.y + 10, "Linux Terminal", tpx, 0xF2F6FAu);
+    int hint_x = W.x + W.w - 300;
+    if (hint_x > W.x + 220)
+        fb_text_xy(hint_x, W.y + 10, "NexOS  VM_GUEST", tpx - 2, 0x8FD0FFu);
+}
+
 extern "C" void fb_console_clear(void) {
     // Never wipe the framebuffer while the GUI is active (see render()).
     if (g_wm.gui_mode && !fb_console_guest_owns) return;
@@ -12541,6 +12882,10 @@ extern "C" void fb_console_clear(void) {
         i += q << 2;
     }
     while (i < total_bytes) p[i++] = 0;
+    // Guest terminal window chrome: paint the acrylic frame over the cleared
+    // LFB so the 80x25 grid (drawn afterwards inside the client rect) reads
+    // as a window application rather than a bare full-screen console.
+    if (fb_console_guest_owns) fb_paint_guest_window_frame();
 }
 
 extern "C" int gui_bga_available(void) {

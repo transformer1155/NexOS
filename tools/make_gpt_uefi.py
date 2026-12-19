@@ -8,18 +8,24 @@ The disk layout (128 MB total):
   LBA 2-33:     GPT partition entry array
   LBA 34-2047:  Unused (gap before kernel64 LBA)
   LBA 2048:     kernel64.bin (raw; matches KERNEL64_LBA in kernel.cpp)
-  LBA 4096:     SFS image  (raw; UEFI also stages SFS in RAM, this is a fallback)
-  LBA 16384+:   ESP partition (FAT16, contains BOOTX64.EFI)
+  LBA 7680:     SFS image  (raw; same LBA as the BIOS image / Makefile SFS_LBA;
+                            UEFI also stages SFS in RAM, this is a fallback)
+  LBA >=20480:  ESP partition (FAT16, contains BOOTX64.EFI) -- the exact start
+                            is max(20480, end of the SFS + 128 KiB, rounded
+                            up to 1 MiB), because the SFS grows with the
+                            volume and used to collide with a fixed ESP.
 
-The raw LBAs deliberately mirror the BIOS image (kernel.cpp:750 KERNEL64_LBA
-2048, Sfs::init probes LBA 3368) so `switch64` and the SFS mount behave the
-same no matter which firmware booted us.
+The raw LBAs deliberately mirror the BIOS image (kernel.cpp SFS_ALT_LBA 7680,
+KERNEL64_LBA 2048) so `switch64` and the SFS mount behave the same no matter
+which firmware booted us.  Sfs::init() has no idea who loaded it.
 
 HISTORY: kernel64.bin used to be written at LBA 400 with the ESP at LBA 1024.
 Once kernel64.bin grew past 400 KiB (>=624 sectors) it silently overwrote both
 the SFS image at LBA 800 and the start of the ESP, so OVMF could no longer
 mount the FAT filesystem and dropped into the EFI Shell.  Keep a generous gap
-in front of the ESP whenever these numbers are touched.
+in front of the ESP whenever these numbers are touched.  The SFS then sat at
+4096 while kernel64 was small; it is now 5395 sectors (ends 7443), which is
+what pushed SFS out to 7680 -- and that is the guard below firing, not a bug.
 
 Usage:
     python3 make_gpt_uefi.py <esp_img> <output> [kernel64] [sfs]
@@ -43,9 +49,23 @@ PART_GUID = b'\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' 
 # Disk layout
 DISK_SECTORS = 262144  # 128 MB
 KERNEL64_LBA = 2048    # same LBA the 32-bit kernel's `switch64` reads from
-SFS_LBA = 4096         # past kernel64 (2048 + ~1600 sectors); the UEFI path also
-                       # stages SFS in RAM (0x0900 handoff) so this raw copy is a fallback
-ESP_LBA_START = 16384  # past kernel64 + SFS (see HISTORY above)
+# SFS_LBA MUST equal the Makefile's SFS_LBA (8320), because Sfs::init() probes
+# that hard-coded LBA no matter which boot path brought us here.  It used to be
+# 4096 here when kernel64 was ~1600 sectors; the 64-bit kernel has since grown
+# past 5395 sectors, then to 5760 (M-066 hw/security modules), and now to 6272
+# (M-067 KerneTile CPU rasterizer, +120.6 KiB text).  Two different SFS offsets
+# for the same filesystem is not a thing you can debug.
+SFS_LBA = 8320         # == Makefile SFS_LBA; the UEFI path *also* RAM-stages
+                       # SFS (0x0900 handoff), so this raw copy is a fallback
+ESP_LBA_START = 20480  # FLOOR, not the final answer: the ESP is placed at
+                       # max(this, past the end of the SFS + a 128 KiB gap).
+                       # It used to be a flat "past a 12487-sector SFS", which
+                       # broke the moment the volume grew (demo.nv2 + the
+                       # player package pushed the SFS to 13774 sectors, i.e.
+                       # past LBA 20480) -- see compute_esp_lba_start().
+ESP_GAP_SECTORS = 256  # 128 KiB of slack between the SFS tail and the ESP
+ESP_ALIGN_SECTORS = 2048  # 1 MiB alignment (flash-media friendly, and it
+                          # keeps the start LBA a round number in logs)
 
 
 def create_protective_mbr():
@@ -114,6 +134,23 @@ def create_gpt_header(partitions_lba, parts_bytes):
     struct.pack_into('<I', hdr, 16, hdr_crc)
 
     return bytes(hdr)
+
+
+def compute_esp_lba_start(sfs_bytes):
+    """Where the ESP can actually go, given this boot's SFS image.
+
+    The SFS copy lives at the fixed LBA 7680 (the kernel probes that number),
+    so the ESP has to start after it.  Hard-coding the ESP start means every
+    time the volume grows the two collide -- and the failure mode is a boot
+    into the EFI Shell, not a clear error.  Deriving it keeps the layout valid
+    for any SFS size while still rounding to a boundary.
+    """
+    if not sfs_bytes:
+        return ESP_LBA_START
+    sfs_sectors = (sfs_bytes + SECTOR_SIZE - 1) // SECTOR_SIZE
+    need = SFS_LBA + sfs_sectors + ESP_GAP_SECTORS
+    need = (need + ESP_ALIGN_SECTORS - 1) & ~(ESP_ALIGN_SECTORS - 1)
+    return max(ESP_LBA_START, need)
 
 
 def create_gpt_partitions(esp_lba_start, esp_lba_size):
@@ -187,6 +224,20 @@ def main():
     esp_lba_size = (esp_lba_size + 7) & ~7
     print(f"[GPT] ESP image: {len(esp_data)} bytes = {esp_lba_size} sectors")
 
+    # The ESP may have to move: the SFS copy at LBA 7680 grows with the volume.
+    sfs_bytes = 0
+    if sfs_path and os.path.exists(sfs_path):
+        sfs_bytes = os.path.getsize(sfs_path)
+    esp_lba_start = compute_esp_lba_start(sfs_bytes)
+    if esp_lba_start != ESP_LBA_START:
+        print(f"[GPT] ESP moved out to LBA {esp_lba_start} "
+              f"(SFS is {sfs_bytes} bytes at LBA {SFS_LBA})")
+    # Physical sanity: the ESP must still fit on the disk.
+    if esp_lba_start + esp_lba_size > DISK_SECTORS - 1 - GPT_ENTRIES:
+        print(f"ERROR: ESP ({esp_lba_size} sectors at LBA {esp_lba_start}) "
+              f"does not fit in a {DISK_SECTORS}-sector disk.")
+        sys.exit(1)
+
     # Create disk image
     disk_size = DISK_SECTORS * SECTOR_SIZE
     disk = bytearray(disk_size)
@@ -198,7 +249,7 @@ def main():
 
     # Write GPT partition entries at LBA 2
     parts_lba = 2
-    parts = create_gpt_partitions(ESP_LBA_START, esp_lba_size)
+    parts = create_gpt_partitions(esp_lba_start, esp_lba_size)
     disk[parts_lba * SECTOR_SIZE:(parts_lba + GPT_ENTRIES) * SECTOR_SIZE] = parts
     print(f"[GPT] Partition entries at LBA {parts_lba}")
 
@@ -207,14 +258,14 @@ def main():
     disk[SECTOR_SIZE:2 * SECTOR_SIZE] = gpt
     print(f"[GPT] GPT header at LBA 1")
 
-    # Write ESP partition (FAT32 filesystem) at LBA ESP_LBA_START
-    esp_offset = ESP_LBA_START * SECTOR_SIZE
+    # Write ESP partition (FAT32 filesystem) at the computed LBA
+    esp_offset = esp_lba_start * SECTOR_SIZE
     esp_size = esp_lba_size * SECTOR_SIZE
     if len(esp_data) > esp_size:
         print(f"Warning: ESP image ({len(esp_data)} bytes) larger than partition ({esp_size} bytes)")
         esp_data = esp_data[:esp_size]
     disk[esp_offset:esp_offset + len(esp_data)] = esp_data
-    print(f"[GPT] ESP partition at LBA {ESP_LBA_START}-{ESP_LBA_START + esp_lba_size - 1} "
+    print(f"[GPT] ESP partition at LBA {esp_lba_start}-{esp_lba_start + esp_lba_size - 1} "
           f"({esp_lba_size} sectors, {len(esp_data)} bytes)")
 
     # Write backup GPT at end of disk
@@ -265,9 +316,9 @@ def main():
             sfs = f.read()
         sfs_offset = SFS_LBA * SECTOR_SIZE
         sfs_sectors = (len(sfs) + SECTOR_SIZE - 1) // SECTOR_SIZE
-        if SFS_LBA + sfs_sectors > ESP_LBA_START:
+        if SFS_LBA + sfs_sectors > esp_lba_start:
             print(f"ERROR: SFS needs {sfs_sectors} sectors at LBA {SFS_LBA} "
-                  f"but the ESP starts at LBA {ESP_LBA_START}.")
+                  f"but the ESP starts at LBA {esp_lba_start}.")
             sys.exit(1)
         if sfs_offset + len(sfs) <= disk_size:
             with open(out_path, 'r+b') as f:

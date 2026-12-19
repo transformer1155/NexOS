@@ -11,12 +11,6 @@
   "provides": [
     "app.monitor"
   ],
-  "requires": [
-    {
-      "id": "nexos.base.shell",
-      "range": ">=0.1"
-    }
-  ],
   "capabilities": [
     "GUI_WINDOW",
     "EV_INPUT"
@@ -41,5 +35,6 @@
     "heap_mb": 4,
     "network": false,
     "restart": "no"
-  }
+  },
+  "requires": []
 }

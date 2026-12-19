@@ -568,6 +568,57 @@ int ttf_measure(const char* text, int font_size) {
     return total > max ? total : max;
 }
 
+/* ---- 8bpp alpha-mask exit ---------------------------------------------- */
+/* Owned by the caller: the KerneTile compositor packs these masks into an R8
+ * atlas and emits IsGlyph primitives.  Same cache + metrics as the surface
+ * path, so advance/centring agree exactly.  Clipping is per row/column. */
+int ttf_raster_mask(const char* text, int font_size,
+                    uint8_t* out, int out_w, int out_h, int stride,
+                    int* out_advance) {
+    if (out_advance) *out_advance = 0;
+    if (!g_ready || !text || !out || out_w <= 0 || out_h <= 0 || stride < out_w)
+        return 0;
+
+    int px = font_size;
+    if (px < TTF_MIN_PX) px = TTF_MIN_PX;
+    if (px > TTF_MAX_PX) px = TTF_MAX_PX;
+
+    int pen = 0, wrote = 0;
+    const char* p = text;
+    while (*p) {
+        uint32_t cp = ttf_utf8(&p);
+        if (cp == '\n' || cp == '\r') continue;
+        if (cp < 0x20 || cp == 0x7F) continue;
+        if (cp == ' ') { pen += px >> 1; continue; }
+
+        TtfMetrics m;
+        const uint8_t* g = ttf_glyph(cp, px, &m);
+        if (g) {
+            /* ttf_blit() uses (x + m.xo, y) as the bitmap origin; mirror that
+             * here so mask and surface text land on the same pixels. */
+            int bx = pen + m.xo, by = 0;
+            int x0 = bx, y0 = by, x1 = bx + m.w, y1 = by + m.h;
+            if (x0 < 0) x0 = 0;
+            if (y0 < 0) y0 = 0;
+            if (x1 > out_w) x1 = out_w;
+            if (y1 > out_h) y1 = out_h;
+            for (int y = y0; y < y1; y++) {
+                const uint8_t* s = g + (size_t)(y - by) * (size_t)m.w + (size_t)(x0 - bx);
+                uint8_t* d = out + (size_t)y * (size_t)stride + (size_t)x0;
+                for (int x = x0; x < x1; x++, s++, d++) {
+                    *d = *s;
+                    wrote++;
+                }
+            }
+            pen += ttf_advance(cp, px);
+        } else {
+            pen += px >> 1;
+        }
+    }
+    if (out_advance) *out_advance = pen;
+    return wrote ? pen : 0;
+}
+
 /* ---- bounded self-test ------------------------------------------------- */
 int ttf_render_self_test(void) {
     if (!g_ready) return -1;

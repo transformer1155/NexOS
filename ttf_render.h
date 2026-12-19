@@ -58,6 +58,16 @@ int  render_text_ttf(const char* text, int x, int y, int font_size,
  * metrics as render_text_ttf, so centring is exact). */
 int  ttf_measure(const char* text, int font_size);
 
+/* 8bpp alpha-mask exit for consumers that own their own compositor (e.g. the
+ * KerneTile IsGlyph atlas path).  Rasterises UTF-8 `text` into a caller-owned
+ * mask with top-left origin; every write is clipped to [0,out_w)x[0,out_h).
+ * `stride` may exceed out_w.  Returns the pen advance in pixels (0 means the
+ * font is not ready or everything was clipped).  Optionally reports the final
+ * advance through `out_advance` even when the text is off-screen. */
+int  ttf_raster_mask(const char* text, int font_size,
+                     uint8_t* out, int out_w, int out_h, int stride,
+                     int* out_advance);
+
 /* Diagnostic counters for the serial log / Pi_Turbo stress evidence.
  * sel: 0=hits 1=misses 2=evictions 3=rejected-glyphs 4=cached-glyphs
  *      5=cache bytes 6=TTF validation error (0=valid). */

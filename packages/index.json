@@ -2,10 +2,15 @@
   "schema_version": 1,
   "description": "Build-tree package registry. 'packages' lists directory paths under packages/ in build order; 'boot' flags the set that the kernel must have before the desktop can start. P0: this file is documentation + lint input only; the kernel does not read it yet (P1 wires /packages/index.json into the SFS image).",
   "packages": [
-    { "path": "base/shell",       "boot": true, "comment": "desktop shell - managed (D-06)" },
-    { "path": "base/pkgservice",  "boot": true, "comment": "install/remove/verify daemon" },
-    { "path": "base/settings",    "boot": true, "comment": "appearance/theme daemon" },
+    { "path": "apps/desktop",     "boot": true,  "comment": "P2c ring-3 root-surface desktop shell" },
     { "path": "apps/hello",       "boot": false, "comment": "P1 bring-up test package" },
+    { "path": "apps/about",       "boot": false, "comment": "native ring-3 About" },
+    { "path": "apps/monitor",     "boot": false, "comment": "native ring-3 system monitor" },
+    { "path": "apps/calc",        "boot": false, "comment": "P2e native calculator" },
+    { "path": "apps/notepad",     "boot": false, "comment": "P2e native text editor" },
+    { "path": "apps/wifi",        "boot": false, "comment": "P2e virtual WiFi setup panel" },
+    { "path": "apps/settings",    "boot": false, "comment": "P2h native Settings panel" },
+    { "path": "apps/files",       "boot": false, "comment": "P2h native SFS file explorer" },
     { "path": "apps/linux",       "boot": false, "comment": "desktop launcher for the in-kernel Linux guest (text console takeover)" }
   ]
 }

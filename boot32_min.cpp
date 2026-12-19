@@ -34,10 +34,14 @@ typedef uint32_t uintptr_t;
 
 // ---- disk / image layout constants (keep in sync with the Makefile) ----
 #define KERNEL64_LBA_DISK   2048
-// 2.75 MiB window at LBA 2048..7680.  The 64-bit kernel grew past 2 MiB when
-// the font stack (FreeType + HarfBuzz) was linked in; SFS_LBA in the Makefile
-// and SFS_ALT_LBA in kernel.cpp are moved to the same 7680 boundary.
-#define KERNEL64_SECTORS    5632          // 2.75 MiB window at LBA 2048..7680
+// kernel64.bin window at LBA 2048..(2048+KERNEL64_SECTORS).  History:
+//   4096 (2 MiB)  -> 5632 (2.75 MiB, LBA 7680)  : FreeType + HarfBuzz linked in
+//   5632          -> 5760 (2.81 MiB, LBA 7808)  : 6 hw/security modules (M-066)
+//   5760          -> 6272 (3.06 MiB, LBA 8320)  : KerneTile CPU rasterizer (M-067)
+// MUST equal Makefile SFS_LBA - 2048, and MUST be a multiple of 128 because the
+// staging loop below walks it in 128-sector blocks.
+// 8320 - 2048 = 6272 = 128 * 49.
+#define KERNEL64_SECTORS    6272          // 3.06 MiB window at LBA 2048..8320
 #define K64_STAGING_ADDR    0x00400000u   // 4 MiB physical
 #define K64_MAGIC           0x03F8BA66u   // first dword of kernel64.bin
 

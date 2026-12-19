@@ -59,6 +59,10 @@ const LinuxGuestBackend* lgb_get_backend(void);
  * virtualization (Intel VT-x / AMD-V) is present; otherwise leave the
  * default VNC dev backend in place.  Call once at GUI bring-up. */
 void lgb_use_vmm_if_available(void);
+/* Select the native in-kernel SVM guest as a real winsrv window backend.
+ * The GUI keeps compositing; the guest advances in short slices from the
+ * render tick and paints into its own framebuffer. */
+void lgb_use_native_linux_window(void);
 
 /* ---- convenience bridges (GUI calls these; they dispatch to the backend)
  * Each is a no-op-safe wrapper that falls back to sensible behaviour when no

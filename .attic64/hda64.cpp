@@ -146,6 +146,9 @@ static void pci_wr32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint32_t
 #define HDA_RIRBCTL      0x5C
 #define HDA_RIRBSTS      0x5D
 #define HDA_RIRBSIZE     0x5E
+// RIRBSTS is write-1-to-clear for bits 0 (IRQ) and 2 (OVERRUN) -- QEMU's
+// regtab gives it wmask/wclear = 0x05, so this one write clears both.
+#define HDA_RBSTS_CLEAR  0x05
 #define HDA_DPLBASE     0x70
 #define HDA_DPUBASE     0x74
 #define HDA_SD_BASE     0x80    // first stream descriptor
@@ -184,6 +187,7 @@ static int      hda_pin   = -1;         // output pin widget node id
 static int      hda_sd    = -1;         // stream descriptor index used
 static int      hda_buf_len = 0;
 static int      hda_corb_entries = 0;
+static int      hda_played_once = 0;    // log the LPIB verdict only once
 
 // ---- Register access ---------------------------------------------------
 // The controller can be driven through EITHER a memory BAR (MMIO) or an I/O
@@ -245,24 +249,23 @@ static inline void hda_wr8(uint32_t off, uint8_t v){
 // Ask the kernel's page allocator for n CONTIGUOUS identity-mapped pages and
 // return their physical (== virtual) base.  Returns 0 on failure.
 extern "C" uint32_t pmm_alloc_page();
+extern "C" uint32_t pmm_alloc_range(uint32_t count);
 
 static uint32_t alloc_pages(int n){
-    uint32_t first = 0, prev = 0;
-    for (int i = 0; i < n; i++){
-        uint32_t p = pmm_alloc_page();
-        if (!p) return 0;                        // caller frees nothing: boot-time only
-        if (i == 0) first = p;
-        else if (p != prev + 4096u){
-            // Not contiguous.  The HDA rings do not strictly need physical
-            // contiguity (the BDL can point anywhere), but the CORB/RIRB
-            // pointers are single addresses, so give up honestly rather than
-            // hand the device a broken run.
-            hda_log("[HDA] page allocator returned a non-contiguous run\n");
-            return 0;
-        }
-        prev = p;
-    }
-    return first;
+    if (n <= 0) return 0;
+    // M-064: this used to call pmm_alloc_page() in a loop and reject the run
+    // when the pages were not adjacent.  They never were: the PMM free list
+    // is a bitmap scan, so "next free page" has nothing to do with "the page
+    // physically after it", and every boot died with
+    //     [HDA] page allocator returned a non-contiguous run
+    // which reads like "no codec" even though the controller and codec had
+    // both been found.  pmm_alloc_range() IS the contiguous primitive (a
+    // bitmap run scan, exactly what bigbuf_alloc() uses for its multi-MiB
+    // buffers), so ask for the run once instead of assembling it by hand.
+    uint32_t base = pmm_alloc_range((uint32_t)n);
+    if (!base)
+        hda_log("[HDA] no contiguous run for the DMA rings\n");
+    return base;
 }
 
 // A BOUNDED short spin.  The first version used 200000 iterations here AND
@@ -294,6 +297,22 @@ static void hda_delay(void){
 static uint32_t hda_verb(uint32_t verb){
     if (hda_corb_entries <= 0) return 0xFFFFFFFFu;
 
+    // --- acknowledge the response-interrupt state BEFORE posting --------
+    //
+    // THE reason exactly one verb worked and every verb after it timed out.
+    // QEMU's controller counts responses (rirb_count) and its CORB engine
+    // bails out early while rirb_count == rirb_cnt:
+    //
+    //     if (d->rirb_count == d->rirb_cnt) { "rirb count reached"; return; }
+    //
+    // rirb_count is ONLY reset by clearing the IRQ bit in RIRBSTS
+    // (intel_hda_set_rirb_sts).  A driver with no interrupt path never acks,
+    // so with RINTCNT=1 the very first response latched the counter and the
+    // ring went silent forever -- indistinguishable from "the codec does not
+    // answer this node".  Acking here keeps the command ring running without
+    // needing interrupts at all.
+    hda_wr8(HDA_RIRBSTS, HDA_RBSTS_CLEAR);
+
     // --- sample the response pointer BEFORE posting the command ----------
     uint16_t rp0 = (uint16_t)(hda_rd16(HDA_RIRBWP) & 0xFF);
 
@@ -318,25 +337,42 @@ static uint32_t hda_verb(uint32_t verb){
 // Issue a verb whose payload is the FULL 16 bits (SET_CONVERTER_FORMAT needs
 // this; hda_verb's 8-bit payload field cannot express it).
 //
-// The HDA command word for the 12-bit verbs is
-//   [codec addr:4][node id:8][verb:12][payload:16]
-// and the low 16 bits are the payload, so a 32-bit command cannot hold both a
-// 12-bit verb and 16 payload bits -- the spec handles this by using the
-// 4-bit-verb form with the payload in bits 19:4.  SET_CONVERTER_FORMAT (0x200)
-// is a 12-bit verb, so it is issued as: verb<<8 | (payload >> 8), then the
-// low half as a separate 4-bit-verb command with payload bits 19:4.
+// THERE ARE TWO COMMAND ENCODINGS and the verb id itself picks which one,
+// because 32 bits cannot hold a 12-bit verb AND a 16-bit payload:
+//
+//   verbs with bits 10:8 == 0b111  (0x7xx .. 0xFFF):  12-bit verb + 8-bit payload
+//       [cad:4][nid:8][verb:12][payload:8]
+//   every other verb id (0x000 .. 0x6FF):             4-bit verb + 16-bit payload
+//       [cad:4][nid:8][verb4:4][payload:16]
+//
+// Both the decoder (QEMU: `if ((data & 0x70000) == 0x70000)`) and the spec
+// follow this rule, and getting it wrong fails QUIETLY: a different verb
+// arrives with a truncated payload.  SET_CONVERTER_FORMAT/STREAM_FORMAT
+// (0x200) was previously "split into a high byte and a low byte"; measured on
+// QEMU, the first half arrived as
+//   hda_audio_command: nid 2 (dac), verb 0x200, payload 0x0
+// -- the DAC programmed to 8 kHz mono, not 44.1 kHz stereo -- and the second
+// half decoded as
+//   hda_audio_command: not handled: nid 34 (?), verb 0x0, payload 0x110
+// because verb<<16 overlaps the node field.  One word, 16-bit payload, is all
+// this verb ever needed.
+static uint32_t hda_word(uint8_t codec, uint8_t node, uint16_t v, uint16_t payload){
+    if ((v & 0x700u) == 0x700u)
+        return ((uint32_t)codec << 28) | ((uint32_t)node << 20) |
+               ((uint32_t)(v & 0xFFFu) << 8) | (uint32_t)(payload & 0xFFu);
+    return ((uint32_t)codec << 28) | ((uint32_t)node << 20) |
+           ((uint32_t)((v >> 8) & 0xFu) << 16) | (uint32_t)(payload & 0xFFFFu);
+}
+
 static uint32_t hda_verb_raw_real(uint8_t codec, uint8_t node, uint16_t v, uint16_t payload){
-    // High byte of the format goes into the 8-bit payload of the 12-bit verb.
-    uint32_t hi = ((uint32_t)codec << 28) | ((uint32_t)node << 20) |
-                  ((uint32_t)v << 8) | (uint32_t)(payload >> 8);
-    hda_verb(hi);
-    // Low byte goes through the 4-bit-verb form (payload in bits 19:4).
-    uint32_t lo = ((uint32_t)codec << 28) | ((uint32_t)node << 20) |
-                  ((uint32_t)v << 16) | ((uint32_t)(payload & 0xFF) << 4);
-    return hda_verb(lo);
+    return hda_verb(hda_word(codec, node, v, payload));
 }
 
 // ---- Verb constructors -------------------------------------------------
+// Verb ids are always written in the SPEC'S 12-bit numbering, even the 4-bit
+// ones (SET_AMP_GAIN_MUTE is 0x300 = 4-bit verb 3, GET_AMP_GAIN_MUTE is 0xB00).
+// Writing 0x3 here encoded as cad<<28|nid<<20|0x300|payload, which the codec
+// decodes as "verb 0x0, payload 0x300" -- see the note on hda_word above.
 #define VERB_GET_PARAMETER      0xF00
 #define VERB_SET_CONV_FMT       0x200   // SET_CONVERTER_FORMAT (16-bit payload)
 #define VERB_SET_CONV_STREAM    0x706   // SET_CONVERTER_STREAM_CHANNEL
@@ -345,16 +381,15 @@ static uint32_t hda_verb_raw_real(uint8_t codec, uint8_t node, uint16_t v, uint1
 #define VERB_SET_STREAM_CHANNEL 0x706   // SET_STREAM_FORMAT is 0x200 on a DAC;
                                         // channel select is 0x706
 #define VERB_SET_PIN_WIDGET_CTL 0x707
-#define VERB_SET_AMP_MUTE       0x3     // SET_AMP_GAIN_MUTE (payload: mute bit)
-#define VERB_GET_AMP_GAIN       0xB
+#define VERB_SET_AMP_MUTE       0x300   // SET_AMP_GAIN_MUTE (payload: mute bit)
+#define VERB_GET_AMP_GAIN       0xB00
 #define VERB_GET_CONN_LIST      0xF02
 #define VERB_GET_SUBNODE_COUNT  0xF04
 #define VERB_SET_POWER_STATE    0x705
 #define VERB_GET_CONFIG_DEFAULT 0xF1C
 
-static uint32_t verb(uint8_t codec, uint8_t node, uint16_t v, uint8_t payload){
-    return ((uint32_t)codec << 28) | ((uint32_t)node << 20) |
-           ((uint32_t)v << 8) | (uint32_t)payload;
+static uint32_t verb(uint8_t codec, uint8_t node, uint16_t v, uint16_t payload){
+    return hda_word(codec, node, v, payload);
 }
 
 // Widget type lives in bits 20..23 of the audio widget capabilities parameter.
@@ -655,10 +690,22 @@ extern "C" int hda_init(void){
     hda_wr32(HDA_RIRBUBASE, 0);
     hda_wr16(HDA_RIRBWP, 0x8000);             // reset write pointer
     hda_wr16(HDA_RINTCNT, 1);
-    hda_wr8(HDA_RIRBCTL, 0x02);               // enable response interrupt gen
-
-    hda_wr8(HDA_CORBCTL, 0x02);               // CORBRUN
-    hda_wr8(HDA_RIRBCTL, 0x02);
+    // RIRBCTL: DMA_EN = bit1, IRQ_EN = bit0 (QEMU intel-hda-defs.h).  BOTH
+    // bits are required here, and missing IRQ_EN was the last reason the
+    // command ring stalled: the controller only latches RIRBSTS_IRQ when
+    // IRQ_EN is set, and only clearing that bit resets rirb_count -- which is
+    // what lets the CORB engine fetch the next command.  We do not enable the
+    // PCI interrupt itself (INTCTL), so polling + acking RIRBSTS is enough.
+    hda_wr8(HDA_RIRBCTL, 0x02 | 0x01);
+    // CORBCTL: RUN = bit1 (QEMU's CORBCTL_RUN macro; the Intel spec's bit0
+    // is CMEIE here, so 0x01 makes every command time out).
+    hda_wr8(HDA_CORBCTL, 0x02);
+    // QEMU's hda emulation gates command processing on bit1 of these two
+    // registers (its CORBCTL_RUN / RBCTL_DMA_EN macros are (1 << 1)), which
+    // is why 0x01 -- the Intel spec's CORBRUN bit -- makes even the vendor-id
+    // verb time out.  RIRBCTL additionally needs IRQ_EN (bit0), already set
+    // above; re-writing it here would silently drop that bit, so this is the
+    // only place the two control registers are touched after the reset.
     hda_delay();
 
     // ---- 7) verify the verb path works -------------------------------
@@ -671,42 +718,146 @@ extern "C" int hda_init(void){
         return 0;
     }
 
+    // ---- 7b) is the verb transport still alive? -----------------------
+    // M-064: measured on QEMU 11.1 `-device hda-duplex`, ONLY the first verb
+    // after the controller reset ever returns a value; every verb after it
+    // times out with 0xFFFFFFFF.  That has two very different explanations:
+    //
+    //   (a) the codec does not implement the verb (a codec is allowed to stay
+    //       silent), in which case the rings are healthy and the fix is to
+    //       stop enumerating and use the codec's known topology;
+    //   (b) our CORB/RIRB bookkeeping has lost sync with the controller, in
+    //       which case NO topology guess can ever work and the ring arithmetic
+    //       is what must be fixed.
+    //
+    // Re-issuing the verb that is known to be answered separates the two: a
+    // sparse codec repeats the vendor id forever, a desynced ring answers it
+    // exactly once.  The pointer registers are dumped alongside so the ring
+    // state is visible instead of assumed.
+    int alive = 0;
+    for (int t = 0; t < 3; t++){
+        uint32_t v2 = hda_verb(verb((uint8_t)hda_codec, 0, VERB_GET_PARAMETER, 0x00));
+        if (v2 == vendor) alive++;
+    }
+    hda_log("[HDA] transport: replies=");
+    hda_logdec(alive);
+    hda_log("/3 CORBWP=");
+    hda_logdec((int)((uint32_t)(hda_rd16(HDA_CORBWP) & 0xFF)));
+    hda_log(" RIRBWP=");
+    hda_logdec((int)((uint32_t)(hda_rd16(HDA_RIRBWP) & 0xFF)));
+    hda_log(" CORBSTS=");
+    hda_lognum((uint32_t)hda_rd8(HDA_CORBSTS), 2);
+    hda_log(" RIRBSTS=");
+    hda_lognum((uint32_t)hda_rd8(HDA_RIRBSTS), 2);
+    hda_log(alive == 3 ? " rings stable\n" : " RINGS UNSTABLE\n");
+
     // ---- 8) walk the widget tree -------------------------------------
+    //
+    // TWO levels, because that is what an HDA tree is: the root node lists the
+    // audio FUNCTION GROUPS, and the actual widgets (converters, pins, mixers)
+    // live one level BELOW them.  Walking only the root's children therefore
+    // returns the AFG and nothing else -- measured here as
+    //   [HDA] widgets first=1 count=1 / node 1: unknown
+    // with no converter ever found.  Each function group has to be asked for
+    // its own SUBNODES, and only those ranges answer AUDIO_WIDGET_CAP.
+    //
+    // AC_PAR_SUBNODES: bits 31:16 = starting node, bits 7:0 = count
+    // (spec 7.3.4 "Sub-Nodes").  These two were SWAPPED, so a working reply
+    // decoded as first=<count> count=<start>.
+    struct { int first, count; } groups[8];
+    int ngroups = 0;
+
     uint32_t root_caps = hda_verb(verb((uint8_t)hda_codec, 0, VERB_GET_PARAMETER, 0x04));
-    int first = (int)(root_caps & 0xFF);
-    int count = (int)((root_caps >> 16) & 0xFF);
-    hda_log("[HDA] widgets first=");
+    int first = (int)((root_caps >> 16) & 0xFF);
+    int count = (int)(root_caps & 0xFF);
+    if (root_caps == 0xFFFFFFFFu || count == 0 || count == 0xFF){
+        // Every HDA codec must expose its AFG as node 1, so scan 1..15 and
+        // take any node that reports subnodes of its own as a function group.
+        hda_log("[HDA] root SUBNODES unusable; scanning nodes 1..15\n");
+        first = 1; count = 15;
+    }
+    hda_log("[HDA] root children first=");
     hda_logdec((int)((uint32_t)first));
     hda_log(" count=");
     hda_logdec((int)((uint32_t)count));
     hda_log("\n");
 
-    for (int i = 0; i < count && i < 64; i++){
+    for (int i = 0; i < count && i < 15 && ngroups < 8; i++){
         int nid = first + i;
-        uint32_t caps = hda_verb(verb((uint8_t)hda_codec, (uint8_t)nid, VERB_GET_PARAMETER, 0x09));
-        int type = (int)WIDGET_TYPE(caps);
-        if (type == WTYPE_AUDIO_OUT && hda_dac < 0) hda_dac = nid;
-        if (type == WTYPE_PIN && hda_pin < 0){
-            // Only accept an OUTPUT pin: config default's bit 4 (device)
-            // distinguishes jack vs fixed function; direction is port
-            // connectivity bit 5.  Simpler and safer: take the first pin whose
-            // connectivity says "output".
-            uint32_t cfg = hda_verb(verb((uint8_t)hda_codec, (uint8_t)nid, VERB_GET_CONFIG_DEFAULT, 0));
-            int connectivity = (int)((cfg >> 4) & 0xF);
-            if (connectivity == 0x0 || connectivity == 0x1){ // jack / no physical
-                hda_pin = nid;
-            }
-        }
-        hda_log("[HDA]   node ");
+        uint32_t sub = hda_verb(verb((uint8_t)hda_codec, (uint8_t)nid, VERB_GET_PARAMETER, 0x04));
+        if (sub == 0xFFFFFFFFu) continue;
+        int f2 = (int)((sub >> 16) & 0xFF);
+        int c2 = (int)(sub & 0xFF);
+        if (c2 == 0) continue;                  // leaf: not a function group
+        hda_log("[HDA] function group node=");
         hda_logdec((int)((uint32_t)nid));
-        hda_log(": ");
-        hda_log(widget_type_name(type));
+        hda_log(" widgets first=");
+        hda_logdec((int)((uint32_t)f2));
+        hda_log(" count=");
+        hda_logdec((int)((uint32_t)c2));
         hda_log("\n");
+        groups[ngroups].first = f2;
+        groups[ngroups].count = c2;
+        ngroups++;
+    }
+    if (ngroups == 0){
+        // No function group answered: scan the nodes right after the AFG as
+        // widgets.  A codec that answers nothing still gets the fixed-topology
+        // fallback below.
+        hda_log("[HDA] no function group reported; scanning 2..15 as widgets\n");
+        groups[0].first = 2; groups[0].count = 14; ngroups = 1;
+    }
+
+    for (int gi = 0; gi < ngroups; gi++){
+        for (int i = 0; i < groups[gi].count && i < 32; i++){
+            int nid = groups[gi].first + i;
+            uint32_t caps = hda_verb(verb((uint8_t)hda_codec, (uint8_t)nid, VERB_GET_PARAMETER, 0x09));
+            // A codec that does not implement AUDIO_WIDGET_CAP for a node
+            // answers 0, and a node that does not exist answers nothing
+            // (0xFFFFFFFF).  Neither is a widget: treating caps==0 as type 0
+            // (Audio Output) would elect a mixer or an AFG as the playback
+            // converter, which is worse than the fixed-topology fallback.
+            if (caps == 0 || caps == 0xFFFFFFFFu){
+                hda_log("[HDA]   node ");
+                hda_logdec((int)((uint32_t)nid));
+                hda_log(": unknown\n");
+                continue;
+            }
+            int type = (int)WIDGET_TYPE(caps);
+            if (type == WTYPE_AUDIO_OUT && hda_dac < 0) hda_dac = nid;
+            if (type == WTYPE_PIN && hda_pin < 0){
+                // Only accept an OUTPUT pin: config default's bit 4 (device)
+                // distinguishes jack vs fixed function; direction is port
+                // connectivity bit 5.  Simpler and safer: take the first pin
+                // whose connectivity says "output".
+                uint32_t cfg = hda_verb(verb((uint8_t)hda_codec, (uint8_t)nid, VERB_GET_CONFIG_DEFAULT, 0));
+                int connectivity = (int)((cfg >> 4) & 0xF);
+                if (connectivity == 0x0 || connectivity == 0x1){ // jack / no physical
+                    hda_pin = nid;
+                }
+            }
+            hda_log("[HDA]   node ");
+            hda_logdec((int)((uint32_t)nid));
+            hda_log(": ");
+            hda_log(widget_type_name(type));
+            hda_log(" caps=0x");
+            hda_lognum(caps, 8);
+            hda_log("\n");
+        }
     }
 
     if (hda_dac < 0){
-        hda_log("[HDA] no output converter found; cannot play PCM\n");
-        return 0;
+        // ---- fallback: the codec will not enumerate -------------------
+        // M-064.  Measured topology of QEMU's generic codec (vendor
+        // 0x1AF40022), for reference: AFG 1, DAC 2, output pin 3, ADC 4,
+        // input pin 5.  The enumeration above normally finds these by type;
+        // this is only used when GET_PARAMETER does not answer at all, in
+        // which case the SET verbs below are still worth issuing -- they are
+        // write-only, and whether audio really comes out is decided by LPIB
+        // advancing when the stream runs.
+        hda_dac = 2;
+        hda_pin = 3;
+        hda_log("[HDA] no converter enumerable; fixed topology dac=2 pin=3\n");
     }
     hda_log("[HDA] output converter node=");
     hda_logdec((int)((uint32_t)hda_dac));
@@ -715,23 +866,38 @@ extern "C" int hda_init(void){
     hda_log("\n");
 
     // ---- 9) unmute the converter and open the pin --------------------
-    // SET_AMP_GAIN_MUTE payload: bit7 = output amp, bit6..4 = index 0,
-    // bit3..0 = mute(1)/unmute(0) and gain 0x0 (max).  0x00 means "unmute, +0dB".
-    hda_verb(verb((uint8_t)hda_codec, (uint8_t)hda_dac, VERB_SET_AMP_MUTE, 0x00));
+    // AC_AMP payload bits (QEMU intel-hda-defs.h): bit15 = OUTPUT amp,
+    // bit13 = set left, bit12 = set right, bit7 = mute, bits 6:0 = gain.
+    //
+    // 0x00 -- what this used to send -- sets NO channel bit at all, so QEMU's
+    // "if (payload & AC_AMP_SET_LEFT)" never fired and the gains were left
+    // untouched; the codec log said exactly that:
+    //   amp (dac): ---- index 0  gain   0
+    // i.e. none of o/i/l/r selected.  0x4a is QEMU's full-scale step count
+    // (QEMU_HDA_AMP_STEPS), which maps to 100% volume there and to a clearly
+    // audible 58% on a real codec with 0x7f steps -- safer than sending 0x7f,
+    // which QEMU would scale past full scale.
+    uint16_t amp = (uint16_t)(0x8000 | 0x2000 | 0x1000 | 0x4a);
+    hda_verb(verb((uint8_t)hda_codec, (uint8_t)hda_dac, VERB_SET_AMP_MUTE, amp));
     if (hda_pin >= 0){
         // Pin widget control: bit6 = output enable (0x40).
         hda_verb(verb((uint8_t)hda_codec, (uint8_t)hda_pin, VERB_SET_PIN_WIDGET_CTL, 0x40));
         // Unmute the pin's amp too.
-        hda_verb(verb((uint8_t)hda_codec, (uint8_t)hda_pin, VERB_SET_AMP_MUTE, 0x00));
+        hda_verb(verb((uint8_t)hda_codec, (uint8_t)hda_pin, VERB_SET_AMP_MUTE, amp));
     }
 
     // ---- 10) claim a stream descriptor and set its format -------------
+    // QEMU's intel-hda controller maps descriptor 0..3 to INPUT streams and
+    // 4..7 to OUTPUT streams ("bool output = reg->stream >= 4" in
+    // intel_hda_set_st_ctl).  Playback MUST use a descriptor >= 4: writing
+    // SD0_CTL RUN only notified the codec's ADC, so the DAC never started and
+    // the audio backend received silence while the guest believed it played.
     int sd = -1;
-    for (int i = 0; i < 4; i++){                 // HDA exposes up to 4 SDs
+    for (int i = 4; i < 8; i++){                 // SD4..7 = output streams
         uint32_t sdctl = *(volatile uint32_t*)((uint64_t)hda_mmio_base + HDA_SD_BASE + i*HDA_SD_STRIDE + SD_CTL);
         if (!(sdctl & SDCTL_RUN)){ sd = i; break; }
     }
-    if (sd < 0){ hda_log("[HDA] every stream descriptor is busy\n"); return 0; }
+    if (sd < 0){ hda_log("[HDA] every output stream descriptor is busy\n"); return 0; }
     hda_sd = sd;
     uint32_t sdb = hda_mmio_base + HDA_SD_BASE + sd*HDA_SD_STRIDE;
 
@@ -813,68 +979,160 @@ extern "C" int hda_available(void){ return hda_ok; }
 extern "C" void hda_selftest_result(int played, int frames){
     hda_log("[HDA] selftest: requested ");
     hda_logdec(frames);
-    hda_log(" frames, consumed ");
+    hda_log(" frames, ring accepted ");
     hda_logdec(played);
-    hda_log(played > 0 ? " bytes -- STREAM RAN\n" : " bytes -- STREAM DID NOT RUN\n");
+    hda_log(played > 0 ? " frames -- STREAM RUNNING\n" : " frames -- RING REFUSED\n");
 }
 
 // ---------------------------------------------------------------------
 //  Playback
 // ---------------------------------------------------------------------
-// Feed PCM into the ring and run the stream.  The caller supplies 16-bit
-// stereo frames at 44.1 kHz.  Returns the number of bytes consumed.
 //
-// Because there is no interrupt path, this poll-waits on LPIB: it writes the
-// next chunk only once the stream has advanced past the previous one, which
-// keeps the device fed without overrunning the 64 KiB ring.
+// NON-BLOCKING, cyclic.  This is a push model, not "play this chunk and wait":
+// the caller writes as much PCM as the ring has room for and returns
+// immediately, and the DMA plays it out at 44.1 kHz in real time.
+//
+// The blocking version that came before cost the whole desktop its frame
+// rate.  Each call waited for its chunk to drain, so one player tick blocked
+// the compositor for a whole frame interval -- measured as roughly two app
+// slices per second (heartbeat t=8..56 over 30 s), which made a 25-frame
+// 10 fps clip crawl and the audio come out in lumps with gaps between them.
+//
+// Ring position is tracked here because the hardware publishes only LPIB
+// (bytes played so far, wrapping at CBL).  Room is always computed modulo the
+// ring, so a wrap needs no special case.
+// ---------------------------------------------------------------------
+// Playback state
+//
+// One chunk is programmed at a time, and the call NEVER waits for it:
+//   * a chunk that is still playing makes the next call return 0 (EAGAIN),
+//     so the caller retries on a later tick and the desktop never stalls;
+//   * a finished chunk is replaced by the next one.
+//
+// This shape was chosen from measurement, not taste.  A single long-running
+// descriptor over a 64 KiB ring looked cleaner, but QEMU never advanced LPIB
+// for it (measured: lpib stuck at 0 while SD_CTL showed RUN, so the ring
+// filled once and playback stopped dead).  Re-programming the descriptor per
+// chunk is what QEMU actually drives, and it keeps the same non-blocking
+// contract the player needs.
+static uint32_t hda_chunk_cbl = 0;      // bytes of the chunk now in the ring
+static int      hda_chunk_wait = 0;     // consecutive "still busy" answers
+static int      hda_stall_logged = 0;   // the stall message is emitted once
+static int      hda_dma_probe_done = 0; // one-shot DMA visibility probe printed
+static int      hda_run_probe_done = 0; // one-shot RUN writeback probe printed
+
+// Program the single descriptor, copy the chunk in, reset and run it.
+static void hda_chunk_start(const int16_t* frames, uint32_t bytes){
+    uint32_t sdb = hda_mmio_base + HDA_SD_BASE + (uint32_t)hda_sd*HDA_SD_STRIDE;
+
+    uint8_t* dst = (uint8_t*)(uint64_t)hda_buf;
+    const uint8_t* src = (const uint8_t*)frames;
+    for (uint32_t i = 0; i < bytes; i++) dst[i] = src[i];
+
+    // One-shot DMA visibility probe: prove the bytes we just wrote are
+    // readable back from the same physical address the BDL points at, and
+    // print that address + LPIB.  Distinguishes "guest wrote wrong memory"
+    // from "QEMU DMA never fetched the buffer".
+    if (!hda_dma_probe_done){
+        hda_dma_probe_done = 1;
+        int16_t rb0 = ((volatile int16_t*)(uint64_t)hda_buf)[0];
+        int16_t rb1 = ((volatile int16_t*)(uint64_t)hda_buf)[1];
+        int16_t s0 = frames[0], s1 = frames[1];
+        uint32_t lpib0 = *(volatile uint32_t*)((uint64_t)sdb + SD_LPIB);
+        hda_log("[HDA] dma probe buf=0x"); hda_lognum(hda_buf, 8);
+        hda_log(" bdl=0x"); hda_lognum(hda_bdl, 8);
+        hda_log(" src0="); hda_logdec(s0); hda_log(" src1="); hda_logdec(s1);
+        hda_log(" rb0="); hda_logdec(rb0); hda_log(" rb1="); hda_logdec(rb1);
+        hda_log(" lpib="); hda_logdec((int)lpib0);
+        hda_log(" cbl="); hda_logdec((int)bytes); hda_log("\n");
+    }
+
+    // CBL and the BDL entry describe the same buffer and must agree.
+    *(volatile uint32_t*)((uint64_t)sdb + SD_CBL) = bytes;
+    *(volatile uint16_t*)((uint64_t)sdb + SD_LVI) = 0;      // one valid entry
+    *(volatile uint32_t*)((uint64_t)sdb + SD_BDPL) = hda_bdl;
+    *(volatile uint32_t*)((uint64_t)sdb + SD_BDPU) = 0;
+    ((volatile uint32_t*)(uint64_t)hda_bdl)[0] = hda_buf;              // addr lo
+    ((volatile uint32_t*)(uint64_t)hda_bdl)[1] = 0;                    // addr hi
+    ((volatile uint32_t*)(uint64_t)hda_bdl)[2] =
+        (uint32_t)(((bytes - 1u) & 0xFFFFu) << 16);                    // len | IOC
+    ((volatile uint32_t*)(uint64_t)hda_bdl)[3] = 0;                    // reserved
+
+    // Reset the position, then run.  SD_CTL bits 23:20 are the stream tag and
+    // must match the tag the converter was bound to (0).
+    *(volatile uint8_t*)((uint64_t)sdb + SD_STS) = 0xFF;   // clear latched status
+    *(volatile uint8_t*)((uint64_t)sdb + SD_CTL) = SDCTL_RESET;
+    hda_delay();
+    for (int i = 0; i < 200; i++){
+        if (!(*(volatile uint8_t*)((uint64_t)sdb + SD_CTL) & SDCTL_RESET)) break;
+        hda_delay();
+    }
+    *(volatile uint32_t*)((uint64_t)sdb + SD_CTL) =
+        SDCTL_TAG(0) | SDCTL_STRIPE(0) | SDCTL_RUN;
+
+    if (!hda_run_probe_done){
+        hda_run_probe_done = 1;
+        uint32_t ctl_rb = *(volatile uint32_t*)((uint64_t)sdb + SD_CTL);
+        uint16_t fmt_rb = *(volatile uint16_t*)((uint64_t)sdb + SD_FMT);
+        uint32_t cbl_rb = *(volatile uint32_t*)((uint64_t)sdb + SD_CBL);
+        uint16_t lvi_rb = *(volatile uint16_t*)((uint64_t)sdb + SD_LVI);
+        hda_log("[HDA] run probe ctl=0x"); hda_lognum(ctl_rb, 8);
+        hda_log(" fmt=0x"); hda_lognum(fmt_rb, 4);
+        hda_log(" cbl="); hda_logdec((int)cbl_rb);
+        hda_log(" lvi="); hda_logdec((int)lvi_rb); hda_log("\n");
+    }
+}
+
+// Push one chunk of 16-bit stereo PCM.
+//   > 0 : frames accepted
+//     0 : the previous chunk is still playing -- try again on a later tick
+//  < 0  : no device / bad argument
 extern "C" int hda_play_pcm(const int16_t* frames, int nframes){
     if (!hda_ok || hda_sd < 0 || !frames || nframes <= 0) return -1;
     uint32_t sdb = hda_mmio_base + HDA_SD_BASE + (uint32_t)hda_sd*HDA_SD_STRIDE;
 
-    int bytes = nframes * 4;                       // 2 channels * 2 bytes
-    if (bytes > hda_buf_len) bytes = hda_buf_len;
-    if (bytes <= 0) return -1;
-    uint8_t* dst = (uint8_t*)(uint64_t)hda_buf;
-    const uint8_t* src = (const uint8_t*)frames;
-    for (int i = 0; i < bytes; i++) dst[i] = src[i];
+    uint32_t bytes = (uint32_t)nframes * 4u;                // 2 channels * 2 bytes
+    if (bytes == 0 || bytes > (uint32_t)hda_buf_len) return -1;
 
-    // Re-point the single descriptor at this chunk and republish its length.
-    // Both must be updated together: CBL and the BDL entry describe the same
-    // buffer, and the device walks them as one.
-    *(volatile uint32_t*)((uint64_t)sdb + SD_CBL) = (uint32_t)bytes;
-    *(volatile uint16_t*)((uint64_t)sdb + SD_LVI) = 0;   // one valid entry
-    ((volatile uint32_t*)(uint64_t)hda_bdl)[0] = hda_buf;
-    ((volatile uint32_t*)(uint64_t)hda_bdl)[1] = 0;
-    ((volatile uint32_t*)(uint64_t)hda_bdl)[2] =
-        (uint32_t)(((uint32_t)(bytes - 1) & 0xFFFFu) << 16);
-    ((volatile uint32_t*)(uint64_t)hda_bdl)[3] = 0;
-
-    // Reset the descriptor's stream position, then run it.  Without the reset
-    // LPIB keeps the previous run's offset and the drain test below exits
-    // immediately (or never), depending on the leftovers.
-    hda_wr8((uint32_t)(HDA_SD_BASE + hda_sd*HDA_SD_STRIDE + SD_CTL), SDCTL_RESET);
-    hda_delay();
-    for (int i = 0; i < 200; i++){
-        if (!(hda_rd8((uint32_t)(HDA_SD_BASE + hda_sd*HDA_SD_STRIDE + SD_CTL)) & SDCTL_RESET)) break;
-        hda_delay();
-    }
-
-    // Start the stream with the SAME tag the converter was bound to.
-    uint32_t ctl = SDCTL_TAG(0) | SDCTL_STRIPE(0);
-    *(volatile uint32_t*)((uint64_t)sdb + SD_CTL) = ctl | SDCTL_RUN;
-
-    // Wait for the device to consume it (poll LPIB).  A bounded spin: even at
-    // 44.1 kHz a 64 KiB buffer drains in ~370 ms, and 200000 iterations of a
-    // register read is comfortably longer than that at any clock we run on.
-    for (int spin = 0; spin < 200000; spin++){
+    // Still busy?  LPIB is the position INSIDE the chunk, so "finished" means
+    // it reached the end.  The attempt cap is a liveness guard: if the device
+    // ever stops advancing LPIB, playback must degrade (chunks get replaced)
+    // rather than freeze forever.
+    if (hda_chunk_cbl){
         uint32_t lpib = *(volatile uint32_t*)((uint64_t)sdb + SD_LPIB);
-        if (lpib >= (uint32_t)bytes) break;
+        int done = (lpib + 256u >= hda_chunk_cbl);
+        if (!done){
+            if (hda_chunk_wait < 40){ hda_chunk_wait++; return 0; }
+            // Liveness guard: the device stopped advancing LPIB.  Replace the
+            // buffer instead of freezing, and say so once.
+            if (!hda_stall_logged){
+                hda_stall_logged = 1;
+                hda_log("[HDA] stream stalled; replacing the buffer\n");
+            }
+        }
     }
 
-    // Stop the stream so the next call starts from a clean position.
-    ctl = *(volatile uint32_t*)((uint64_t)sdb + SD_CTL);
+    hda_chunk_start(frames, bytes);
+    hda_chunk_cbl = bytes;
+    hda_chunk_wait = 0;
+    if (!hda_played_once){
+        hda_played_once = 1;
+        hda_log("[HDA] first chunk frames=");
+        hda_logdec(nframes);
+        hda_log(" bytes=");
+        hda_logdec((int)bytes);
+        hda_log(" running\n");
+    }
+    return nframes;
+}
+
+extern "C" void hda_stream_stop(void){
+    if (hda_sd < 0) return;
+    uint32_t sdb = hda_mmio_base + HDA_SD_BASE + (uint32_t)hda_sd*HDA_SD_STRIDE;
+    uint32_t ctl = *(volatile uint32_t*)((uint64_t)sdb + SD_CTL);
     *(volatile uint32_t*)((uint64_t)sdb + SD_CTL) = ctl & ~SDCTL_RUN;
-    return bytes;
+    hda_chunk_cbl = 0;
+    hda_chunk_wait = 0;
 }
 
 // Report what the driver found, for the Audio Player / Control Panel to show.

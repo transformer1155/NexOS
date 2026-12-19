@@ -1,0 +1,43 @@
+{
+  "id": "nexos.app.files",
+  "name": "Files",
+  "version": "1.0.0",
+  "abi": 1,
+  "runtime": "native",
+  "entry": "ring3/files.bin",
+  "publisher": "NexOS",
+  "description": "Multi-volume ring-3 file manager: lists SFS (read-only), the MKFS data disk (read-write) and any FAT32 partition on it, edits text, creates/renames/deletes entries and copies files between volumes by drag-and-drop or clipboard. Built on the M-062 FS_OP syscall (0x0148).",
+  "license": "MIT",
+  "provides": [
+    "app.files"
+  ],
+  "capabilities": [
+    "GUI_WINDOW",
+    "EV_INPUT",
+    "FS_READ",
+    "FS_LIST",
+    "FS_WRITE"
+  ],
+  "window": {
+    "max": 1,
+    "default": [
+      620,
+      352
+    ],
+    "layer": "normal"
+  },
+  "desktop": {
+    "categories": [
+      "Utility",
+      "System"
+    ],
+    "icon": "icon.png"
+  },
+  "sandbox": {
+    "address_space": "process",
+    "heap_mb": 4,
+    "network": false,
+    "restart": "no"
+  },
+  "requires": []
+}

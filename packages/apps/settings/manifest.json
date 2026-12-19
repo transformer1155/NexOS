@@ -1,0 +1,43 @@
+{
+  "id": "nexos.app.settings",
+  "name": "Settings",
+  "version": "1.0.0",
+  "abi": 1,
+  "runtime": "native",
+  "entry": "ring3/settings.bin",
+  "publisher": "NexOS",
+  "description": "Native ring-3 Settings panel: live clock, screen info, WiFi toggle, package/process/window counters. Replaces the stale managed base.settings row that never had a payload.",
+  "license": "MIT",
+  "provides": [
+    "app.settings"
+  ],
+  "capabilities": [
+    "GUI_WINDOW",
+    "EV_INPUT",
+    "PKG_LIST",
+    "FS_LIST",
+    "NET_TCP"
+  ],
+  "window": {
+    "max": 1,
+    "default": [
+      460,
+      340
+    ],
+    "layer": "normal"
+  },
+  "desktop": {
+    "categories": [
+      "System",
+      "Settings"
+    ],
+    "icon": "icon.png"
+  },
+  "sandbox": {
+    "address_space": "process",
+    "heap_mb": 4,
+    "network": true,
+    "restart": "no"
+  },
+  "requires": []
+}

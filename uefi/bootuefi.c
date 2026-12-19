@@ -133,7 +133,13 @@ extern void enter_kernel(void);
 
 /* Serial port I/O helpers */
 #define SERIAL_PORT 0x3F8
-#define SERIAL_PUTC(c) __asm__ __volatile__("outb %0, %1" : : "a"((UINT8)(c)), "Nd"(SERIAL_PORT))
+/* The port operand MUST be an unsigned short.  GCC >= 15 satisfies a bare
+ * "Nd" constraint on an `int` constant by materialising the constant in
+ * %edx and passing the whole DImode register, so the emitted code becomes
+ * `outb %al, %edx` -- which gas rejects ("operand type mismatch for `out'")
+ * because outb requires the 16-bit %dx.  Casting the port to unsigned short
+ * pins it to %dx and keeps both the immediate and the register form valid. */
+#define SERIAL_PUTC(c) __asm__ __volatile__("outb %0, %1" : : "a"((UINT8)(c)), "Nd"((unsigned short)(SERIAL_PORT)))
 #define SERIAL_PUTHEX(v) do { \
     const char *h__ = "0123456789ABCDEF"; \
     SERIAL_PUTC(h__[((v) >> 4) & 0xF]); \

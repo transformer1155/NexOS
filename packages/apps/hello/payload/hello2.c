@@ -87,12 +87,23 @@ static void blit_row(i64 win, int y){
 long hello_main(void){
     put("HELLO2_RING3_WIN nexos.app.hello\n");
 
-    static const char title[] = "hello2";
+    static const char title[] = "你好";
     /* packed wh: w | h<<16 */
     i64 win = sys3(NEX_SYS_WIN_CREATE, (i64)title,
                    (i64)((280u << 16) | 420u), 0);
     if (win < 0){
-        put("HELLO2_WIN_FAIL\n");
+        put("HELLO2_WIN_FAIL rc=");
+        // Print the error code
+        char buf[32];
+        int n = 0;
+        i64 v = win;
+        if (v < 0) { buf[n++] = '-'; v = -v; }
+        char tmp[32]; int tn = 0;
+        if (v == 0) tmp[tn++] = '0';
+        while (v > 0){ tmp[tn++] = '0' + (v % 10); v /= 10; }
+        while (tn--) buf[n++] = tmp[tn];
+        buf[n++] = '\n'; buf[n] = 0;
+        put(buf);
         return (long)win;
     }
     put("HELLO2_WIN_CREATED\n");

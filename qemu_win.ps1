@@ -9,9 +9,18 @@ $ser_port = 1234
 $mon_port = 1235
 
 # 1) launch QEMU (visible window so the user can watch; reduce vCPUs for stability)
+# M-065: audio out (Windows DirectSound backend + Intel HDA codec) and the
+# data disk that carries the media library (FAT32 volume).  Multiple -accel
+# entries are tried in order, so WHPX gives near-native decode when the
+# hypervisor platform is enabled and TCG catches the rest.
 $args = @(
   "-drive", "format=raw,file=$img",
+  "-drive", "format=raw,file=E:\NexOS\NexOS\build\data_vol.raw,if=ide,index=2",
+  "-audiodev", "driver=dsound,id=snd0",
+  "-device", "intel-hda",
+  "-device", "hda-duplex,audiodev=snd0",
   "-m", "256",
+  "-accel", "whpx",
   "-accel", "tcg",
   "-vga", "std",
   "-display", "gtk",

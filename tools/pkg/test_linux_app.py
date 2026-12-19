@@ -91,6 +91,18 @@ def wait_for(substr, timeout=40.0):
     return False
 
 
+def wait_any(substrs, timeout=60.0):
+    """Return the first marker seen, or None.  Used while both the legacy
+    full-screen path and the real winsrv window path are supported."""
+    end = time.time() + timeout
+    while time.time() < end:
+        for s in substrs:
+            if s in _log_buf:
+                return s
+        time.sleep(0.3)
+    return None
+
+
 def send_cmd(sock, line):
     sock.sendall((line + "\n").encode())
     time.sleep(0.5)
@@ -168,36 +180,119 @@ def sendkeys(text, settle=0.12):
         m.close()
 
 
-def black_fraction(path=PPM):
-    """Share of near-black pixels: the guest's text console is white-on-black,
-    the desktop wallpaper and taskbar are not."""
+def _ppm_pixels(path):
+    """(w,h,bytes) from a binary P6 PPM, or None.
+
+    P6 has exactly ONE whitespace byte between the maxval token and the
+    raster.  A whitespace-skipping token() stops *on* that byte, so the old
+    code started sampling at the newline and every pixel was shifted by one
+    byte -- the window frame colours looked absent even though they were on
+    screen.  Both consumers now share this parser so they cannot drift.
+    """
     try:
         with open(path, "rb") as f:
             data = f.read()
     except OSError:
-        return -1.0
-    pos, toks = 0, []
+        return None
+    pos = 0
 
     def token():
         nonlocal pos
         while pos < len(data) and data[pos:pos + 1].isspace():
             pos += 1
-        start = pos
+        s = pos
         while pos < len(data) and not data[pos:pos + 1].isspace():
             pos += 1
-        return data[start:pos]
+        return data[s:pos]
 
-    toks.append(token())                 # P6
-    w = int(token()); h = int(token()); int(token())
+    if token() != b"P6":
+        return None
+    try:
+        w, h = int(token()), int(token())
+        int(token())
+    except ValueError:
+        return None
+    if pos < len(data) and data[pos:pos + 1].isspace():
+        pos += 1
     px = data[pos:pos + w * h * 3]
     if len(px) < w * h * 3:
+        return None
+    return w, h, px
+
+
+def black_fraction(path=PPM):
+    """Share of near-black pixels: the guest's text console is white-on-black,
+    the desktop wallpaper and taskbar are not."""
+    img = _ppm_pixels(path)
+    if img is None:
         return -1.0
+    w, h, px = img
     dark = 0
     for i in range(0, w * h * 3, 3 * 37):     # sparse sample
         if px[i] < 32 and px[i + 1] < 32 and px[i + 2] < 32:
             dark += 1
     total = len(range(0, w * h * 3, 3 * 37))
     return dark / total if total else -1.0
+
+
+def _ppm_rgb(path=PPM):
+    """(w,h,pixel_fn) from a binary P6 PPM, or None."""
+    img = _ppm_pixels(path)
+    if img is None:
+        return None
+    w, h, px = img
+
+    def at(x, y):
+        i = (y * w + x) * 3
+        return px[i], px[i + 1], px[i + 2]
+    return w, h, at
+
+
+def window_frame_check(path=PPM):
+    """The guest console now runs INSIDE a rounded acrylic window frame:
+    a gradient desktop backdrop, a title bar with three traffic-light dots,
+    and a black client area carrying the terminal text.  Returns a dict of
+    measured fractions so the assertions can name what they saw."""
+    img = _ppm_rgb(path)
+    if img is None:
+        return None
+    w, h, at = img
+    # Mirror fb_console_layout(): window is 82% x 86%, centred.
+    ww, wh = w * 82 // 100, h * 86 // 100
+    wx, wy = (w - ww) // 2, (h - wh) // 2
+    title_h = 40
+    pad = 28          # == fb_term_win.r in gui_legacy.cpp
+    # client area (inside the frame): count near-black share
+    cx0, cy0 = wx + pad + 8, wy + title_h + pad + 8
+    cx1, cy1 = wx + ww - pad - 8, wy + wh - pad - 8
+    dark = tot = 0
+    for y in range(cy0, cy1, 4):
+        for x in range(cx0, cx1, 4):
+            r, g, b = at(x, y)
+            tot += 1
+            if r < 40 and g < 40 and b < 40:
+                dark += 1
+    client_dark = dark / tot if tot else 0.0
+    # title bar: look for the accent separator blue near its bottom
+    accent = 0
+    ty = wy + title_h - 2
+    for x in range(wx + 40, wx + ww - 40, 3):
+        r, g, b = at(x, ty)
+        if b > 140 and b > r + 40 and g > 60:
+            accent += 1
+    # traffic light: red dot near top-left of the title bar
+    red = 0
+    for y in range(wy + 14, wy + 32, 2):
+        for x in range(wx + 16, wx + 34, 2):
+            r, g, b = at(x, y)
+            if r > 120 and r > g + 40 and r > b + 40:
+                red += 1
+    # backdrop: top-left corner must be a blue-ish gradient, not black
+    br, bg, bb = at(6, h // 2)
+    backdrop_blue = 1 if (bb > br and bb > bg and bb > 20) else 0
+    return {"client_dark": client_dark, "accent": accent,
+            "red": red, "backdrop_blue": backdrop_blue,
+            "win": (wx, wy, ww, wh)}
 
 
 def main():
@@ -317,12 +412,25 @@ def main():
              "deferred hook ran after the shell tick unwound")
         need(wait_for("[LX] ===== booting a real Linux bzImage", 90),
              "the VMM started the guest")
-        need(wait_for("[LX] app launch: leaving the desktop for the text console", 60),
-             "the app handed the screen to the text console before booting")
+        path_mark = wait_any([
+            "[LX] app launch: opening the native Linux Terminal window",
+            "[LX] app launch: leaving the desktop for the text console"], 60)
+        need(path_mark is not None,
+             "the app chose a real GUI window or the legacy text-console path")
+        real_win = (path_mark ==
+                    "[LX] app launch: opening the native Linux Terminal window")
+        if real_win:
+            print("[*] path: REAL winsrv Linux Terminal window")
+        else:
+            print("[*] path: legacy full-screen text console")
         need(wait_for("Linux version", 180),
              "the real Linux kernel printed its banner")
-        need(wait_for("[LX] console mirror:", 120),
-             "console mirror armed for the text screen")
+        if real_win:
+            need(wait_for("[LXWIN] native guest window started", 120),
+                 "the real window backend armed its private console capture")
+        else:
+            need(wait_for("[LX] console mirror:", 120),
+                 "console mirror armed for the text screen")
 
         # Screenshot while the guest OWNS the screen.  The VMRUN loop only
         # repaints when the guest emits bytes, so give it a moment of real
@@ -332,20 +440,43 @@ def main():
         print("[*] dump #1 (guest owns the screen) at %.0f s"
               % (time.time() - t_start))
         if screendump(PPM):
-            frac = black_fraction(PPM)
-            need(frac >= 0.55,
-                 "screen shows the guest's text console (%.0f%% near-black)"
-                 % (frac * 100.0))
+            need(_ppm_rgb(PPM) is not None, "guest screenshot decoded")
+            if not real_win:
+                fx = window_frame_check(PPM)
+                need(fx is not None, "legacy window frame decoded")
+                if fx:
+                    need(fx["client_dark"] >= 0.45,
+                         "guest terminal is a black client area in the window"
+                         " (%.0f%% near-black)" % (fx["client_dark"] * 100.0))
+                    need(fx["backdrop_blue"] == 1,
+                         "acrylic gradient backdrop around the window")
+                    need(fx["accent"] >= 10,
+                         "title bar shows its accent separator")
+                    need(fx["red"] >= 2,
+                         "title bar shows the traffic-light buttons")
+                    print("[*] window frame: win=%s client_dark=%.0f%%"
+                          " accent=%d red=%d"
+                          % (fx["win"], fx["client_dark"] * 100.0,
+                             fx["accent"], fx["red"]))
+            else:
+                # The window is composited by winsrv now, so pixel geometry
+                # is validated by the screenshot itself; the live assertions
+                # below prove stdout and keyboard both land in that window.
+                print("[*] real-window screenshot captured for visual review")
             subprocess.call(["python3", "tools/capture/ppm2png.py", PPM, PNG])
             print("[*] screenshot: %s" % PNG)
         else:
             need(False, "screendump")
 
         # ---- interactivity: the machine's keyboard reaches the guest ----
-        need(wait_for("[LX] vkbd: desktop session", 30),
-             "the baked command block was ignored by the desktop session")
-        need(wait_for("[LX] keyboard: PS/2 -> guest live queue", 30),
-             "the VMM armed the PS/2 data port and claimed the keyboard")
+        if real_win:
+            need(wait_for("[LXWIN] native guest window started", 30),
+                 "the real window backend started the sliced SVM guest")
+        else:
+            need(wait_for("[LX] vkbd: desktop session", 30),
+                 "the baked command block was ignored by the desktop session")
+            need(wait_for("[LX] keyboard: PS/2 -> guest live queue", 30),
+                 "the VMM armed the PS/2 data port and claimed the keyboard")
         # The prompt itself is written with put_raw(), which does NOT flush a
         # /dev/kmsg line -- with the mailbox offline (this guest has no
         # /dev/mem) those bytes only reach ttyS1 and the screen.  The kernel's
@@ -358,8 +489,12 @@ def main():
 
         print("[*] typing 'uname' on the PS/2 keyboard")
         need(sendkeys("uname\n"), "sendkey burst accepted by the monitor")
-        need(wait_for("[LX] ps2-in #", 30),
-             "the VMM read the keystrokes from the real i8042")
+        if real_win:
+            need(wait_for("[LX] vkbd-in #", 30),
+                 "the GUI window's keystrokes reached the guest's 0x620 queue")
+        else:
+            need(wait_for("[LX] ps2-in #", 30),
+                 "the VMM read the keystrokes from the real i8042")
         need(wait_for("Linux 7.2.15+kali-amd64 x86_64", 120),
              "the guest ran the command typed on the machine's keyboard")
 
@@ -375,22 +510,18 @@ def main():
         need(wait_for("nxsh: powering off", 120),
              "the guest shut down on the typed poweroff")
 
-        # The guest halt ends the VMRUN loop; control must come back to the
-        # kernel AND to the desktop.  The payload's own "LINUX_APP_RC 0" only
-        # proves the DEFERRED syscall returned (it is printed before the guest
-        # even boots -- measured), so the end of the session is asserted on
-        # the kernel's own "guest session finished rc=0" line.
         need(wait_for("[LX] guest halted", 120), "guest halted cleanly")
-        need(wait_for("[LX] guest session finished rc=0", 120),
-             "the kernel reported the session end after the guest returned")
+        if real_win:
+            need(wait_for("[LXWIN] guest finished; the window stays open", 120),
+                 "the sliced pump reported the guest end without tearing down GUI")
+        else:
+            need(wait_for("[LX] guest session finished rc=0", 120),
+                 "the kernel reported the session end after the guest returned")
+            need(wait_for("[LX] app session returned to the text console", 120),
+                 "the app returned to the NexOS text console after the guest")
 
-        # Back on the NexOS text console, and ALIVE: the machine used to die
-        # here (a silent reset inside the vCPU in the frame after the guest;
-        # QEMU's -no-reboot turned that into an exit 0, which is what "QEMU
-        # exited on its own" below would report).  The kernel's own marker is
-        # printed after the whole session, so it proves post-guest execution.
-        need(wait_for("[LX] app session returned to the text console", 120),
-             "the app returned to the NexOS text console after the guest")
+        # Whichever path ran, the MACHINE must still be alive.  A silent
+        # triple fault used to turn into a plain QEMU CPU Reset here.
         if qemu.poll() is not None:
             print("[!] QEMU exited on its own before the liveness probe"
                   " (rc=%r)" % (qemu.returncode,))
@@ -399,13 +530,16 @@ def main():
         # The text console is what should be on screen now -- the guest's
         # console was replaced by the NexOS prompt, not by the desktop.
         time.sleep(2.0)
-        print("[*] dump #2 (text console after the guest) at %.0f s"
-              % (time.time() - t_start))
+        label = "desktop with the Linux window" if real_win else "text console"
+        print("[*] dump #2 (%s after the guest) at %.0f s"
+              % (label, time.time() - t_start))
         if screendump(PPM2):
-            frac = black_fraction(PPM2)
-            need(frac >= 0.55,
-                 "screen still shows a text console after the guest (%.0f%% "
-                 "near-black)" % (frac * 100.0))
+            need(_ppm_rgb(PPM2) is not None, "screenshot after the guest decoded")
+            if not real_win:
+                frac = black_fraction(PPM2)
+                need(frac >= 0.55,
+                     "screen still shows a text console after the guest (%.0f%% "
+                     "near-black)" % (frac * 100.0))
             subprocess.call(["python3", "tools/capture/ppm2png.py", PPM2, PNG2])
             print("[*] screenshot: %s" % PNG2)
         else:

@@ -17,6 +17,15 @@
 #include "guest_blob.h"         /* minimal guest payload (guest_smoke.asm) */
 #include "plugin_manager.h"    /* svc_fn, svc_lookup */
 
+/* Native in-kernel SVM terminal window (defined in .attic64/kernel64.cpp).
+ * Keep this backend file ignorant of the VMM internals: it only drives a
+ * small C ABI so the GUI can stay backend-agnostic. */
+extern "C" int  nexos_lxwin_start(void);
+extern "C" int  nexos_lxwin_pump(uint32_t us);
+extern "C" int  nexos_lxwin_read_fb(void** fb, int* w, int* h);
+extern "C" int  nexos_lxwin_key(int keysym);
+extern "C" void nexos_lxwin_stop(void);
+
 #include <stdint.h>
 
 /* ---- vnc_client services (resolved lazily) ----------------------------- */
@@ -252,4 +261,56 @@ void lgb_use_vmm_if_available(void) {
         pm_serial("\n");
         lgb_set_backend(&g_lgb_vmm);
     }
+}
+
+/* ---- native Linux terminal window backend ----------------------------
+ * The full Kali guest in kernel64.cpp is a real SVM VM, not the smoke
+ * payload above.  It cannot be driven by vmm_run_once(): one VMRUN blocks
+ * until the guest powers off.  These bridges instead hand the GUI a short
+ * slice per frame, so the compositor keeps painting and the guest console
+ * lives in a private framebuffer rather than on the LFB. */
+static int g_lxw_launched = 0;
+
+static int  lxw_b_init(void)    { g_lxw_launched = 0; return 0; }
+static int  lxw_b_launch(void) {
+    int rc = nexos_lxwin_start();
+    if (rc == 0) g_lxw_launched = 1;
+    return rc;
+}
+static int  lxw_b_shutdown(void) {
+    if (!g_lxw_launched) return 0;
+    nexos_lxwin_stop();
+    g_lxw_launched = 0;
+    return 0;
+}
+static int  lxw_b_active(void)  { return g_lxw_launched; }
+static int  lxw_b_poll(uint32_t now_ms) {
+    (void)now_ms;
+    if (!g_lxw_launched) return 0;
+    /* 1 ms per GUI loop pass: the loop is tight (no render_all needed), so
+     * this still keeps the guest near full speed while leaving ~1 ms windows
+     * for PS/2 and COM1 polling. */
+    (void)nexos_lxwin_pump(1000u);
+    return 1;                       /* keep the window repainted */
+}
+static int  lxw_b_read_fb(void** fb, int* w, int* h) {
+    return nexos_lxwin_read_fb(fb, w, h);
+}
+static int  lxw_b_send_input(int mx, int my, int btn, int keysym) {
+    (void)mx; (void)my; (void)btn;
+    if (keysym == 0) return 0;      /* pointer events: focus only */
+    return nexos_lxwin_key(keysym);
+}
+static const char* lxw_b_status(void) {
+    return g_lxw_launched ? "Linux Terminal - native SVM" : "Starting Linux Terminal...";
+}
+
+static const LinuxGuestBackend g_lgb_lxwin = {
+    lxw_b_init, lxw_b_launch, lxw_b_shutdown, lxw_b_active, lxw_b_poll,
+    lxw_b_read_fb, lxw_b_send_input, lxw_b_status,
+};
+
+void lgb_use_native_linux_window(void) {
+    g_backend = &g_lgb_lxwin;
+    pm_serial("[LXWIN] native Linux window backend selected\n");
 }

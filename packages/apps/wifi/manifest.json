@@ -1,0 +1,41 @@
+{
+  "id": "nexos.app.wifi",
+  "name": "WiFi Setup",
+  "version": "1.0.0",
+  "abi": 1,
+  "runtime": "native",
+  "entry": "ring3/wifi.bin",
+  "publisher": "NexOS",
+  "description": "Native ring-3 panel for the kernel-owned VIRTUAL WiFi link (QEMU exposes no 802.11 adapter). Scans emulated APs, connects/disconnects, and shows the real net.cpp guest IP.",
+  "license": "MIT",
+  "provides": [
+    "app.wifi"
+  ],
+  "capabilities": [
+    "GUI_WINDOW",
+    "EV_INPUT",
+    "NET_TCP"
+  ],
+  "window": {
+    "max": 1,
+    "default": [
+      420,
+      280
+    ],
+    "layer": "normal"
+  },
+  "desktop": {
+    "categories": [
+      "System",
+      "Settings"
+    ],
+    "icon": "icon.png"
+  },
+  "sandbox": {
+    "address_space": "process",
+    "heap_mb": 4,
+    "network": true,
+    "restart": "no"
+  },
+  "requires": []
+}

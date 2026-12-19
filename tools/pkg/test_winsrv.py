@@ -272,10 +272,14 @@ def main():
         mon.sendall(b"sendkey 1\n")
         need(wait_for("[K64-SCHED] launch nexos.app.about", 60),
              "hotkey '1' did not launch about through the scheduler")
-        #  P2d: about is a one-shot payload -> its first tick runs to the
-        #  plain SYS_EXIT and the scheduler reaps it (rc=69 = 0x45).
-        need(wait_for("[K64-SCHED] reap pid=1 nexos.app.about rc=69", 60),
-             "one-shot about was not reaped with its real exit code")
+        #  M-061: about became a RESIDENT window app (it used to be a
+        #  one-shot that painted and exited inside one tick).  rc forwarding
+        #  is still proven by hello (reap rc=67) and by the reap-on-close
+        #  path for every resident payload.
+        need(wait_for("ABOUT_PAINTED", 60),
+             "about never painted its window on the first tick")
+        need(not re.search(r"\[K64-SCHED\] reap [^\n]*about", log_data()),
+             "resident about was reaped while its window was still open")
         time.sleep(1.0)
 
         # run the packages over the serial console
@@ -313,7 +317,7 @@ def main():
              "`pkgs list` probes")
 
         # ---- P2d: title-bar drag through the production gesture path ----
-        mh = re.search(r"\[K64-WINSRV\] win_create Monitor 420x280 at "
+        mh = re.search(r"\[K64-WINSRV\] win_create .+? 420x280 at "
                        r"\d+,\d+ -> handle (\d+)", log_data())
         need(mh is not None, "monitor window handle not found for the drag")
         if mh:
@@ -353,7 +357,9 @@ def main():
     # P2c: the shell hotkey may have launched another package first, so
     # hello's window is no longer guaranteed handle 1 / the first cascade
     # slot -- match the record, not the placement.
-    need(re.search(r"\[K64-WINSRV\] win_create hello2 420x280", data) is not None,
+    # M-061: titles are UTF-8 Chinese now, so match the geometry instead of
+    # the ASCII title (the serial log is decoded latin-1 -> mojibake).
+    need(re.search(r"\[K64-WINSRV\] win_create .+ 420x280", data) is not None,
          "win_create did not produce the expected handle line")
     need("HELLO2_RING3_WIN nexos.app.hello" in data, "payload identity missing")
     need("HELLO2_WIN_CREATED" in data, "win_create syscall path broken")
@@ -372,7 +378,7 @@ def main():
     need("\nHALT" not in data, "kernel hard-halted")
 
     # ---- P2: window server (decorations, focus, native app rewrites) ----
-    need("[K64-WINSRV] win_create Monitor 420x280" in data,
+    need(re.search(r"\[K64-WINSRV\] win_create .+ 420x280", data) is not None,
          "monitor payload did not create its window")
     need("MONITOR_RING3_WIN nexos.app.monitor" in data, "monitor identity missing")
     need("MONITOR_STAT_OK" in data, "NEX_SYS_STAT failed in the monitor payload")
@@ -391,8 +397,12 @@ def main():
     need("ABOUT_PKG_OK" in data,
          "NEX_SYS_PKG_LIST failed in the about payload (PKG_LIST cap?)")
     need("ABOUT_PAINTED" in data, "about payload never finished painting")
-    need(re.search(r"\[K64-SCHED\] reap pid=\d+ nexos\.app\.about rc=69", data),
-         "about payload did not exit 0x45 through the scheduler")
+    #  M-061: about is resident, so prove liveness through `pkgs ps` (tick
+    #  counter) instead of the old one-shot reap rc=69.
+    need(re.search(r"pid=\d+ nexos\.app\.about ticks=\d+", data) is not None,
+         "about never became a live resident process")
+    need("ABOUT_ATTACH_FAIL" not in data, "SURFACE_ATTACH was refused (about)")
+    need("ABOUT_COMMIT_FAIL" not in data, "SURFACE_COMMIT was refused (about)")
     need("*** USER-MODE FAULT" not in data, "a user fault escaped (P2 payloads)")
 
     # ---- P2d: process scheduler ------------------------------------------
