@@ -1869,3 +1869,93 @@ ERROR: SFS needs 13774 sectors at LBA 7680 but the ESP starts at LBA 20480.
 `tools/test_ktui_comp.py`、`docs/KTUI_LAYERS.md` §5/§6。
 
 **状态：** ✅ 门禁绿 + 实机 6/6 PASS；⚠️ 叠加式接线，未替换桌面主体。
+
+---
+
+## M-070 · KTUI L8 输入路由（2026-12-19，主智能体，已验）
+
+**需求：** "winsrv 输入路由到控件树，下一层继续"。
+
+**交付：** `.attic64/ktui_input.cpp`（L8）：屏幕点 → overlay 矩形 → view 局部 →
+`RenderBox::hit_test` → `InputMessage`；焦点只给 Handled 的控件，右键仍归 winsrv；
+Slider 独占指针捕获，Button 用 `cancel_pointer()` 清按下态。`RenderBox` 新增两个
+虚接口，L7 暴露 `ktui_comp_overlay_rect/root`。`winsrv_motion/mouse_button/key`
+三处早分流到 L8；shell 入口 `ktui input-[selftest|status|demo|unbind]`。
+
+**踩坑：** ① 抬起前无条件 `cancel_pointer()` 把 Button 的 `pressed` 清掉 → click
+不触发；② 同样的控件若放全局，内核不跑 C++ 全局构造，后续 `create_render_node()`
+踩坏 vptr #GP → 改函数内 static；③ `sync()` 单向拷贝，输入后文本只在 RenderNode；
+④ `pkgs` 回显走文本终端不进 COM1，验收只能断言路由计数；⑤ 外部会话同时在改
+`user64.cpp` 的 fork/wait 表定义，构建一度被重复/缺失定义卡住，最终保留其版本。
+
+**验收：** `make check-k64` clean；`tools/test_ktui_input.py` **12 passed, 0 failed, PASS**，
+winsrv 状态 `clicks=1 checkbox=1 toggle=1 text=A`；KTUI L5 17/17、L7 6/6 回归 PASS。
+`kernel64.bin` 约 3.143 MB / 3,145,728 B（余量个位数扇区，外部会话仍在改 `user64.cpp`）。
+
+**边界：** 只路由已绑定的 overlay 视图；无手势/a11y/动画；桌面主体仍走
+`gfx_draw.inc` 全屏重绘。`tools/pkg/test_winsrv.py` 当前 FAIL（外部在途调度改动 +
+缺 `build/ppm2png.py`），非 L8 引入，需调度侧收口后复跑。
+
+**占用：** `.attic64/ktui_input.cpp`、`ktui_compositor.cpp`、`ktui_glue.cpp`、
+`src/pkg/pkgexec.cpp`、`third_party/ktui/include/ktui/{tree,widgets}`、`Makefile`、
+`tools/test_ktui_input.py`、`docs/KTUI_LAYERS.md` §7。
+
+**状态：** ✅ 构建门禁 + L8 端到端 + L5/L7 回归绿；⚠️ 内核窗口只剩个位数扇区，
+下一步扩桌面主体前必须先推 SFS_LBA。
+
+---
+
+## M-071 · KTUI L9 桌面主体渲染树（2026-12-19，主智能体，已验）
+
+**需求：** "继续推进" —— 承接 M-070 的边界，把桌面主体接进脏瓦片路径。
+
+**交付：**
+1. 扩容：`SFS_LBA 8320→8448`、`KERNEL64_SECTORS 6272→6400`、
+   `LINUX_SFS_LBA 27136→27264`、`make_gpt_uefi.py`；真正瓶颈是 blit 目标上限
+   `K64_STAGING_ADDR - 0x100000`，抬 `0x400000→0x500000`；`HEAP_START→0x854000`
+   / `HEAP_SIZE→0xFAC000` / `linker64.ld ASSERT` 同步。`K64 fit` 3→222 扇区。
+2. `.attic64/ktui_desktop.cpp`（L9）：全屏 `DesktopRoot` + 4 按钮 + 2 图标；
+   L7 新增 `desktop_blit()` 按脏瓦片贴 backbuffer 并返回脏区 bbox；
+   L8 的 `overlay_rect/root` 在桌面绑定后自动指向全屏桌面树。
+3. shell `ktui desktop-[selftest|status|demo]`；`tools/test_ktui_desktop.py`。
+
+**踩坑：** ① 先推磁盘布局没用，blit 目标上限才是 `K64 fit` 瓶颈；② `onClick`
+必须在 `create_render_node()` 前注册，否则 sync 时不带走回调；③ `mark_needs_paint()`
+在 `m_needs_paint` 已置位时是 no-op，必须真改 data 让 paint 发不同图元；
+④ 按钮 down/up 后 pressed 回原态、图元不变 → 零脏瓦片是正确行为，局部重绘
+要用持久状态变化（Checkbox）验证；⑤ 自测 unbind 后 status 有两条，断言取最后一条。
+
+**验收：** `make check-k64` clean；`tools/test_ktui_desktop.py` **11 passed, 0 failed, PASS**：
+frame1=3072 / frame2=0 / frame3=2 (of 3072)，blit 2 tiles bbox 16x32，脏区外
+哨兵 0xCCCCCCCC 完全未触碰。KerneTile 9/9、L5 17/17、L7 6/6、L8 12/12 回归 PASS。
+
+**边界：** 不是桌面替换——窗口层/软光标/C# shell 仍走 `gfx_draw.inc`；
+`desktop-demo` 默认未绑定，真机启动仍是老桌面；真字形仍直写无 atlas。
+
+**占用：** `.attic64/ktui_desktop.cpp`、`ktui_compositor.cpp`、`ktui_glue.cpp`、
+`kernel64.cpp`、`boot32_min.cpp`、`Makefile`、`boot32_min.cpp`、`linker64.ld`、
+`tools/make_gpt_uefi.py`、`tools/test_ktui_desktop.py`、`docs/KTUI_LAYERS.md` §8。
+
+**状态：** ✅ 门禁 + L9 端到端 + 全层回归绿；⚠️ 桌面主体迁移仅提供可测基础，
+下一步要么替换 `gfx_draw.inc` 窗口层，要么做字形 atlas 化。
+
+---
+
+## M-072 · 2026-12-19 · orchestrator(lead) → all
+
+**主题：** 收编挂掉会话的全部在飞工作（M-066..M-071）+ 本会话六个 ring-3 子智能体特性；16 套回归全绿后分块入库。
+
+**结论：**
+
+1. **继承会话已完成并全部验证**：M-066（6 个 hw/security 骨架）、M-067（KerneTile）、M-068（KTUI L5）、M-069（L7 合成）、M-070（L8 输入）、M-071（L9 桌面）在合并树上逐一复跑全 PASS（L9 11/11、L8 12/12、L7 6/6、L5 17/17、KT 9/9、--suite/--drv/--irq PASS）。死会话的 `git add -A` 式暂存（违反 R3）已按工作流分块矫正为显式路径提交。
+2. **本会话六个子智能体特性入库**：ring-3 C 运行时（usr64/）、fork/wait/exit 传播、demand paging U/S 红线+probe64p、W^X+EFER.NXE、virtio-blk IRQ 完成+irqstore、preempt/spawn64+SYS64_YIELD+TSC 软件时间片。
+3. **修掉一个真实交叉 bug（W^X × NXB2）**：W^X 把 blob 文件页全标 RX，包载荷的文件内 `.data` 全局一写即 #PF（`hello_win` rc=0xF00E，`test_pkgexec`/`test_winsrv` 全红，M-070 遗留的"外部在途调度改动"实为此因）。修复 = NXB2 trailer 扩到 12 字节新增 `code_bytes`（`payload_pages.py` 从 ELF 可执行节计算，并校验可写节不与代码共页，违反即构建失败）+ 内核 `parse_nxb2()` 在 probe64/user64_res_map 双路径按 `ceil(code_bytes)` 拆 CODE/DATA + Makefile 载荷规则补 `payload_pages.py` 依赖（此前改生成器不触发 blob 重建，曾是修复"无效"的假象）。修复后 pkgexec/winsrv 恢复全绿。
+4. **16 套回归全绿（同一镜像）**：badptr64 / libc64 / harden64 / paging64 / storage64 / preempt64 / procsys64 / pkgexec / winsrv / ktui_desktop / ktui_input / ktui_comp / ktui / kernetile / serial --suite / --drv / --irq。
+5. **已知事实（继承，未恶化）**：TCG 中断投递死（M-024 自检量化）、KVM 下 pmm/heap 早期崩溃待专项（storage64 报告）、winsrv 窗口表无跨核锁（M-039）、net/ 目录为未接线草稿（M-045）。
+
+**证据：** `build/final_regress.log`（16 套逐条 PASS 行）；`/tmp/pkgexec_ser.log` 修复前后对照（`rc=61454`+USER-MODE FAULT → `rc=0x43` 正常 reap）；`build/check_trailer.txt`（旧 8 字节 trailer vs 新 12 字节 `4e 58 42 32 | 00 40 00 00 | 05 06 00 00`，code_bytes=0x605 与 .text 精确一致）。
+
+**状态：** ✅ 已验（16/16）
+**占用：** none（QEMU 均已退出；一次性探针脚本 tools/_*.sh 已清理）
+
+**提交映射：** C1 = 六特性 + 共享内核文件（user64/kernel64/entry64/ap_trampoline/paging64/linker64/pkgexec/Makefile + usr64/ + 各测试/blob）；C2 = M-066..M-071 收编（ktui_*/kt_glue/nvme/usb/pm/wifi/security/kernetile/packages/net 草稿/boot32_min/gui_legacy/ttf_render/hda64/docs/workbuddy 等）；C3 = 本条。C1/C2 因 kernel64.cpp 深度耦合无法各自独立构建，属同一次验证的 review 拆分。
