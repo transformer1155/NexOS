@@ -1,4 +1,4 @@
-# KerneTile 移植补丁记录（M-067）
+# KerneTile 移植补丁记录（M-067，M-072 增补）
 
 上游：<https://github.com/Laster-dev/KerneTile>（MIT，见 `LICENSE`）
 拉取脚本：`tools/fetch_kernetile.sh`
@@ -166,3 +166,50 @@ QEMU headless 启动 → 登录 → `kt status` / `kt selftest`。
 - `frame3 dirty tiles = 6 (of 16)` —— 1px 移动只重绘 6/16 瓦片
 
 另有 `px(17,17) = 255,0,0` 证明四角圆角走的是真 SDF 而非直角。
+
+## M-072 增补：atlas 头的取用（字形 IsGlyph 路径）
+
+`include/kernetile/atlas/` 三个头自 M-067 起就 vendored 但从未被编译。M-072
+把字形接进 `IsGlyph` 脏瓦片路径时按"优先移植"原则取用：
+
+- **`atlas_types.hpp` + `shelf_packer.hpp`：原样 include，零 diff。**
+  `ShelfAtlasPacker`（Best-Height-Fit shelf）在 `-Ithird_party/kernetile/shim`
+  垫片下直接可用（`<optional>`/`<algorithm>` freestanding 可用，`<vector>`
+  走 shim）。它被嵌入 `ktui_compositor.cpp` 的字形图集管理器——但最终打包
+  用的是 `font_atlas.hpp` 里等价的定长 shelf 实现，见下。
+- **`dynamic_atlas.hpp`：未采用**。原因有二：(1) 它的像素缓冲是
+  `std::vector<uint8_t>`，grow 失败走 shim 的 `kt_oom()` **停机**语义——
+  内核渲染路径对一个 128 KiB 的图集不能接受停机，改走 `kt_alloc` 返回
+  nullptr 的优雅降级（图集分配失败 → draw_text 退回半透明占用带）；
+  (2) 它的增量脏矩形列表是 GPU 纹理上传用的，CPU 光栅器直读内存用不上。
+  它的 **1px 防渗色边距 + 边框置零**约定被保留（`font_atlas.hpp` 的
+  `kPad`）。
+
+### 与上游 DynamicAtlas 的布局差异（`third_party/ktui/include/ktui/paint/font_atlas.hpp`）
+
+| 上游 DynamicAtlas | NexOS font_atlas |
+|---|---|
+| `std::vector<Shelf>` 货架 | 定长数组推进（512x256 图集最多 ~96 排） |
+| `std::vector<uint8_t>` 像素（kt_oom 停机） | `kt_alloc` 一次分配，失败 nullptr 降级 |
+| 分配失败置 `m_overflowed` 由调用方 reset | 图集/槽表满 → 拒绝新 key → 占用带兜底 |
+| 槽位可被调用方 reset 后重用 | **槽矩形终身固定**（见下） |
+| `AtlasRegion` 16-bit 定点 UV | 同一套 16-bit 定点（`u*65535+0.5`） |
+
+**槽矩形终身固定**是 NexOS 侧的硬约束：DirtyTracker 对 80B 图元整哈希，
+`atlas_u0..v1` 逐帧不变才拿得到零脏瓦片。上游 reset-重分配模型会移动槽位
+→ 图元变 → 静止帧也全脏。因此不做 LRU 逐出/搬移，key（FNV-1a 64 of
+text^px）→ 槽号 → 矩形三段映射全静态；图集满时拒绝新 key，draw_text 退回
+占用带（512x256 ≈ 数百个 UI 字符串槽位，实机不触发）。
+
+### 顺带修掉的组合器 blit 两处语义错（`.attic64/ktui_compositor.cpp`）
+
+1. **预乘当 straight 用**：RGBA8 缓冲是预乘（`tile_r = color*cov`），旧 blit
+   直接按 straight 混合 → 半透明有效 alpha 被平方（0.18 带实际 0.032）、
+   字形 AA 边缘偏暗。现在先反预乘再混合。
+2. **脏瓦片叠写**：脏瓦片 RGBA 是整瓦片从零重算的完整内容（本层无
+   IsBackdropFilter，`load_from_dst` 恒 false），旧 blit 把它往上一帧的
+   surface 像素上叠 → 同一瓦片每重绘一次墨水浓一档（自测抓到 8→12→14）。
+   现在统一与 `v.bg` 混合（a==0 直接写 bg 语义不变）。
+
+验证：`python3 tools/test_ktui_atlas.py build/os_v2.img`（M-072 验收，含
+打包/UV/脏瓦片模型/像素等价/无残影五组断言），KTUI 全层回归不破。

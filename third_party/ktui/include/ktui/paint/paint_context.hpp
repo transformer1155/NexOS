@@ -7,6 +7,7 @@
 #include <ktui/layout/box_constraints.hpp>
 #include <ktui/theme/theme.hpp>
 #include <ktui/paint/font_engine.hpp>
+#include <ktui/paint/font_atlas.hpp>
 #include <kernetile/core/primitives.hpp>
 #include <vector>
 
@@ -36,42 +37,11 @@ inline float linear_to_srgb(float c) noexcept {
     return kLut[i] + (kLut[i+1] - kLut[i]) * f;
 }
 
-// ---- L7 compositor text bridge ------------------------------------------
-// KerneTile 的实心图元没有字形通道（IsGlyph 需要 R8 atlas，内核没有打包器）。
-// draw_text 因此把每次文本绘制记录成一条 TextRun，由 L7 合成阶段用内核
-// ttf_render 直接写进 0x00RRGGBB surface。单线程假设（与光栅器一致）。
-struct TextRun {
-    const char* text;
-    float x, y;
-    int px;
-    uint32_t color;      // 0x00RRGGBB, already sRGB-encoded
-};
-
-inline TextRun* text_run_storage() noexcept {
-    static TextRun s_runs[64];   // inline function static: one instance across TUs
-    return s_runs;
-}
-inline int& text_run_count_ref() noexcept {
-    static int s_count = 0;
-    return s_count;
-}
-inline void reset_text_runs() noexcept { text_run_count_ref() = 0; }
-inline int text_run_count() noexcept { return text_run_count_ref(); }
-inline const TextRun& text_run_at(int i) noexcept { return text_run_storage()[i]; }
-inline void add_text_run(const char* text, float x, float y, int px,
-                         float r, float g, float b) noexcept {
-    int& n = text_run_count_ref();
-    if (n >= 64 || !text || !text[0]) return;
-    TextRun& t = text_run_storage()[n++];
-    t.text = text;
-    t.x = x; t.y = y; t.px = px;
-    const auto q = [](float c) -> uint32_t {
-        float v = linear_to_srgb(c);
-        if (v < 0) v = 0; else if (v > 1) v = 1;
-        return static_cast<uint32_t>(v * 255.0f + 0.5f);
-    };
-    t.color = (q(r) << 16) | (q(g) << 8) | q(b);
-}
+// ---- M-072：旧的 TextRun 直写桥已删除 -------------------------------------
+// 曾经 draw_text 把文本记成 TextRun，L7 合成后在 surface 上用 ttf_render
+// 直写真字形并手动清上一帧。现在字形走 R8 atlas -> IsGlyph 图元（见
+// font_atlas.hpp），文字与普通图元一样进 TileBinner/DirtyTracker/CpuTile
+// Rasterizer 的脏瓦片路径，直写与清帧两处补丁随之删除。
 
 class PaintContext {
 public:
@@ -115,29 +85,52 @@ public:
         draw_rect(Rect{r.max_x - blur, r.min_y, r.max_x, r.max_y}, e, radius);
     }
 
-    // 文本：优先走 IFontEngine 光栅化为 alpha mask，再发一个带 alpha 的图元。
-    // 未接字体引擎时退化为实心框（可见但不优美），便于无字体环境下做布局自测。
+    // 文本：优先走 R8 atlas（font_atlas.hpp），把整串字形打包进图集并发射一条
+    // IsGlyph 图元 —— 从而进入 TileBinner / DirtyTracker / CpuTileRasterizer
+    // 的脏瓦片路径，文字变化与普通图形一样只重绘脏瓦片。图集未就绪 / 已满 /
+    // 光栅化失败时退化为半透明占用带（仍参与脏瓦片追踪，仅视觉上是模糊块）。
     void draw_text(const char* text, PointF pos, float size, Color color,
                    FontWeight weight = FontWeight::Regular) noexcept {
         if (m_out == nullptr || text == nullptr || text[0] == '\0') return;
+        int px = size < 1 ? 1 : (size > 72 ? 72 : static_cast<int>(size + 0.5f));
+
+        font_atlas::GlyphRegion reg{};
+        if (font_atlas::ensure_glyph(text, px, reg)) {
+            const float w = static_cast<float>(reg.content_w);
+            const float h = static_cast<float>(reg.content_h);
+            const float gx = pos.x + m_off.x, gy = pos.y + m_off.y;
+            const float a = clamp01(color.a * m_opacity);
+            if (a <= 0.0f) return;
+            kernetile::core::UiPrimitive p{};
+            p.min_x = gx; p.min_y = gy;
+            p.max_x = gx + w; p.max_y = gy + h;
+            // color 存 sRGB 预乘值；IsGlyph 光栅器用它作前景色。
+            p.color_r = linear_to_srgb(color.r) * a;
+            p.color_g = linear_to_srgb(color.g) * a;
+            p.color_b = linear_to_srgb(color.b) * a;
+            p.color_a = a;
+            p.border_width = 0.0f;   // glyph 无描边；StemDarkening 未启用，gamma 关
+            p.atlas_u0 = static_cast<uint16_t>(reg.u0 * 65535.0f + 0.5f);
+            p.atlas_v0 = static_cast<uint16_t>(reg.v0 * 65535.0f + 0.5f);
+            p.atlas_u1 = static_cast<uint16_t>(reg.u1 * 65535.0f + 0.5f);
+            p.atlas_v1 = static_cast<uint16_t>(reg.v1 * 65535.0f + 0.5f);
+            p.flags = static_cast<uint16_t>(
+                kernetile::core::PrimitiveFlags::IsGlyph |
+                kernetile::core::PrimitiveFlags::HasLinearColor);
+            p.clip_index = kernetile::core::INVALID_INDEX_U16;
+            m_out->push_back(p);
+            return;
+        }
+
+        // 无字体 / 图集不可用：半透明占用带标记文本位置（自测仍可判断布局）
         IFontEngine* fe = font_engine();
+        float aw = size * 0.62f * static_cast<float>(strlen_(text));
         if (fe != nullptr && fe->ready()) {
             const GlyphMetrics m = fe->measure_utf8(text, size, weight);
-            if (m.advance > 0.0f && m.advance < 4096.0f) {
-                // 淡占用带让脏瓦片追踪知道这块区域有内容；真正的字形由 L7
-                // 合成阶段用 ttf_render 覆盖写入（见 ktui_compositor.cpp）。
-                Color ink = color; ink.a *= 0.18f;
-                draw_rect(Rect::from_xywh(pos.x, pos.y, m.advance, m.height > 0 ? m.height : size*1.25f),
-                          ink, 0.0f);
-                int px = size < 1 ? 1 : (size > 72 ? 72 : static_cast<int>(size + 0.5f));
-                add_text_run(text, pos.x + m_off.x, pos.y + m_off.y, px,
-                             color.r, color.g, color.b);
-                return;
-            }
+            if (m.advance > 0.0f && m.advance < 4096.0f) aw = m.advance;
         }
-        // 无字体：空心矩形标记文本位置（自测仍可判断布局是否正确）
-        draw_rect(Rect::from_xywh(pos.x, pos.y, size * 0.6f * strlen_(text), size * 1.2f),
-                  Color{color.r,color.g,color.b,color.a*0.35f}, 0.0f, 1.0f);
+        draw_rect(Rect::from_xywh(pos.x, pos.y, aw, size * 1.25f),
+                  Color{color.r, color.g, color.b, color.a * 0.18f}, 0.0f);
     }
 
     size_t primitive_count() const noexcept { return m_out ? m_out->size() : 0; }

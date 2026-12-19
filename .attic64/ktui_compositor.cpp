@@ -8,16 +8,19 @@
 //  DirtyTracker 的 16x16 脏瓦片 —— 图元不变时 render() 收到 0 个脏瓦片，
 //  合成阶段一块像素都不用写。
 //
-//  两个刻意的取舍（别当成完整 DWM）：
-//   1. 字形不走 KerneTile IsGlyph atlas：内核没有 R8 atlas 打包器。PaintContext
-//      把文本记成 TextRun，本层在瓦片合成后用内核 ttf_render 直接写真字形到
-//      surface。占用带图元仍参与脏瓦片追踪，所以文字区域的变化会被发现。
+//  一个刻意的取舍（别当成完整 DWM）：
+//   1. 字形走 KerneTile IsGlyph atlas（M-072）：PaintContext 在 paint 阶段把
+//      整串文字光栅化进 R8 atlas（font_atlas.hpp，shelf 布局 + 稳定 UV），
+//      发一条 IsGlyph 图元。字形与普通图形一样进 TileBinner/DirtyTracker/
+//      CpuTileRasterizer 的 16x16 脏瓦片路径，文字变化只重绘相关脏瓦片；
+//      不再有"直写真字形 + 清上一帧字形"补丁。
 //   2. surface 一律紧凑 (pitch == w, origin 0,0)；贴到桌面 backbuffer 的
-//      偏移由 overlay() 负责，这样 ttf_render_set_surface 不必支持 pitch。
+//      偏移由 overlay() 负责。
 //
 //  约束：单线程（KT_THREAD_LOCAL=static，线程池关闭）；kt_alloc 16B 对齐。
 // =============================================================================
 #include <ktui.h>
+#include <ktui/paint/font_atlas.hpp>
 #include <kernetile/tile/tile_grid.hpp>
 #include <kernetile/tile/tile_binner.hpp>
 #include <kernetile/tile/dirty_tracker.hpp>
@@ -31,20 +34,92 @@ extern "C" {
 void* kmalloc(unsigned int size);
 void  kfree(void* p);
 int   ttf_render_ready(void);
+int   ttf_render_init(int (*read_file)(int fs_type, const char* name,
+                                      uint8_t* buf, int bufsize));
 int   ttf_measure(const char* text, int font_size);
-void  ttf_render_set_surface(const void* srf);
-int   render_text_ttf(const char* text, int x, int y, int font_size,
-                      uint32_t color);
+int   ttf_raster_mask(const char* text, int font_size,
+                      uint8_t* out, int out_w, int out_h, int stride,
+                      int* out_advance);
+int   kern_fs_read(const char* name, unsigned char* buf, int bufsize);
 }
 extern "C" void* kt_alloc(size_t bytes) noexcept;
 extern "C" void  kt_free(void* p) noexcept;
 
-// 与 ttf_render.h 的 TtfSurface 二进制同构（C ABI，不 include 它的 C++ 头）。
-struct TtfSurfaceBridge {
-    uint32_t* pixels;
-    int       w;
-    int       h;
+namespace {
+
+// M-072 自测用字体桥：headless 里 gui_init 不跑（font=NOT INIT），atlas 自测
+// 需要真字形，于是经内核 kern_fs_read（SFS，镜像里带 msyh.ttf）自举
+// ttf_render_init。幂等；SFS 没有字体文件时返回非 0，自测据此跳过。
+int atlas_read_file_cb(int fs_type, const char* name,
+                       uint8_t* buf, int bufsize) noexcept {
+    (void)fs_type;
+    return kern_fs_read(name, buf, bufsize);
+}
+
+// M-072 自测用 IFontEngine（与 ktui_glue.cpp 的 NexosFontEngine 同语义：全部走
+// ttf_render 的 measure/raster_mask 出口）。引擎与探针盒都必须是函数内
+// static —— 内核不跑 C++ 全局构造函数（见 docs/KTUI_LAYERS.md §7）。
+class CompFontEngine final : public ktui::IFontEngine {
+public:
+    bool ready() const noexcept override { return ttf_render_ready() != 0; }
+    ktui::GlyphMetrics measure_utf8(const char* text, float size,
+                                    ktui::FontWeight) const noexcept override {
+        ktui::GlyphMetrics m{};
+        if (!text || !ready()) return m;
+        const int px = size < 1 ? 1 : (size > 72 ? 72 : static_cast<int>(size + 0.5f));
+        const int w = ttf_measure(text, px);
+        if (w > 0) {
+            m.advance = static_cast<float>(w);
+            m.width = m.advance;
+            m.height = static_cast<float>(px) * 1.25f;
+        }
+        return m;
+    }
+    bool rasterize_utf8(const char* text, float size, ktui::FontWeight,
+                        uint8_t* out, uint32_t out_w, uint32_t out_h,
+                        uint32_t& out_advance) const noexcept override {
+        out_advance = 0;
+        if (!ready() || !text || !out || out_w == 0 || out_h == 0) return false;
+        const int px = size < 1 ? 1 : (size > 72 ? 72 : static_cast<int>(size + 0.5f));
+        int adv = 0;
+        const int wrote = ttf_raster_mask(text, px, out,
+                                          static_cast<int>(out_w),
+                                          static_cast<int>(out_h),
+                                          static_cast<int>(out_w), &adv);
+        out_advance = adv > 0 ? static_cast<uint32_t>(adv) : 0u;
+        return wrote != 0;
+    }
 };
+
+// 探针盒：只画一条文本（或等几何的实心矩形），文字内容/矩形可换，用来验证
+// 脏瓦片模型与像素等价。边界外不画任何东西，保证 prims == 1。
+class TextProbeBox final : public ktui::RenderBox {
+public:
+    const char* text{""};
+    float tx{0.0f}, ty{0.0f}, fs{14.0f};
+    void perform_layout() noexcept override {}
+    void paint(ktui::PaintContext& p) noexcept override {
+        p.draw_text(text, {tx, ty}, fs, ktui::Color{1.0f, 1.0f, 1.0f, 1.0f});
+    }
+    ktui::InputMessageResult handle_input_message(const ktui::InputMessage&) noexcept override {
+        return ktui::InputMessageResult::Ignored;
+    }
+};
+
+class RectProbeBox final : public ktui::RenderBox {
+public:
+    float rx{0.0f}, ry{0.0f}, rw{0.0f}, rh{0.0f};
+    void perform_layout() noexcept override {}
+    void paint(ktui::PaintContext& p) noexcept override {
+        p.draw_rect(kernetile::math::Rect::from_xywh(rx, ry, rw, rh),
+                    ktui::Color{1.0f, 1.0f, 1.0f, 1.0f}, 0.0f);
+    }
+    ktui::InputMessageResult handle_input_message(const ktui::InputMessage&) noexcept override {
+        return ktui::InputMessageResult::Ignored;
+    }
+};
+
+} // namespace
 
 namespace {
 
@@ -95,10 +170,6 @@ constexpr int kMaxViews = 4;
 constexpr uint32_t kTile = kernetile::tile::TileGrid::TILE_SIZE;
 constexpr uint32_t kBg   = 0x000E1620u;   // Fluent dark background, 0x00RRGGBB
 
-struct PrevText {
-    int x, y, w, h;
-};
-
 struct View {
     uint32_t* dst{nullptr};
     int w{0}, h{0};
@@ -109,8 +180,6 @@ struct View {
     kernetile::tile::DirtyTracker* tracker{nullptr};
     std::vector<kernetile::core::UiPrimitive>* prims{nullptr};
     std::vector<uint32_t>* dirty{nullptr};
-    PrevText prev[16];
-    int prev_n{0};
     uint32_t bg{kBg};
     uint32_t last_dirty{0};
     uint32_t frames{0};
@@ -139,42 +208,24 @@ void fill_rect(uint32_t* dst, int w, int h, int x, int y, int rw, int rh,
     }
 }
 
-// 清掉上一帧字形留下的像素（字形直接写 surface，不经过瓦片路径）。
-void clear_prev_text(View& v) noexcept {
-    if (!v.dst) return;
-    for (int i = 0; i < v.prev_n; ++i)
-        fill_rect(v.dst, v.w, v.h,
-                  v.prev[i].x, v.prev[i].y, v.prev[i].w, v.prev[i].h, v.bg);
-    v.prev_n = 0;
-}
-
-void paint_text(View& v) noexcept {
-    if (!v.dst || !ttf_render_ready()) return;
-    const int n = ktui::text_run_count();
-    TtfSurfaceBridge srf{v.dst, v.w, v.h};
-    ttf_render_set_surface(&srf);
-    for (int i = 0; i < n; ++i) {
-        const ktui::TextRun& t = ktui::text_run_at(i);
-        if (!t.text || !t.text[0]) continue;
-        const int x = clamp_i(static_cast<int>(t.x), 0, v.w - 1);
-        const int y = clamp_i(static_cast<int>(t.y), 0, v.h - 1);
-        const int adv = ttf_measure(t.text, t.px);
-        const int w = adv > 0 ? adv : t.px * 2;
-        const int h = t.px + 4;
-        render_text_ttf(t.text, x, y, t.px, t.color);
-        if (v.prev_n < 16) {
-            PrevText& p = v.prev[v.prev_n++];
-            p.x = x - 2; p.y = y - 2; p.w = w + 6; p.h = h + 6;
-        }
-    }
-}
-
 // 把 RGBA8 光栅结果按脏瓦片写回 0x00RRGGBB surface。
 // 只碰 dirty ids 覆盖的瓦片 —— 这是整层存在的理由。
+// M-072 两个修正：
+//  1. 光栅器的 RGBA8 输出是预乘 alpha（tile_r = color*cov，见
+//     cpu_rasterizer.cpp 的 blend_glyph_px / store_4px_sse2），先反预乘再按
+//     straight-alpha 混合。旧代码把预乘值当 straight 用，半透明像素的有效
+//     alpha 被平方（0.18 的占用带实际只有 0.032），字形 AA 边缘明显偏暗。
+//  2. 混合底色必须是 v.bg 而不是 surface 上的旧像素：脏瓦片的 RGBA 是整瓦片
+//     从零重算的完整内容（本层帧泵没有 IsBackdropFilter 图元，render() 恒走
+//     load_from_dst=false 的整瓦片重绘），旧代码把新墨水往上一帧的墨水上叠，
+//     同一瓦片每重绘一次墨水就变浓一档（自测抓到：8 -> 12 -> 14）。
 void blit_dirty_tiles(View& v) noexcept {
     if (!v.dst || !v.rgba || !v.dirty) return;
     const uint32_t nx = v.grid.get_num_tiles_x();
     const uint32_t total = static_cast<uint32_t>(v.dirty->size());
+    const uint32_t br0 = (v.bg >> 16) & 0xFFu;
+    const uint32_t bg0 = (v.bg >> 8) & 0xFFu;
+    const uint32_t bb0 = v.bg & 0xFFu;
     for (uint32_t k = 0; k < total; ++k) {
         const uint32_t tid = (*v.dirty)[k];
         const uint32_t tx = tid % nx, ty = tid / nx;
@@ -188,15 +239,17 @@ void blit_dirty_tiles(View& v) noexcept {
             for (int x = x0; x < x1 && x < v.w; ++x, s += 4, ++d) {
                 const uint32_t a = s[3];
                 if (a == 0) { *d = v.bg; continue; }
-                const uint32_t r = s[0], g = s[1], b = s[2];
-                if (a >= 250) { *d = (r << 16) | (g << 8) | b; continue; }
-                const uint32_t ob = *d;
-                const uint32_t br = (ob >> 16) & 0xFFu;
-                const uint32_t bg = (ob >> 8) & 0xFFu;
-                const uint32_t bb = ob & 0xFFu;
-                const uint32_t rr = (r * a + br * (255u - a)) / 255u;
-                const uint32_t gg = (g * a + bg * (255u - a)) / 255u;
-                const uint32_t bbb = (b * a + bb * (255u - a)) / 255u;
+                if (a >= 250) {
+                    *d = (static_cast<uint32_t>(s[0]) << 16) |
+                         (static_cast<uint32_t>(s[1]) << 8) | s[2];
+                    continue;
+                }
+                const uint32_t r = (static_cast<uint32_t>(s[0]) * 255u + a / 2u) / a;
+                const uint32_t g = (static_cast<uint32_t>(s[1]) * 255u + a / 2u) / a;
+                const uint32_t b = (static_cast<uint32_t>(s[2]) * 255u + a / 2u) / a;
+                const uint32_t rr = (r * a + br0 * (255u - a)) / 255u;
+                const uint32_t gg = (g * a + bg0 * (255u - a)) / 255u;
+                const uint32_t bbb = (b * a + bb0 * (255u - a)) / 255u;
                 *d = (rr << 16) | (gg << 8) | bbb;
             }
         }
@@ -275,7 +328,6 @@ extern "C" int ktui_comp_create(int w, int h, uint32_t* dst) {
     v.dst = dst;
     v.w = w; v.h = h;
     v.root = nullptr;
-    v.prev_n = 0;
     v.last_dirty = 0;
     v.frames = 0;
     v.used = 1;
@@ -288,13 +340,28 @@ extern "C" void ktui_comp_attach(int id, void* root) {
     g_views[id - 1].root = static_cast<ktui::RenderBox*>(root);
 }
 
+// M-072: 销毁视图并归还其堆资源（自测探针视图用完即回收，别占着 kMaxViews
+// 的 4 个槽位 —— test_ktui_comp.py 断言 demo 后 views=2）。
+extern "C" void ktui_comp_destroy(int id) {
+    if (id < 1 || id > kMaxViews) return;
+    View& v = g_views[id - 1];
+    if (!v.used) return;
+    if (g_overlay_view == id) { g_overlay_view = 0; g_overlay_x = g_overlay_y = -1; }
+    if (g_desktop_view == id) g_desktop_view = 0;
+    if (v.binner)   { v.binner->~TileBinner();   kt_free(v.binner); }
+    if (v.tracker)  { v.tracker->~DirtyTracker(); kt_free(v.tracker); }
+    if (v.prims)    { v.prims->~vector();         kt_free(v.prims); }
+    if (v.dirty)    { v.dirty->~vector();         kt_free(v.dirty); }
+    if (v.rgba)     kt_free(v.rgba);
+    v = View{};
+}
+
 extern "C" int ktui_comp_frame(int id) {
     if (id < 1 || id > kMaxViews) return -1;
     View& v = g_views[id - 1];
     if (!v.used || !v.dst || !v.binner || !v.tracker) return -1;
 
-    // 1. 控件树 -> 图元列表（含文本占用带 + TextRun）
-    ktui::reset_text_runs();
+    // 1. 控件树 -> 图元列表（文字已在 paint 阶段发成 IsGlyph 图元 + 打包进 R8 atlas）
     v.prims->clear();
     if (v.root) {
         v.root->layout_tree(ktui::BoxConstraints::loose(
@@ -333,11 +400,15 @@ extern "C" int ktui_comp_frame(int id) {
     rp.enable_dithering = false;
     rp.enable_font_gamma = true;
     rp.enable_acrylic_grain = false;
+    // M-072: 字形 R8 atlas 进 IsGlyph 通道（PaintContext 已在 paint 阶段把
+    // 图元连同 UV 一起发进 prims）。这里把图集像素交给光栅器，字形和普通
+    // 图形一样只重绘脏瓦片，不再有"直写 + 清上一帧字形"补丁。
+    rp.atlas_pixels = ktui::font_atlas::pixels();
+    rp.atlas_width  = ktui::font_atlas::width();
+    rp.atlas_height = ktui::font_atlas::height();
     kernetile::cpu::CpuTileRasterizer::render(rp, v.rgba);
 
-    clear_prev_text(v);
     blit_dirty_tiles(v);
-    paint_text(v);
 
     v.last_dirty = static_cast<uint32_t>(v.dirty->size());
     ++v.frames;
@@ -531,6 +602,221 @@ extern "C" int ktui_comp_selftest(void) {
             if (srf[y * TW + x] != kBg) ++nonbg;
     s_puts("  non-background pixels = "); s_dec(static_cast<uint64_t>(nonbg)); s_puts("\n");
     check(nonbg > 200, "compositor wrote real pixels into surface");
+
+    // =========================================================================
+    // M-072 atlas section：IsGlyph 走脏瓦片路径的验收
+    // =========================================================================
+    s_puts("[KTUI-COMP] atlas selftest (M-072)\n");
+    static CompFontEngine s_probe_font;
+    ktui::set_font_engine(&s_probe_font);
+    if (!ttf_render_ready()) ttf_render_init(&atlas_read_file_cb);
+    s_puts("  atlas font=");
+    s_puts(ttf_render_ready() ? "READY\n" : "UNAVAILABLE\n");
+    check(ttf_render_ready() != 0, "ttf_render self-initialized from SFS (msyh.ttf)");
+
+    if (ttf_render_ready()) {
+        // ---- (a) 打包 12 个字形：无重叠 + UV 可回读 + 复请求 UV 稳定 ---------
+        constexpr int kPackN = 12;
+        ktui::font_atlas::GlyphRegion regs[kPackN];
+        char namebuf[16];
+        bool all = true;
+        for (int i = 0; i < kPackN; ++i) {
+            namebuf[0] = 'G'; namebuf[1] = 'L'; namebuf[2] = 'Y'; namebuf[3] = 'P';
+            namebuf[4] = 'H'; namebuf[5] = char('0' + i / 10);
+            namebuf[6] = char('0' + i % 10); namebuf[7] = '\0';
+            if (!ktui::font_atlas::ensure_glyph(namebuf, 14, regs[i])) { all = false; break; }
+        }
+        check(all, "atlas packed 12 distinct strings");
+        const ktui::font_atlas::Atlas* at = ktui::font_atlas::atlas_ptr();
+        bool ov = false;
+        if (at) {
+            for (uint32_t i = 0; i < ktui::font_atlas::kMaxSlots && !ov; ++i) {
+                if (!at->slots[i].key) continue;
+                for (uint32_t j = i + 1; j < ktui::font_atlas::kMaxSlots && !ov; ++j) {
+                    if (!at->slots[j].key) continue;
+                    const auto& A = at->slots[i]; const auto& B = at->slots[j];
+                    if (A.x < B.x + B.w && B.x < A.x + A.w &&
+                        A.y < B.y + B.h && B.y < A.y + A.h) ov = true;
+                }
+            }
+        }
+        check(at != nullptr && !ov, "atlas slot content rects do not overlap");
+        namebuf[5] = '0'; namebuf[6] = '0';
+        ktui::font_atlas::GlyphRegion again{};
+        const bool again_ok = ktui::font_atlas::ensure_glyph(namebuf, 14, again);
+        check(again_ok && again.u0 == regs[0].u0 && again.v0 == regs[0].v0 &&
+              again.u1 == regs[0].u1 && again.v1 == regs[0].v1 &&
+              again.content_w == regs[0].content_w,
+              "atlas UV identical across re-request (DirtyTracker needs stable UV)");
+
+        // ---- (b)(c)(d) 探针视图：文字帧 vs 等几何纯图形帧 --------------------
+        constexpr int PW = 128, PH = 96;    // 8x6 = 48 tiles
+        uint32_t* srfT = static_cast<uint32_t*>(kt_alloc(PW * PH * 4u));
+        uint32_t* srfR = static_cast<uint32_t*>(kt_alloc(PW * PH * 4u));
+        check(srfT != nullptr && srfR != nullptr, "probe surfaces allocated on heap");
+        if (srfT && srfR) {
+            memset(srfT, 0, static_cast<unsigned>(PW * PH * 4u));
+            memset(srfR, 0, static_cast<unsigned>(PW * PH * 4u));
+            const int idT = ktui_comp_create(PW, PH, srfT);
+            const int idR = ktui_comp_create(PW, PH, srfR);
+            check(idT > 0 && idR > 0, "probe views created");
+
+            static TextProbeBox s_tbox;
+            static RectProbeBox s_rbox;
+            s_tbox.tx = 10.0f; s_tbox.ty = 10.0f; s_tbox.fs = 14.0f;
+            s_rbox.rx = 10.0f; s_rbox.ry = 10.0f;
+            const int pxv = 14;
+            const int chh = static_cast<int>(static_cast<float>(pxv) * 1.4f) + 4;
+
+            s_tbox.text = "AAAA";
+            const int cwA = ttf_measure("AAAA", pxv) + 4;
+            s_rbox.rw = static_cast<float>(cwA);
+            s_rbox.rh = static_cast<float>(chh);
+            auto* rootT = &s_tbox;
+            auto* rootR = &s_rbox;
+            rootT->set_bounds(kernetile::math::Rect{0, 0, static_cast<float>(PW), static_cast<float>(PH)});
+            rootR->set_bounds(kernetile::math::Rect{0, 0, static_cast<float>(PW), static_cast<float>(PH)});
+            ktui_comp_attach(idT, rootT);
+            ktui_comp_attach(idR, rootR);
+
+            // 瓦片期望数：复刻 TileGrid::get_intersecting_tiles 的半开区间语义。
+            auto tiles_of = [&](float x, float y, float w, float h) -> int {
+                const float ex = x + w - 0.001f, ey = y + h - 0.001f;
+                int tx0 = static_cast<int>(x) / 16, ty0 = static_cast<int>(y) / 16;
+                int tx1 = static_cast<int>(ex) / 16, ty1 = static_cast<int>(ey) / 16;
+                if (tx0 < 0) tx0 = 0;
+                if (ty0 < 0) ty0 = 0;
+                if (tx1 > 7) tx1 = 7;
+                if (ty1 > 5) ty1 = 5;
+                if (tx1 < tx0 || ty1 < ty0) return 0;
+                return (tx1 - tx0 + 1) * (ty1 - ty0 + 1);
+            };
+            const int exp1 = tiles_of(10.0f, 10.0f, static_cast<float>(cwA), static_cast<float>(chh));
+
+            const int d1t = ktui_comp_frame(idT);
+            const int d1r = ktui_comp_frame(idR);
+            s_puts("  atlas frame1 dirty: text="); s_dec(static_cast<uint64_t>(d1t));
+            s_puts(" rect="); s_dec(static_cast<uint64_t>(d1r)); s_puts("\n");
+            check(d1t == exp1 && d1r == exp1,
+                  "frame1: text and rect frames dirty the same tile count (same model)");
+
+            const int d2t = ktui_comp_frame(idT);
+            const int d2r = ktui_comp_frame(idR);
+            s_puts("  atlas frame2 dirty: text="); s_dec(static_cast<uint64_t>(d2t));
+            s_puts(" rect="); s_dec(static_cast<uint64_t>(d2r)); s_puts("\n");
+            check(d2t == 0 && d2r == 0,
+                  "frame2: static text -> zero dirty tiles (UV stable end to end)");
+
+            // (b) 单字形变化：仅相关瓦片。文字 "AAAA"->"AAAB"；矩形同步换成
+            // "AAAB" 的等几何矩形 —— 两视图图元几何变化完全一致，脏瓦片数必须相等。
+            s_tbox.text = "AAAB";
+            s_tbox.mark_paint();
+            const int cwB = ttf_measure("AAAB", pxv) + 4;
+            s_rbox.rw = static_cast<float>(cwB);
+            s_rbox.mark_paint();
+            const float u0x = 10.0f, u1x = 10.0f + static_cast<float>(cwA > cwB ? cwA : cwB);
+            const int exp3 = tiles_of(u0x, 10.0f, u1x - u0x, static_cast<float>(chh));
+            const int d3t = ktui_comp_frame(idT);
+            const int d3r = ktui_comp_frame(idR);
+            s_puts("  atlas frame3 dirty: text="); s_dec(static_cast<uint64_t>(d3t));
+            s_puts(" rect="); s_dec(static_cast<uint64_t>(d3r));
+            s_puts(" expected="); s_dec(static_cast<uint64_t>(exp3)); s_puts("\n");
+            check(d3t == d3r && d3t == exp3 && d3t < exp1 * 3,
+                  "frame3: one glyph change dirties exactly the union tiles (same model as rect)");
+
+            // (c) 像素等价：新路径 vs 旧直写路径的参考混合（白墨水）。
+            //     先把文字换回 "AAAA" 渲染一帧（等价基准帧），mask 用同一
+            //     ttf_raster_mask 源；参考按旧 L7 的 blit 语义（预乘 RGBA8 +
+            //     a>=250 直写，否则反预乘后 straight 混合）逐像素计算。
+            s_tbox.text = "AAAA";
+            s_tbox.mark_paint();
+            ktui_comp_frame(idT);
+            const int cwM = cwA;
+            uint8_t* mask = static_cast<uint8_t*>(kt_alloc(static_cast<size_t>(cwM) * chh));
+            check(mask != nullptr, "equivalence mask allocated");
+            if (mask) {
+                memset(mask, 0, static_cast<size_t>(cwM) * chh);
+                int advm = 0;
+                ttf_raster_mask("AAAA", pxv, mask, cwM, chh, cwM, &advm);
+                const uint32_t br0 = (kBg >> 16) & 0xFFu, bg0 = (kBg >> 8) & 0xFFu, bb0 = kBg & 0xFFu;
+                int cmp = 0, bad = 0, worst = 0;
+                uint64_t acc = 0;
+                int covered = 0, cover_bad = 0;
+                for (int v = 0; v < chh; ++v) {
+                    for (int u = 0; u < cwM; ++u) {
+                        const int m = mask[v * cwM + u];
+                        if (m == 0) continue;
+                        ++cmp;
+                        const uint32_t act = srfT[(10 + v) * PW + (10 + u)];
+                        // 参考值 = 旧直写路径的 blit 语义：光栅器 RGBA8 是预乘
+                        // （白墨水时 s0..s2 = m），a>=250 直写，否则反预乘
+                        // (得到 255 = 白) 再与 0x00RRGGBB 背景做 straight 混合。
+                        uint32_t er, eg, eb;
+                        if (m >= 250) {
+                            er = eg = eb = static_cast<uint32_t>(m);
+                        } else {
+                            er = (255u * static_cast<uint32_t>(m) + br0 * (255u - static_cast<uint32_t>(m))) / 255u;
+                            eg = (255u * static_cast<uint32_t>(m) + bg0 * (255u - static_cast<uint32_t>(m))) / 255u;
+                            eb = (255u * static_cast<uint32_t>(m) + bb0 * (255u - static_cast<uint32_t>(m))) / 255u;
+                        }
+                        int dr2 = static_cast<int>((act >> 16) & 0xFFu) - static_cast<int>(er);
+                        int dg2 = static_cast<int>((act >> 8) & 0xFFu) - static_cast<int>(eg);
+                        int db2 = static_cast<int>(act & 0xFFu) - static_cast<int>(eb);
+                        if (dr2 < 0) dr2 = -dr2;
+                        if (dg2 < 0) dg2 = -dg2;
+                        if (db2 < 0) db2 = -db2;
+                        const int mx = dr2 > dg2 ? (dr2 > db2 ? dr2 : db2)
+                                                 : (dg2 > db2 ? dg2 : db2);
+                        if (mx > worst) worst = mx;
+                        acc += static_cast<uint64_t>(mx);
+                        if (mx > 8) ++bad;
+                        if (m == 255) { ++covered; if (mx > 2) ++cover_bad; }
+                    }
+                }
+                s_puts("  atlas glyph pixels="); s_dec(static_cast<uint64_t>(cmp));
+                s_puts(" worst_delta="); s_dec(static_cast<uint64_t>(worst));
+                s_puts(" over8="); s_dec(static_cast<uint64_t>(bad));
+                s_puts(" mean_x100=");
+                s_dec(cmp > 0 ? (acc * 100u) / static_cast<uint64_t>(cmp) : 0u);
+                s_puts("\n");
+                check(cmp > 100 && static_cast<uint64_t>(bad) * 50u <= static_cast<uint64_t>(cmp),
+                      "glyph pixels match direct-write reference (>=98% within delta 8)");
+                check(covered == 0 || static_cast<uint64_t>(cover_bad) * 100u <= static_cast<uint64_t>(covered),
+                      "fully-covered glyph pixels match ttf_blit color (delta<=2)");
+                kt_free(mask);
+            }
+
+            // (d) 清帧补丁删除后无残影：文字 "AAAA" -> "I"（更短更窄）。
+            //     (c) 的基准帧已经把 "AAAA" 画在 srfT 上；记下最右非背景字形
+            //     像素，切文字后它必须回到背景色。
+            int gx = -1, gy = -1;
+            for (int y = 10; y < 10 + chh && gx < 0; ++y) {
+                for (int x = 10 + cwA - 1; x >= 10; --x) {
+                    if (srfT[y * PW + x] != kBg) { gx = x; gy = y; break; }
+                }
+            }
+            s_tbox.text = "I";
+            s_tbox.mark_paint();
+            const int cwI = ttf_measure("I", pxv) + 4;
+            const int d4 = ktui_comp_frame(idT);
+            s_puts("  atlas frame4 dirty="); s_dec(static_cast<uint64_t>(d4));
+            s_puts(" ghost_probe="); s_dec(static_cast<uint64_t>(gx));
+            s_puts(","); s_dec(static_cast<uint64_t>(gy)); s_puts("\n");
+            bool ghost_free = gx >= 0 && srfT[gy * PW + gx] == kBg;
+            // 整个旧矩形减去新矩形的部分也必须是背景色。
+            for (int y = 10; y < 10 + chh && ghost_free; ++y)
+                for (int x = 10 + cwI; x < 10 + cwA; ++x)
+                    if (srfT[y * PW + x] != kBg) { ghost_free = false; break; }
+            check(ghost_free && d4 > 0,
+                  "text swap leaves no ghost pixels (clear-frame patch deleted)");
+            s_puts("  atlas done\n");
+
+            // 探针视图用完即回收：还给后续 ktui comp-demo 干净的槽位
+            // （test_ktui_comp.py 断言 demo 后 views=2）。
+            ktui_comp_destroy(idT);
+            ktui_comp_destroy(idR);
+        }
+    }
 
     s_puts("[KTUI-COMP] selftest "); s_dec(static_cast<uint64_t>(g_pass));
     s_puts(" passed, "); s_dec(static_cast<uint64_t>(g_fail)); s_puts(" failed\n");
