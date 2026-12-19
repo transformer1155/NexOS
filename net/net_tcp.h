@@ -1,26 +1,15 @@
 // =====================================================================
 //  net_tcp.h - TCP layer header for NexOS network stack
 // ---------------------------------------------------------------------
-//  Prototypes for TCP layer functionality
+//  Canonical TcpConn definition + TCP constants.  Shared primitives come
+//  from net_common.h.  net_tcp.cpp includes this header and does NOT
+//  redefine TcpConn (the duplicate in the draft is removed).
 // =====================================================================
 
 #ifndef NET_TCP_H
 #define NET_TCP_H
 
-#include <stdint.h>
-#include <stddef.h>
-
-// TCP function prototypes
-void tcp_init(void);
-struct TcpConn* tcp_connect(uint32_t remote_ip, uint16_t remote_port,
-                             uint32_t local_ip, uint16_t local_port);
-struct TcpConn* tcp_accept(struct TcpConn* listen_conn);
-int tcp_read(struct TcpConn* c, uint8_t* buf, int len);
-int tcp_write(struct TcpConn* c, const uint8_t* data, int len);
-void tcp_close(struct TcpConn* c);
-void tcp_poll(void);
-int tcp_setsockopt(struct TcpConn* c, int level, int optname, const void* optval, int optlen);
-int tcp_getsockopt(struct TcpConn* c, int level, int optname, void* optval, int* optlen);
+#include "net_common.h"
 
 // TCP state constants
 #define TCP_CLOSED        0
@@ -46,7 +35,7 @@ int tcp_getsockopt(struct TcpConn* c, int level, int optname, void* optval, int*
 #define TCP_NODELAY  1  // Disable Nagle's algorithm
 #define TCP_MAXSEG  2   // Set MSS
 
-// TCP segment structure
+// ---- Canonical TCP connection structure ----
 struct TcpConn {
     uint32_t local_ip;
     uint16_t local_port;
@@ -66,8 +55,12 @@ struct TcpConn {
     bool     syn_recvd;    // SYN has been received
     bool     fin_sent;     // FIN has been sent
     bool     fin_recvd;    // FIN has been received
-    uint8_t  rx_buf[2048]; // Receive buffer
+    uint8_t  rx_buf[1024]; // Receive buffer (kept small: the modular stack is
+                           // bypass/observer this round; net.cpp's old path
+                           // stays the TCP data plane.  4 conn slots x 1 KiB
+                           // keeps the kernel .bss inside HEAP_START.)
     int      rx_len;       // Data length in receive buffer
+    uint16_t sack_permitted;  // SACK option flag
 };
 
 #endif // NET_TCP_H

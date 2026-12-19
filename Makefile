@@ -2257,6 +2257,23 @@ $(BUILD)/knowledge_base64.o: knowledge_base.c knowledge_base.h | $(BUILD)
 $(BUILD)/net64.o: net.cpp | $(BUILD)
 	$(CC64) $(CXX64FLAGS) -c net.cpp -o $@
 
+# ---- net/ modular TCP/IP stack (net64 wiring, NEX_NET_MOD opt-in) --------
+# Each module is its own translation unit; shared freestanding primitives
+# live in net/net_common.h.  sys_socket.c / test_network.c stay OUT of the
+# build this round (POSIX socket draft + host test, see build/net64_gap.txt).
+$(BUILD)/net_mod_ip64.o: net/net_ip.cpp net/net_ip.h net/net_common.h | $(BUILD)
+	$(CC64) $(CXX64FLAGS) -Inet -c net/net_ip.cpp -o $@
+$(BUILD)/net_mod_icmp64.o: net/net_icmp.cpp net/net_icmp.h net/net_common.h | $(BUILD)
+	$(CC64) $(CXX64FLAGS) -Inet -c net/net_icmp.cpp -o $@
+$(BUILD)/net_mod_udp64.o: net/net_udp.cpp net/net_udp.h net/net_common.h | $(BUILD)
+	$(CC64) $(CXX64FLAGS) -Inet -c net/net_udp.cpp -o $@
+$(BUILD)/net_mod_tcp64.o: net/net_tcp.cpp net/net_tcp.h net/net_common.h | $(BUILD)
+	$(CC64) $(CXX64FLAGS) -Inet -c net/net_tcp.cpp -o $@
+$(BUILD)/net_mod_integ64.o: net/net_integration.cpp net/net_common.h net/net_ip.h net/net_icmp.h net/net_udp.h net/net_tcp.h net/net_dhcp.h | $(BUILD)
+	$(CC64) $(CXX64FLAGS) -Inet -c net/net_integration.cpp -o $@
+$(BUILD)/net_mod_dhcp64.o: net/net_dhcp.cpp net/net_dhcp.h net/net_common.h | $(BUILD)
+	$(CC64) $(CXX64FLAGS) -Inet -c net/net_dhcp.cpp -o $@
+
 # Distributed compute fabric (discovery + task dispatch + AI inference task).
 $(BUILD)/distnet64.o: distnet.cpp distnet.h | $(BUILD)
 	$(CC64) $(CXX64FLAGS) -c distnet.cpp -o $@
@@ -2392,6 +2409,7 @@ plugin-core-breach: plugins/loader/plugin_core.cpp plugins/loader/plugin_core.h 
 # strict re-link used by tools/check_k64_undefined.sh must never diverge,
 # otherwise the gate would validate a different binary than we ship.
 KERNEL64_OBJS := $(BUILD)/entry64.o $(BUILD)/switch64to32.o $(BUILD)/kernel64.o $(BUILD)/kernel64_threads.o $(BUILD)/silent_telemetry64.o $(BUILD)/ai_engine64.o $(BUILD)/ai_plugin64.o $(BUILD)/kb64.o $(BUILD)/gguf64.o $(BUILD)/gguf_infer64.o $(BUILD)/memory_adapter64.o $(BUILD)/file_adapter64.o $(BUILD)/gguf_loader64.o $(BUILD)/knowledge_base64.o $(BUILD)/net64.o $(BUILD)/net_tls64.o $(BUILD)/tls_crypto64.o $(BUILD)/tls1364.o $(BUILD)/tls_x50964.o $(BUILD)/ai_config64.o $(BUILD)/ai_tooluse64.o $(BUILD)/ai_context64.o $(BUILD)/ai_usage64.o $(BUILD)/ai_kb64.o $(BUILD)/ai_redact64.o $(BUILD)/ai_coop64.o $(BUILD)/ai_market64.o $(BUILD)/distnet64.o $(BUILD)/gui64.o $(BUILD)/driver_loader64.o $(BUILD)/driver_elf64.o $(BUILD)/addrman64.o $(BUILD)/winloader64.o $(BUILD)/win32_64.o $(BUILD)/gdt64.o $(BUILD)/proc64.o $(BUILD)/vfs64.o $(BUILD)/perm64.o $(BUILD)/clr64.o $(BUILD)/osapi64.o $(BUILD)/nexos_compat64.o $(BUILD)/nexos_compat_asm64.o $(BUILD)/mforms64.o $(BUILD)/smp_impl64.o $(BUILD)/ap_trampoline.o $(BUILD)/systemalgo64.o $(BUILD)/hda64.o \
+	$(BUILD)/net_mod_ip64.o $(BUILD)/net_mod_icmp64.o $(BUILD)/net_mod_udp64.o $(BUILD)/net_mod_tcp64.o $(BUILD)/net_mod_integ64.o $(BUILD)/net_mod_dhcp64.o \
 	$(BUILD)/paging64.o $(BUILD)/nvme64.o $(BUILD)/usb64.o $(BUILD)/pm64.o $(BUILD)/wifi64.o $(BUILD)/security64.o \
 	$(KTOBJS) $(BUILD)/kt_glue.o $(KTUIOBJS) \
 	$(BUILD)/vmm64.o $(BUILD)/vnc_client64.o $(BUILD)/linux_manager64.o $(BUILD)/linux_guest_backend64.o $(BUILD)/svga64.o $(BUILD)/nexos_ai64.o $(BUILD)/gfx_engine64.o $(BUILD)/gfx_ime64.o $(BUILD)/ttf_render64.o $(BUILD)/user64.o \

@@ -1,7 +1,9 @@
 // =====================================================================
 //  sys_socket.h - POSIX socket API header for NexOS
 // ---------------------------------------------------------------------
-//  Prototypes for socket subsystem
+//  Freestanding subset.  in_addr / sockaddr / socklen_t / fd_set are
+//  defined here (no hosted sys/types.h).  Shared primitives come from
+//  net_common.h.
 // =====================================================================
 
 #ifndef SYS_SOCKET_H
@@ -9,16 +11,18 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "net_common.h"
 
-// Address family
+// ---- POSIX scalar types (freestanding) -------------------------------
+typedef unsigned int socklen_t;
+
+// ---- Address family / socket types / protocols ------------------------
 #define AF_INET 2
 
-// Socket types
 #define SOCK_STREAM 1  // TCP
 #define SOCK_DGRAM  2  // UDP
 #define SOCK_RAW    3  // Raw
 
-// Protocol levels
 #define IPPROTO_TCP   6
 #define IPPROTO_UDP  17
 #define IPPROTO_ICMP  1
@@ -36,7 +40,16 @@
 #define TCP_NODELAY  1
 #define TCP_MAXSEG   2
 
-// sockaddr_in structure
+// ---- Sockets address structures --------------------------------------
+struct in_addr {
+    uint32_t s_addr;
+};
+
+struct sockaddr {
+    uint16_t sa_family;
+    char     sa_data[14];
+};
+
 struct sockaddr_in {
     short            sin_family;
     unsigned short   sin_port;
@@ -44,15 +57,11 @@ struct sockaddr_in {
     char             sin_zero[8];
 };
 
-// in_addr structure
-struct in_addr {
-    uint32_t s_addr;
-};
-
 // fd_set for select()
 struct fd_set {
     uint32_t fds_map[64 / 32];  // 64 file descriptors
 };
+typedef struct fd_set fd_set;   // C-compatible alias (C++ keeps struct tag too)
 
 // timeval structure
 struct timeval {
@@ -79,5 +88,7 @@ int sys_setsockopt(int fd, int level, int optname, const void* optval, int optle
 int sys_getsockopt(int fd, int level, int optname, void* optval, int* optlen);
 int sys_select(int nfds, fd_set* readfds, fd_set* writefds,
                 fd_set* exceptfds, struct timeval* timeout);
+void sys_socket_init(void);
+uint32_t sys_get_local_ip(void);
 
 #endif // SYS_SOCKET_H

@@ -221,6 +221,42 @@ static bool     g_net_up    = false;   // set by net_init(); required by net_ask
 static bool g_bridge_enabled = false;
 extern "C" void (*g_net_bridge_rx_hook)(const uint8_t*, uint32_t) = 0;
 
+// ---- net64 modular-stack integration (net_integration.cpp) --------------
+// BYPASS OBSERVER, opt-in via feature byte 0x5030 = NEX_NET_MOD.  When off
+// (default) every net_stack_* below is a no-op and net.cpp is byte-for-byte
+// the Stage-21 self-consistent point.  net_integration.cpp provides the
+// implementations; the raw NIC hooks below give it any-mode (non-bridge)
+// frame send/recv + MAC so the modular stack never reaches into this TU's
+// private statics.  Added by net64; does not change old-path behaviour.
+extern "C" void net_stack_init(void);
+extern "C" void net_stack_poll(void);
+extern "C" void net_stack_observe(const uint8_t* frame, int len);
+
+// Raw NIC frame I/O for the modular observer stack (any mode, unlike the
+// bridge-gated net_nic_send_raw / net_nic_recv_raw).  Thin wrappers over
+// nic_send() / nic_receive(), which are private to this TU.
+static void nic_send(const uint8_t* data, int len);
+static int  nic_receive(uint8_t* buf, int maxlen);
+extern "C" void net_nic_send_any(const uint8_t* data, int len){
+    if (!nic_present || data == 0 || len <= 0) return;
+    if (len < 60){
+        uint8_t padded[60];
+        int i = 0;
+        for (; i < len; i++) padded[i] = data[i];
+        for (; i < 60; i++) padded[i] = 0;
+        nic_send(padded, 60);
+        return;
+    }
+    nic_send(data, len);
+}
+extern "C" int net_nic_recv_any(uint8_t* buf, int maxlen){
+    if (!nic_present || buf == 0 || maxlen <= 0) return 0;
+    return nic_receive(buf, maxlen);
+}
+extern "C" void net_nic_mac(uint8_t out[6]){
+    for (int i = 0; i < 6; i++) out[i] = nic_mac[i];
+}
+
 static void nic_select_page(uint8_t page){
     noutb(NE_BASE + NE_CR, CR_STA | page);
 }
@@ -3792,6 +3828,10 @@ static void handle_ethernet(const uint8_t* data, int len){
             handle_ip(payload, payload_len);
             break;
     }
+
+    // net64 bypass-observer: feed the SAME frame to the modular stack so it
+    // counts/decodes in parallel.  Old-path behaviour above is unchanged.
+    net_stack_observe(data, len);
 }
 
 // =====================================================================
@@ -3861,6 +3901,9 @@ int net_init(void){
 
     g_net_up = true;
     net_serial("[NET] Network ready. IP=10.0.2.15:8080\n");
+
+    // net64: bring up the modular observer stack (no-op unless NEX_NET_MOD=1).
+    net_stack_init();
     return 0;
 }
 
@@ -3891,6 +3934,9 @@ void net_poll(void){
     // NIC's remote-DMA engine and resets its state) can never wedge the
     // receive ring the way a nested in-path nic_send() did.
     tx_flush();
+
+    // net64: poll the modular observer stack timers (no-op unless NEX_NET_MOD=1).
+    net_stack_poll();
 }
 
 int net_status(char* buf, int bufsize){
